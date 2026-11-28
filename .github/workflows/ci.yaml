@@ -21,7 +21,7 @@ env:
 
 jobs:
   quality:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # CI isolation helpers require GNU coreutils
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
@@ -58,7 +58,7 @@ jobs:
       - run: npm audit --audit-level=high
 
   bun-parity:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # CI isolation helpers require GNU coreutils
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
@@ -74,7 +74,7 @@ jobs:
       - run: bun scripts/test-newsletter-retention-link-helper.mjs
 
   mysql:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # CI isolation helpers require GNU coreutils
     timeout-minutes: 25
     services:
       database:
@@ -128,7 +128,7 @@ jobs:
           if-no-files-found: error
 
   mariadb:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # CI isolation helpers require GNU coreutils
     timeout-minutes: 25
     services:
       database:
