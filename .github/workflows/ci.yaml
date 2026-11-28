@@ -98,6 +98,10 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
       - run: npx prisma migrate deploy
+      - name: Exercise single-campaign retention against the migrated CI database
+        run: node node_modules/vitest/vitest.mjs run --config vitest.single-campaign-db.config.ts
+        env:
+          RETENTION_SINGLE_CAMPAIGN_DB_CI: '1'
       - run: npm run test:analytics-index-migration
         env:
           CI_DB_HOST: 127.0.0.1
@@ -148,6 +152,10 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
       - run: npx prisma migrate deploy
+      - name: Exercise single-campaign retention against the migrated CI database
+        run: node node_modules/vitest/vitest.mjs run --config vitest.single-campaign-db.config.ts
+        env:
+          RETENTION_SINGLE_CAMPAIGN_DB_CI: '1'
       - run: npm run test:analytics-index-migration
         env:
           CI_DB_HOST: 127.0.0.1

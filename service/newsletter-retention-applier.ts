@@ -444,12 +444,30 @@ async function applyNewsletterRetentionBatch(
         record.kind === 'newsletterMessages' ? [record.row.messageId] : []
     ))
 
+    return deleteCheckedNewsletterBatch(tx, parent, messageIds, manifestBatch, manifestIndex, beforeMutation)
+}
+
+// Both evidence paths call this only after admitting the entire selection in
+// their Serializable transaction. Keep all mutations and affected-row checks here.
+type DeleteClient = {
+    [K in 'newsletterBatch' | 'newsletterMessages' | 'newsletterErrors' | 'newsletterNotifications']:
+        Pick<NewsletterRetentionApplyTransactionClient[K], 'count' | 'deleteMany'>
+} & { newsletterNotificationOrphan: Pick<NewsletterRetentionApplyTransactionClient['newsletterNotificationOrphan'], 'count'> }
+
+export async function deleteCheckedNewsletterBatch(
+    tx: DeleteClient,
+    parent: { id: string; siteId: string; batchId: string; created: string | Date },
+    messageIds: string[],
+    expected: { messageCount: number; errorCount: number; notificationCount: number },
+    manifestIndex: number,
+    beforeMutation?: () => void | Promise<void>,
+): Promise<NewsletterRetentionApplyReceiptBatch> {
     let deletedNotificationCount = 0
     if (messageIds.length > 0) {
         if (beforeMutation) await beforeMutation()
         deletedNotificationCount = await deleteAndValidateCount(
             tx.newsletterNotifications.deleteMany({ where: { messageId: { in: messageIds } } }),
-            manifestBatch.notificationCount,
+            expected.notificationCount,
             'newsletterNotifications.deleteMany',
         )
     }
@@ -457,13 +475,13 @@ async function applyNewsletterRetentionBatch(
     if (beforeMutation) await beforeMutation()
     const deletedErrorCount = await deleteAndValidateCount(
         tx.newsletterErrors.deleteMany({ where: { newsletterBatchId: parent.id } }),
-        manifestBatch.errorCount,
+        expected.errorCount,
         'newsletterErrors.deleteMany',
     )
     if (beforeMutation) await beforeMutation()
     const deletedMessageCount = await deleteAndValidateCount(
         tx.newsletterMessages.deleteMany({ where: { newsletterBatchId: parent.id } }),
-        manifestBatch.messageCount,
+        expected.messageCount,
         'newsletterMessages.deleteMany',
     )
     if (beforeMutation) await beforeMutation()
@@ -502,7 +520,7 @@ async function applyNewsletterRetentionBatch(
 
     return {
         manifestIndex,
-        batchId: manifestBatch.batchId,
+        batchId: parent.batchId,
         deletedNotificationCount,
         deletedErrorCount,
         deletedMessageCount,

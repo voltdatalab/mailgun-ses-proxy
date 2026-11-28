@@ -17,6 +17,7 @@
         "reconcile:newsletter-orphan": "NODE_ENV=production bun dist/scripts/reconcile-newsletter-orphan.js",
         "retention:newsletter": "NODE_ENV=production bun dist/scripts/newsletter-retention.js",
         "retention:newsletter:preflight": "node dist/scripts/newsletter-retention-readonly-preflight.js",
+        "retention:newsletter:campaign": "bun scripts/newsletter-retention-single-campaign.ts",
         "test": "runPrismaTests=false vitest",
         "test:prisma": "vitest --run tests/prisma-orm.test.ts",
         "test:run": "runPrismaTests=false vitest --run",
