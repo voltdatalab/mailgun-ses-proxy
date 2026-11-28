@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { readGhostSnapshotFile } from '../../service/newsletter-retention-ghost-snapshot'
-import { decode } from '../../scripts/newsletter-retention-ghost-snapshot.mjs'
+import { decode, failureReceipt, mysqlCommand, sshOutput } from '../../scripts/newsletter-retention-ghost-snapshot.mjs'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
 
 const now = new Date('2026-01-01T12:00:00.000Z')
@@ -32,6 +32,31 @@ describe('offline Ghost snapshot', () => {
     const save = (data: string | Buffer) => writeFile(file, data, { mode: 0o600 })
     const read = (config = pins) => readGhostSnapshotFile(file, config, now)
     const refused = (result: Promise<unknown>) => expect(result).rejects.toThrow(/^Ghost snapshot rejected$/)
+
+    it('expands a single socket argument inside the container shell, using the Bitnami default for unset or empty', async () => {
+        // Only a fixture executable is reachable via PATH; no SSH, container or database.
+        await writeFile(join(dir, 'mysql'), '#!/bin/sh\nprintf "%s\\n" "$@"\n', {mode: 0o700})
+        for (const socket of [undefined, '', '/run/custom socket/mysql.sock']) {
+            const env: NodeJS.ProcessEnv = { NODE_ENV:'test', PATH:dir, MYSQL_USER:'fixture', MYSQL_PASSWORD:'fixture', MYSQL_DATABASE:'fixture', MYSQL_SOCKET:socket }
+            const args = execFileSync('/bin/sh', ['-c', mysqlCommand], {env, encoding:'utf8'}).trimEnd().split('\n')
+            expect(args[0]).toBe('--no-defaults')
+            expect(args.filter(arg => arg.startsWith('--socket='))).toEqual([`--socket=${socket || '/opt/bitnami/mysql/tmp/mysql.sock'}`])
+        }
+    })
+
+    it('emits only the MySQL code on failure, never free text, SQL, or SSH diagnostics', () => {
+        for (const [stderr, expectedCode] of [
+            ["ERROR 2002 (HY000): sensitive diagnostic", 'ERROR 2002'],
+            ["warning\nERROR 1064 (42000) at line 3: sensitive SQL", 'ERROR 1064'],
+            ["ssh: connect failed; ERROR 2002 elsewhere", null], ['ERROR 123456: invalid code', null], ['', null],
+        ]) {
+            let failure: unknown
+            try { sshOutput({status:1, stdout:'sensitive row', stderr}) } catch (error) { failure = error }
+            expect(failure).toBeInstanceOf(Error)
+            expect(failureReceipt('ghost_read_failed', failure)).toEqual(expectedCode ? {state:'ghost_read_failed',mysqlErrorCode:expectedCode} : {state:'ghost_read_failed'})
+        }
+        expect(sshOutput({status:0, stdout:'valid', stderr:'warning'})).toBe('valid')
+    })
 
     it('accepts generator output and distinguishes the file identity from the stable state', async () => {
         const f = fixture(), [a,b] = f.recipients

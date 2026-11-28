@@ -17,11 +17,11 @@ function isDigest(value) { return typeof value === 'string' && value.length === 
 // No SQL or secrets in SSH/Docker argv. The two shells below run on N01 and
 // inside its DB container respectively; neither evaluates operator input.
 const shellQuote = text => "'" + text.replaceAll("'", "'\\''") + "'"
-const mysqlCommand = `set -eu
+export const mysqlCommand = `set -eu
 : "\${MYSQL_DATABASE:?}"
 : "\${MYSQL_USER:?}" "\${MYSQL_PASSWORD:?}"
 user=$MYSQL_USER; export MYSQL_PWD="$MYSQL_PASSWORD"
-exec mysql --no-defaults --protocol=SOCKET --skip-reconnect --connect-timeout=5 --batch --skip-column-names --default-character-set=utf8mb4 --user="$user" --database="$MYSQL_DATABASE"`
+exec mysql --no-defaults --protocol=SOCKET --socket="\${MYSQL_SOCKET:-/opt/bitnami/mysql/tmp/mysql.sock}" --skip-reconnect --connect-timeout=5 --batch --skip-column-names --default-character-set=utf8mb4 --user="$user" --database="$MYSQL_DATABASE"`
 const docker = '/usr/bin/docker --host=unix:///var/run/docker.sock'
 const remoteCommand = `set -eu
 id=$(${docker} ps --no-trunc --filter 'label=com.docker.swarm.service.name=srv-captain--nucleo-ghost-db' --filter status=running --format '{{.ID}}')
@@ -30,6 +30,22 @@ case "$id" in ''|*[!0-9a-f]*) exit 1;; esac
 exec ${docker} exec -i "$id" sh -c ${shellQuote(mysqlCommand)}`
 
 const isoSql = column => `CONCAT(LEFT(DATE_FORMAT(${column},'%Y-%m-%dT%H:%i:%s.%f'),23),'Z')`
+class GhostReadError extends Error {
+    constructor(stderr) {
+        super('ghost_read_failed')
+        // Never retain the diagnostic text; publish only a bounded numeric token.
+        const digits = typeof stderr === 'string' && /^ERROR ([1-9][0-9]{3,4})(?= \([A-Z0-9]{5}\)|:|\r?$)/m.exec(stderr)?.[1]
+        this.mysqlErrorCode = digits ? `ERROR ${digits}` : undefined
+    }
+}
+export function sshOutput(result) {
+    if (result.error || result.status !== 0 || result.signal) throw new GhostReadError(result.stderr)
+    return result.stdout
+}
+export function failureReceipt(state, error) {
+    return state === 'ghost_read_failed' && error instanceof GhostReadError && error.mysqlErrorCode
+        ? { state, mysqlErrorCode: error.mysqlErrorCode } : { state }
+}
 function readGhost(campaign) {
     requireTrue(isDigest(campaign)) // sole variable in the SQL stream
     // Sample time immediately BEFORE opening the read view, never after data transfer.
@@ -57,9 +73,8 @@ SELECT 'END';
         '-o', 'ConnectTimeout=5', '-o', 'ConnectionAttempts=1', 'nuclia@10.0.0.1',
         `exec /usr/bin/timeout -k 2s 20s sh -c ${shellQuote(remoteCommand)}`,
     ], { input: sql, encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024,
-        stdio: ['pipe', 'pipe', 'ignore'] })
-    requireTrue(!ssh.error && ssh.status === 0 && !ssh.signal)
-    return ssh.stdout
+        stdio: ['pipe', 'pipe', 'pipe'] })
+    return sshOutput(ssh)
 }
 
 function timestamp(value) {
@@ -151,9 +166,9 @@ try {
         publish(dest, snapshot)
         console.log(JSON.stringify({ state: 'snapshot_written', totals: snapshot.totals, ghostStateSha256: ghostStateSha256(snapshot, snapshot) }))
     } finally { closeSync(dest.fd) }
-} catch {
+} catch (error) {
     // Never print subprocess output, paths, identifiers, recipient hashes or driver errors.
-    console.error(JSON.stringify({ state })); process.exitCode = 1
+    console.error(JSON.stringify(failureReceipt(state, error))); process.exitCode = 1
 }
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()
