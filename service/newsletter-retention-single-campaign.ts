@@ -141,8 +141,8 @@ async function requireAbsent(tx: Tx, data: Selection) {
 }
 
 export async function runSingleCampaign(input: {
-    proxy: PrismaClient; readback: PrismaClient; readGhost: () => Promise<GhostSnapshot>; scope: SingleCampaignScope; apply: boolean
-}): Promise<{ state: 'preflight_ok' | 'committed_readback_ok'; counts: Counts }> {
+    proxy: PrismaClient; readback: PrismaClient; readGhost: () => Promise<GhostSnapshot>; scope: SingleCampaignScope; apply: boolean; ghostSource?: 'snapshot-file'
+}): Promise<{ state: 'preflight_ok' | 'committed_readback_ok' | 'committed_proxy_verified_ghost_pending'; counts: Counts }> {
     let failure = 'preflight_failed'
     try {
         const { proxy, readback, readGhost, apply } = input
@@ -190,6 +190,8 @@ export async function runSingleCampaign(input: {
             await requireAbsent(tx, proof.data)
 
         }, serializable)
+        // The pre-delete file cannot prove post-delete state, even if reread.
+        if (input.ghostSource === 'snapshot-file') return { state: 'committed_proxy_verified_ghost_pending', counts }
         check(JSON.stringify(proof.ghost) === JSON.stringify(normalizeGhost(await readGhost())))
         return { state: 'committed_readback_ok', counts }
     } catch { throw new Error(failure) }

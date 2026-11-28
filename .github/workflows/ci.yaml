@@ -98,6 +98,8 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
       - run: npx prisma migrate deploy
+      - name: Validate offline Ghost snapshot reader
+        run: node node_modules/vitest/vitest.mjs run tests/service/newsletter-retention-ghost-snapshot.test.ts
       - name: Exercise single-campaign retention against the migrated CI database
         run: node node_modules/vitest/vitest.mjs run --config vitest.single-campaign-db.config.ts
         env:
@@ -152,6 +154,8 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
       - run: npx prisma migrate deploy
+      - name: Validate offline Ghost snapshot reader
+        run: node node_modules/vitest/vitest.mjs run tests/service/newsletter-retention-ghost-snapshot.test.ts
       - name: Exercise single-campaign retention against the migrated CI database
         run: node node_modules/vitest/vitest.mjs run --config vitest.single-campaign-db.config.ts
         env:

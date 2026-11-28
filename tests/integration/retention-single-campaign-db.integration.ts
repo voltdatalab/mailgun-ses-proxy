@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
+import { mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { PrismaMariaDb } from '@prisma/adapter-mariadb'
 import { afterAll, beforeAll, test } from 'vitest'
 import { PrismaClient } from '../../lib/generated'
 import { runSingleCampaign } from '../../service/newsletter-retention-single-campaign'
 import { singleCampaignCiTarget } from './single-campaign-ci-target'
+import { readGhostSnapshotFile } from '../../service/newsletter-retention-ghost-snapshot'
 
 const old = new Date('2020-01-01T00:00:00.000Z')
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
@@ -95,6 +99,25 @@ test('preflight preserves all rows; apply commits and verifies only the selected
         assert.deepEqual(await target.snapshot(), before)
         assert.deepEqual(await run(target, true), { state: 'committed_readback_ok', counts: expected })
         assert.deepEqual(await target.snapshot(), empty)
+    })
+})
+
+test('file preflight checks actual proxy parity; a file cannot certify Ghost after commit', async () => {
+    await withFixtures(async target => {
+        const snapshot = await target.readGhost()
+        const dir = await mkdtemp(join(tmpdir(), 'ghost-file-ci-')), file = join(dir, 'snapshot.json')
+        const pins = { campaignSha256: target.scope.campaignSha256, databaseName: 'fixture', serverUuid, expected: snapshot.totals }
+        const data = { version: 1, campaignSha256: pins.campaignSha256, databaseName: pins.databaseName, serverUuid, readAtUtc: new Date().toISOString(), ...snapshot }
+        const readGhost = async () => (await readGhostSnapshotFile(file, pins)).snapshot
+        const call = (apply: boolean) => runSingleCampaign({proxy,readback,scope:target.scope,apply,readGhost,ghostSource:'snapshot-file'})
+        try {
+            await writeFile(file, JSON.stringify({...data, recipients: data.recipients.map(r => ({...r, digest: hash('wrong-recipient')}))}), {mode:0o600})
+            await assert.rejects(call(true), {message:'preflight_failed: Ghost parity'})
+            await writeFile(file, JSON.stringify(data))
+            assert.equal((await call(false)).state, 'preflight_ok')
+            assert.equal((await call(true)).state, 'committed_proxy_verified_ghost_pending')
+            assert.deepEqual(await target.snapshot(), empty)
+        } finally { await unlink(file); await rmdir(dir) }
     })
 })
 

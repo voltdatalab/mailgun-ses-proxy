@@ -2,6 +2,8 @@ import mariadb from 'mariadb'
 import { PrismaMariaDb } from '@prisma/adapter-mariadb'
 import { PrismaClient } from '../lib/generated/index.js'
 import { runSingleCampaign, type GhostSnapshot } from '../service/newsletter-retention-single-campaign.js'
+import { readGhostSnapshotFile } from '../service/newsletter-retention-ghost-snapshot.js'
+import { ghostStateSha256 } from '../service/newsletter-retention-ghost-state.mjs'
 
 // Standalone process. Never import the application/bootstrap, dotenv, SQS or migrations.
 function requireValue(name: string) {
@@ -22,15 +24,30 @@ function counts(value: string) {
 }
 async function main() {
     const args = process.argv.slice(2)
-    if ((args.length !== 3 && !(args.length === 4 && args[3] === '--apply')) || !/^[a-f0-9]{64}$/.test(args[0]) || args[0].length !== 64) throw new Error('usage')
+    if (args.length < 3 || !/^[a-f0-9]{64}$/.test(args[0]) || args[0].length !== 64) throw new Error('usage')
+    let file: string | undefined, apply = false
+    for (let i = 3; i < args.length; ++i) {
+        if (args[i] === '--apply' && !apply) apply = true
+        else if (args[i] === '--ghost-snapshot' && file === undefined && args[i + 1] && !args[i + 1].startsWith('-')) file = args[++i]
+        else throw new Error('usage')
+    }
     const [campaignSha256, pc, gc] = args
     const [batches, messages, errors, notifications] = counts(pc)
     const expectedGhost = counts(gc)
-    const p = options('NUCLEO_PROXY_DATABASE_URL'), g = options('NUCLEO_GHOST_DATABASE_URL')
+    const p = options('NUCLEO_PROXY_DATABASE_URL'), g = file ? undefined : options('NUCLEO_GHOST_DATABASE_URL')
     const databaseName = requireValue('NUCLEO_PROXY_DATABASE_NAME'), ghostDb = requireValue('NUCLEO_GHOST_DATABASE_NAME')
     const ghostUuid = requireValue('NUCLEO_GHOST_SERVER_UUID'), serverUuid = requireValue('NUCLEO_PROXY_SERVER_UUID'), siteId = requireValue('NUCLEO_SITE_ID')
-    if (databaseName !== p.database || ghostDb !== g.database || (ghostDb === databaseName && ghostUuid === serverUuid)) throw new Error('database pin mismatch')
+    if (databaseName !== p.database || (g && ghostDb !== g.database) || (ghostDb === databaseName && ghostUuid === serverUuid)) throw new Error('database pin mismatch')
+    const pins = { campaignSha256, databaseName: ghostDb, serverUuid: ghostUuid, expected: {recipients:expectedGhost[0], delivered:expectedGhost[1], failed:expectedGhost[2], opened:expectedGhost[3]} }
+    const evidence: { ghostSnapshotSha256?: string; ghostStateSha256?: string } = {}
     const readGhost = async (): Promise<GhostSnapshot> => {
+        if (file) {
+            const {snapshot, sha256} = await readGhostSnapshotFile(file, pins)
+            evidence.ghostSnapshotSha256 = sha256
+            evidence.ghostStateSha256 = ghostStateSha256(pins, snapshot)
+            return snapshot
+        }
+        if (!g) throw new Error('missing configuration')
         const c = await mariadb.createConnection(g)
         try {
             await c.query('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ'); await c.query('SET SESSION TRANSACTION READ ONLY'); await c.query('SET SESSION MAX_EXECUTION_TIME=3000'); await c.query("SET SESSION time_zone='+00:00'"); await c.query('START TRANSACTION WITH CONSISTENT SNAPSHOT')
@@ -48,8 +65,8 @@ async function main() {
     const client = () => new PrismaClient({ adapter:new PrismaMariaDb(p) })
     const proxy = client(), readback = client()
     try {
-        const receipt = await runSingleCampaign({proxy, readback, readGhost, scope:{siteId,campaignSha256,databaseName,serverUuid,expected:{batches,messages,errors,notifications}},apply:args.length===4})
-        console.log(JSON.stringify(receipt))
+        const receipt = await runSingleCampaign({proxy, readback, readGhost, scope:{siteId,campaignSha256,databaseName,serverUuid,expected:{batches,messages,errors,notifications}},apply, ghostSource: file ? 'snapshot-file' : undefined})
+        console.log(JSON.stringify({...receipt, ...evidence}))
     } finally { await Promise.all([proxy.$disconnect(), readback.$disconnect()]) }
 }
 void main().catch((err: unknown) => {
