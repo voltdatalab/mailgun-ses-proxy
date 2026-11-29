@@ -16,7 +16,8 @@ function options(key: string) {
     if (u.protocol !== 'mysql:' || !u.hostname || !u.username || !u.password || !/^\/[A-Za-z0-9_-]+$/.test(u.pathname) || u.hash || u.search) throw new Error('invalid connection configuration')
     // Local tunnel or an authenticated TLS connection; no plaintext remote credentials.
     const local = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)
-    return { host: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 3306), database: u.pathname.slice(1), user: decodeURIComponent(u.username), password: decodeURIComponent(u.password), ssl: local ? undefined : { rejectUnauthorized: true }, timezone: 'Z', connectionLimit: 1, connectTimeout: 5000, acquireTimeout: 5000, socketTimeout: 12000, multipleStatements: false }
+    const pinnedKey = key === 'NUCLEO_PROXY_DATABASE_URL' && local && u.username === 'newsletter_retention' ? {cachingRsaPublicKey:'/etc/nucleo-retention/proxy-rsa-public.pem'} : {}
+    return { ...pinnedKey, host: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 3306), database: u.pathname.slice(1), user: decodeURIComponent(u.username), password: decodeURIComponent(u.password), ssl: local ? undefined : { rejectUnauthorized: true }, timezone: 'Z', connectionLimit: 1, connectTimeout: 5000, acquireTimeout: 5000, socketTimeout: 12000, multipleStatements: false }
 }
 function counts(value: string) {
     if (!/^(0|[1-9]\d{0,4})(,(0|[1-9]\d{0,4})){3}$/.test(value)) throw new Error('invalid counts')

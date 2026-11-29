@@ -11,6 +11,8 @@ Não há migration ou integração com o bootstrap do proxy. O timer só tem efe
 
 ## Primeira simulação, só após provisionamento autorizado
 
+No MySQL com `caching_sha2_password`, provisionar **a chave pública RSA do servidor de autenticação** em `/etc/nucleo-retention/proxy-rsa-public.pem`, a partir de fonte DBA independente. Não é a chave privada nem um segredo; manter íntegra e não gravável pelo serviço. Permite a primeira autenticação e o login após perda do cache sem aceitar chave fornecida por endpoint não validado. Não muda nenhum grant.
+
 ```sh
 systemctl start nucleo-retention@simulation.service
 journalctl -u nucleo-retention@simulation.service -n 50 --no-pager

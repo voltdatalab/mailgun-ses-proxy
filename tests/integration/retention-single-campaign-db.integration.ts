@@ -24,7 +24,18 @@ beforeAll(async () => {
     assert.ok(connection.password === 'ci-password', 'requires disposable fixture credentials')
     const password = process.env.RETENTION_CI_PASSWORD
     assert.ok(password && /^[0-9a-f]{64}$/.test(password), 'requires the ephemeral CI credential')
-    const restricted = { ...connection, user: 'retention_ci', password }
+    // Fixture connection only: pin the engine's public key independently. A
+    // newly created caching_sha2 account has no cached fast authentication.
+    let cachingRsaPublicKey: string | undefined
+    if (engine === 'mysql') {
+        const fixtureConnection = await createConnection(connection)
+        try {
+            const [key] = await fixtureConnection.query("SHOW GLOBAL STATUS LIKE 'Caching_sha2_password_rsa_public_key'")
+            assert.match(key.Value, /^-----BEGIN PUBLIC KEY-----/)
+            cachingRsaPublicKey = key.Value
+        } finally { await fixtureConnection.end() }
+    }
+    const restricted = { ...connection, user: 'retention_ci', password, cachingRsaPublicKey }
     proxy = new PrismaClient({ adapter: new PrismaMariaDb(restricted) })
     readback = new PrismaClient({ adapter: new PrismaMariaDb(restricted) })
     fixture = new PrismaClient({ adapter: new PrismaMariaDb(connection) })

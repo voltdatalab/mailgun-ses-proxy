@@ -78,7 +78,7 @@ export function proxyOptions(env) {
         try { password = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes).replace(/\r?\n$/,'') } finally { bytes.fill(0) }
         check(password.length > 0 && !/[\x00-\x1f\x7f]/.test(password))
     } catch { throw new Error('credential_failed') }
-    return { host:'127.0.0.1', port:3306, user:'newsletter_retention', database, password, connectionLimit:1,
+    return { host:'127.0.0.1', port:3306, user:'newsletter_retention', database, password, connectionLimit:1, cachingRsaPublicKey:'/etc/nucleo-retention/proxy-rsa-public.pem',
         minimumIdle:0, connectTimeout:5000, acquireTimeout:5000, socketTimeout:12000, multipleStatements:false, timezone:'Z' }
 }
 function pins(env) {
