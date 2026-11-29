@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { decodePinnedTotals } from '../../scripts/newsletter-retention-ghost-snapshot.mjs'
+import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
+import { proxyOptions, runRoutine } from '../../scripts/retention-routine.mjs'
+
+const cli = fileURLToPath(new URL('../../scripts/retention-routine.mjs',import.meta.url))
+const campaign = 'a'.repeat(64), ghost = {recipients:1,delivered:1,failed:0,opened:0}, counts = {batches:1,messages:1,errors:0,notifications:2}
+const secret = 'offline$fixture@local', db = 'ghost_fixture', uuid = '12345678-1234-1234-1234-123456789abc'
+const json = obj => JSON.stringify(obj)+'\n'
+const ok = obj => ({stdout:json(obj),stderr:'',status:0,signal:null})
+const fixture = t => {
+    const root = mkdtempSync(path.join(tmpdir(),'ret-routine-')); t.after(() => rmSync(root,{recursive:true,force:true}))
+    const creds = path.join(root,'creds'), work = path.join(root,'RUNNING'), pause = path.join(root,'PAUSE')
+    mkdirSync(creds,{mode:0o700}); const pw = path.join(creds,'proxy-password'); writeFileSync(pw,secret+'\n',{mode:0o400})
+    const env = {NUCLEO_SITE_ID:'fixture',NUCLEO_PROXY_DATABASE_NAME:'proxy_fixture',NUCLEO_PROXY_SERVER_UUID:'mariadb:1:test',NUCLEO_GHOST_DATABASE_NAME:db,
+        NUCLEO_GHOST_SERVER_UUID:uuid,CREDENTIALS_DIRECTORY:creds,NUCLEO_PROXY_DATABASE_URL:'mysql://evil/other',NUCLEO_GHOST_DATABASE_URL:'mysql://untrusted/',
+        NODE_OPTIONS:'--import /untrusted',PATH:'/untrusted',BUN:'/untrusted',AWS_SECRET_ACCESS_KEY:'not-for-children'}
+    const calls = [], snapshots = [], reports = [], sql = [], reads = [], pool = {end:async () => {}}
+    const deps = {
+        root, openPool:async options => { sql.push(options); return pool },
+        report:async s => { reports.push(s) }, observe:async () => ({ok:true,reasons:[]}),
+        ghostTotals:(digest,pins) => { reads.push({digest,pins}); return ghost },
+        discover:async input => {
+            const start = Date.now(), {siteId,databaseName,serverUuid} = input
+            assert.equal(input.proxy,pool)
+            return {version:1,siteId,databaseName,serverUuid,createdAtUtc:new Date(start).toISOString(),cutoffUtc:new Date(start-90*86400_000).toISOString(),
+                campaigns:[{campaignSha256:campaign,counts,ghost:await input.ghostTotals(campaign)}],skips:[]}
+        },
+        spawn:(exe,args,opts) => {
+            calls.push({exe,args,opts}); assert.equal(opts.shell,false); assert.equal(opts.cwd,'/'); assert.ok(!JSON.stringify(args).includes(secret))
+            if (exe === process.execPath) {
+                assert.match(args[0],/\/newsletter-retention-ghost-snapshot\.mjs$/); assert.equal(args[1],campaign)
+                assert.deepEqual(opts.env,{PATH:'/usr/bin:/bin',LANG:'C'})
+                const file = args[2]; assert.equal(path.dirname(file),work); assert.ok(!snapshots.includes(file)); snapshots.push(file)
+                const snap = {version:1,campaignSha256:campaign,databaseName:db,serverUuid:uuid,readAtUtc:new Date().toISOString(),totals:ghost,
+                    recipients:[{digest:'b'.repeat(64),deliveredAt:'2020-01-01T12:00:00.000Z',openedAt:null,failedAt:null}]}
+                writeFileSync(file,json(snap),{mode:0o600,flag:'wx'})
+                return ok({state:'snapshot_written',totals:ghost,ghostStateSha256:ghostStateSha256(snap,snap)})
+            }
+            assert.equal(exe,'/opt/nucleo-retention/bin/bun'); assert.equal(args[0],'--no-env-file'); assert.match(args[1],/\/newsletter-retention-single-campaign\.ts$/)
+            assert.deepEqual(args.slice(2,7),[campaign,'1,1,0,2','1,1,0,0','--ghost-snapshot',snapshots.at(-1)])
+            const url = new URL(opts.env.NUCLEO_PROXY_DATABASE_URL)
+            assert.deepEqual([url.hostname,url.port,url.username,url.pathname,decodeURIComponent(url.password)],['127.0.0.1','3306','newsletter_retention','/proxy_fixture',secret])
+            for (const key of ['NODE_OPTIONS','BUN','AWS_SECRET_ACCESS_KEY','CREDENTIALS_DIRECTORY','NUCLEO_GHOST_DATABASE_URL']) assert.ok(!(key in opts.env))
+            const bytes = readFileSync(args[6]), snap = JSON.parse(bytes)
+            return ok({state:args.includes('--apply') ? 'committed_proxy_verified_ghost_pending' : 'preflight_ok',counts,
+                ghostSnapshotSha256:createHash('sha256').update(bytes).digest('hex'),ghostStateSha256:ghostStateSha256(snap,snap)})
+        },
+    }
+    return {run:(...args) => runRoutine(args,env,deps),root,work,pause,pw,creds,calls,snapshots,reports,sql,reads,env,deps}
+}
+
+test('real CLI help and bad invocation are offline and redact argv', () => {
+    for (const [args,status] of [[['--help'],0],[['apply','../unsafe-private.json'],1],[['nightly','--apply'],1],[['nightly'],1]]) {
+        const result = spawnSync(process.execPath,[cli,...args],{encoding:'utf8',env:{RETENTION_MODE:'APPLY'}})
+        assert.equal(result.status,status); assert.match(result.stdout+result.stderr,status ? /invalid_arguments/ : /Usage:/)
+        assert.doesNotMatch(result.stdout+result.stderr,/unsafe-private/)
+    }
+})
+test('pinned totals distinguish a complete missing row from SQL/transport failure, wrong pins, duplicate or truncated rows', () => {
+    const pins = {databaseName:db,serverUuid:uuid}, I = `I\t${db}\t${uuid}\t2026-01-01T00:00:00.000Z\n`, end = 'E\t2\nEND\n'
+    assert.deepEqual(decodePinnedTotals(I+'T\t1\t1\t0\t0\n'+end,pins),ghost)
+    assert.deepEqual(decodePinnedTotals(I+'T\t24000\t21000\t0\t0\n'+end,pins),{recipients:24000,delivered:21000,failed:0,opened:0})
+    assert.equal(decodePinnedTotals(I+end,pins),null)
+    for (const bad of ['',I,I+'ERROR xyz\n'+end,I+'T\t1\t1\t0\t0\nT\t1\t1\t0\t0\n'+end,I+'E\t1\nEND\n',I.replace(uuid,uuid.toUpperCase())+end]) assert.throws(() => decodePinnedTotals(bad,pins))
+})
+test('credential must be owned and 0400/0600; no symlink, extra link, env password or URL',t => {
+    const f = fixture(t)
+    for (const mode of [0o400,0o600]) { chmodSync(f.pw,mode); assert.equal(proxyOptions(f.env).password,secret) }
+    for (const mode of [0o644,0o660,0o700]) { chmodSync(f.pw,mode); assert.throws(() => proxyOptions(f.env),/^Error: credential_failed$/) }
+    chmodSync(f.pw,0o600); const copy = path.join(f.root,'other'); linkSync(f.pw,copy); assert.throws(() => proxyOptions(f.env),/credential_failed/)
+    unlinkSync(f.pw); symlinkSync(copy,f.pw); assert.throws(() => proxyOptions(f.env),/credential_failed/)
+    unlinkSync(f.pw); assert.throws(() => proxyOptions({...f.env,MYSQL_PWD:secret}),/credential_failed/)
+})
+test('discover, simulate, apply: fixed binaries, counts, private manifest, independent post snapshot and cleaned owned files',async t => {
+    const f = fixture(t), name = 'daily.json', manifest = path.join(f.root,'manifests',name)
+    assert.equal((await f.run('discover',name)).eligible,1); assert.equal(f.calls.length,0)
+    assert.deepEqual(f.reads,[{digest:campaign,pins:{databaseName:db,serverUuid:uuid}}]); assert.equal(statSync(manifest).mode & 0o777,0o600)
+    assert.equal(f.sql[0].host,'127.0.0.1'); assert.equal(f.sql[0].user,'newsletter_retention'); assert.equal(f.sql[0].database,'proxy_fixture')
+    const sim = await f.run('simulate',manifest); assert.equal(sim.receipts[0].state,'preflight_ok'); assert.equal(f.calls.length,2); assert.ok(!f.calls[1].args.includes('--apply'))
+    const apply = await f.run('apply',name); assert.equal(apply.receipts[0].ghostVerified,true); assert.equal(apply.succeeded,1)
+    assert.equal(f.calls.length,5); assert.equal(f.calls[3].args.at(-1),'--apply'); assert.equal(f.reports.length,3)
+    assert.ok(!existsSync(f.work) && !existsSync(f.pause)); assert.ok(f.snapshots.every(file => !existsSync(file)))
+})
+test('nightly defaults simulate, explicit apply only; stop/lock cover discovery through final report',async t => {
+    const f = fixture(t); let overlap, nested = false
+    const discover = f.deps.discover
+    f.deps.discover = async input => {
+        assert.equal(statSync(f.work).mode & 0o777,0o700)
+        if (!nested) { nested = true; overlap = await f.run('nightly') }
+        return discover(input)
+    }
+    f.deps.report = async summary => { assert.ok(existsSync(f.work)); f.reports.push(summary) }
+    assert.equal((await f.run('nightly')).mode,'simulate'); assert.equal(overlap.status,'locked'); assert.equal(f.sql.length,1)
+    f.env.RETENTION_MODE = 'apply'; assert.equal((await f.run('nightly')).receipts[0].ghostVerified,true)
+    assert.equal(readdirSync(path.join(f.root,'manifests')).length,2)
+    writeFileSync(f.pause,'',{mode:0o600}); assert.equal((await f.run('nightly')).status,'paused'); assert.equal(f.sql.length,2)
+})
+test('exact gate reason skips before dispatch and cleans up',async t => {
+    const f = fixture(t); f.deps.observe = () => ({ok:false,reasons:['recent_batches']})
+    const s = await f.run('nightly'); assert.deepEqual(s.skips,{recent_batches:1}); assert.equal(f.calls.length,1); assert.ok(!existsSync(f.work))
+})
+test('typed pre-DML skip vs uncertain result: no stderr forwarding, retries, or automatic unpause',async t => {
+    for (const [failed,reason] of [[{status:1,stdout:'',stderr:json({state:'preflight_failed: Ghost parity'})},'ghost_parity'],
+        [{status:1,stdout:'',stderr:json({state:'commit_unknown'})},'commit_unknown'],
+        [{status:1,stdout:'',stderr:`private diagnostic\n${json({state:'preflight_failed'})}`},'execution_failed'],
+        [{status:0,stdout:json({state:'committed_proxy_verified_ghost_pending',counts,ghostSnapshotSha256:'f'.repeat(64),ghostStateSha256:'e'.repeat(64)}),stderr:''},'invalid_receipt']]) {
+        const f = fixture(t); f.env.RETENTION_MODE = 'apply'; const spawn = f.deps.spawn; let executed = 0
+        f.deps.spawn = (exe,...args) => exe === process.execPath ? spawn(exe,...args) : (++executed,failed)
+        const s = await f.run('nightly'); assert.equal(executed,1); assert.doesNotMatch(JSON.stringify(s),/private diagnostic/)
+        if (reason === 'ghost_parity') { assert.equal(s.skips[reason],1); assert.ok(!existsSync(f.pause)) }
+        else { assert.equal(s.status,'halted'); assert.equal(s.reason,reason); assert.equal((await f.run('nightly')).status,'paused'); assert.equal(executed,1) }
+    }
+})
+test('independent post-check rejects identity, total and recipient-state drift; pending receipt survives',async t => {
+    for (const drift of ['identity','totals','state']) {
+        const f = fixture(t); f.env.RETENTION_MODE = 'apply'; const spawn = f.deps.spawn
+        f.deps.spawn = (exe,args,opts) => {
+            const result = spawn(exe,args,opts)
+            if (exe === process.execPath && f.snapshots.length === 2) {
+                const snap = JSON.parse(readFileSync(args[2]))
+                if (drift === 'identity') snap.serverUuid = '22345678-1234-1234-1234-123456789abc'
+                if (drift === 'totals') snap.totals.opened++
+                if (drift === 'state') snap.recipients[0].digest = 'c'.repeat(64)
+                writeFileSync(args[2],json(snap)); return ok({state:'snapshot_written',totals:snap.totals,ghostStateSha256:ghostStateSha256(snap,snap)})
+            }
+            return result
+        }
+        const s = await f.run('nightly'); assert.equal(s.reason,'ghost_readback_failed'); assert.equal(s.succeeded,0)
+        assert.equal(s.receipts[0].state,'committed_proxy_verified_ghost_pending'); assert.equal(s.receipts[0].ghostVerified,false); assert.ok(existsSync(f.pause))
+    }
+})
+test('failed report latches even after simulation; no resend; foreign file never unlinked',async t => {
+    const f = fixture(t); let n = 0; f.deps.report = () => { ++n; throw new Error('sensitive network details') }
+    await assert.rejects(f.run('nightly'),e => e.message === 'report_failed' && e.summary.receipts[0].state === 'preflight_ok'); assert.equal(n,1); assert.ok(existsSync(f.pause)); assert.ok(!existsSync(f.work))
+    const g = fixture(t); let foreign
+    g.deps.spawn = (_exe,args) => { foreign = args[2]; writeFileSync(foreign,'unknown owner'); return {status:1,stdout:'',stderr:'unsafe_destination'} }
+    await assert.rejects(g.run('nightly')); assert.equal(readFileSync(foreign,'utf8'),'unknown owner'); assert.ok(existsSync(g.work))
+})

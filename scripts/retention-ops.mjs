@@ -1,0 +1,198 @@
+// Standalone adapters. Importing this module starts no clients or workers.
+import { createHash } from 'node:crypto'
+import { constants as F } from 'node:fs'
+import { open, realpath } from 'node:fs/promises'
+import path from 'node:path'
+import { GetQueueAttributesCommand, SQSClient } from '@aws-sdk/client-sqs'
+
+const roles = {
+    newsletter: 'NEWSLETTER_QUEUE', newsletterNotifications: 'NEWSLETTER_NOTIFICATION_QUEUE',
+    transactionalNotifications: 'TRANSACTIONAL_NOTIFICATION_QUEUE',
+}
+const countAttrs = ['ApproximateNumberOfMessages', 'ApproximateNumberOfMessagesNotVisible', 'ApproximateNumberOfMessagesDelayed']
+const labels = Object.keys(roles).flatMap(k => [k, `${k}Dlq`])
+const gateCodes = ['database_unavailable', 'recent_batches', 'queue_config_invalid', 'newsletter_nonempty', 'newsletter_notifications_over_limit',
+    ...labels.map(k => `${k}_unavailable`), ...Object.keys(roles).map(k => `${k}Dlq_nonempty`)]
+function check(value) { if (!value) throw new Error('check_failed') }
+const isCount = n => Number.isSafeInteger(n) && n >= 0
+function count(raw) {
+    const n = Number(raw)
+    check(['string','number','bigint'].includes(typeof raw) && String(n) === String(raw) && isCount(n))
+    return n
+}
+
+// The caller supplies its vetted, fresh MariaDB connection or Prisma client (not
+// a long-running transaction). Bind siteId; recheck DB/server pins in the same
+// single read as the count. Do not acquire another connection using raw inputs.
+async function observeDb(proxy, siteId, env) {
+    check(typeof siteId === 'string' && siteId.length > 0 && siteId === env.NUCLEO_SITE_ID)
+    const db = env.NUCLEO_PROXY_DATABASE_NAME, server = env.NUCLEO_PROXY_SERVER_UUID
+    check(typeof db === 'string' && db.length && typeof server === 'string' && server.length)
+    const identity = server.startsWith('mariadb:') ? "CONCAT('mariadb:', @@server_id, ':', @@hostname)" : '@@server_uuid'
+    const sql = `SELECT DATABASE() AS db, ${identity} AS serverIdentity,
+        TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(3)) DIV 1000 AS observedMs,
+        COUNT(*) AS recentBatches FROM NewsletterBatch WHERE siteId = ? AND created >= UTC_TIMESTAMP(3) - INTERVAL 15 MINUTE`
+    const rows = typeof proxy.query === 'function' ? await proxy.query(sql, [siteId]) : await proxy.$queryRawUnsafe(sql, siteId)
+    check(Array.isArray(rows) && rows.length === 1 && rows[0].db === db && rows[0].serverIdentity === server)
+    return { observedAtUtc: new Date(count(rows[0].observedMs)).toISOString(), recentBatches: count(rows[0].recentBatches) }
+}
+
+// Production uses regional HTTPS queue URLs. Resolve the DLQ only from the
+// returned RedrivePolicy, never from a suffix. Pin both responses to QueueArn.
+function queueRef(region, account, name) {
+    check(/^\d{12}$/.test(account) && /^[\w-]+(?:\.fifo)?$/.test(name) && name.length <= 80)
+    const partition = region.startsWith('cn-') ? 'aws-cn' : region.startsWith('us-gov-') ? 'aws-us-gov' : 'aws'
+    const host = `sqs.${region}.amazonaws.com${partition === 'aws-cn' ? '.cn' : ''}`
+    return { url: `https://${host}/${account}/${name}`, arn: `arn:${partition}:sqs:${region}:${account}:${name}`, account }
+}
+function fromUrl(region, url) {
+    const u = new URL(url), [, account, name] = u.pathname.split('/')
+    const q = queueRef(region, account, name); check(q.url === url); return q
+}
+function fromPolicy(region, account, policy) {
+    const arn = JSON.parse(policy).deadLetterTargetArn
+    const q = queueRef(region, account, arn.split(':').at(-1)); check(q.arn === arn); return q
+}
+async function observeQueues(env, injected) {
+    const queues = {}, reasons = []
+    let client
+    try {
+        const region = env.SQS_REGION || env.AWS_REGION
+        check(typeof region === 'string' && /^[a-z]{2}(?:-[a-z0-9]+)+-\d+$/.test(region))
+        const mains = Object.fromEntries(Object.entries(roles).map(([k,key]) => [k, fromUrl(region, env[key])]))
+        const seen = new Set(Object.values(mains).map(q => q.arn)); check(seen.size === 3)
+        // Provision a dedicated IAM role/profile granting ONLY sqs:GetQueueAttributes
+        // on these six ARNs. Do not pass application keys or ambient env secrets.
+        check(!env.AWS_ACCESS_KEY_ID && !env.AWS_SECRET_ACCESS_KEY && !env.AWS_SESSION_TOKEN)
+        client = injected ?? new SQSClient({ region, endpoint: new URL(mains.newsletter.url).origin,
+            useQueueUrlAsEndpoint: false, maxAttempts: 1 })
+        const signal = AbortSignal.timeout(12000)
+        async function read(q, label, main) {
+            const { Attributes: attrs } = await client.send(new GetQueueAttributesCommand({ QueueUrl: q.url,
+                AttributeNames: ['QueueArn', ...countAttrs, ...(main ? ['RedrivePolicy'] : [])] }), { abortSignal: signal })
+            check(attrs?.QueueArn === q.arn)
+            const [visible,inflight,delayed] = countAttrs.map(k => { check(typeof attrs[k] === 'string'); return count(attrs[k]) })
+            queues[label] = { visible, inflight, delayed, observedAtUtc: new Date().toISOString() }
+            const any = visible !== 0 || inflight !== 0 || delayed !== 0
+            if (main && label === 'newsletter' && any) reasons.push('newsletter_nonempty')
+            if (main && label === 'newsletterNotifications' && visible + inflight > 100) reasons.push('newsletter_notifications_over_limit')
+            if (!main && any) reasons.push(`${label}_nonempty`)
+            return attrs.RedrivePolicy
+        }
+        await Promise.all(Object.entries(mains).map(async ([label,q]) => {
+            let policy
+            try { policy = await read(q, label, true) } catch { reasons.push(`${label}_unavailable`) }
+            const dlq = `${label}Dlq`
+            try {
+                const target = fromPolicy(region, q.account, policy)
+                check(!seen.has(target.arn)); seen.add(target.arn)
+                await read(target, dlq, false)
+            } catch { reasons.push(`${dlq}_unavailable`) }
+        }))
+    } catch { reasons.push('queue_config_invalid') }
+    finally { if (!injected) client?.destroy() }
+    return { queues, reasons: reasons.sort() }
+}
+
+/** Always check `result.ok === true`. SQS counts are approximate point-in-time observations, not a lock. */
+export async function operationalGate(proxy, siteId, { env = process.env, sqs } = {}) {
+    const [database, { queues, reasons }] = await Promise.all([
+        observeDb(proxy, siteId, env).catch(() => null), observeQueues(env, sqs),
+    ])
+    if (!database) reasons.unshift('database_unavailable')
+    else if (database.recentBatches !== 0) reasons.unshift('recent_batches')
+    return { ok: reasons.length === 0, reasons, database, queues }
+}
+
+const chatId = -1003911081648, threadId = 43569
+const statuses = new Set([...gateCodes, 'ok', 'completed', 'paused', 'limit', 'limit_reached', 'locked', 'concurrent_run', 'skipped', 'blocked',
+    'preflight_ok', 'preflight_failed', 'delete_failed', 'commit_unknown', 'committed_readback_failed', 'committed_readback_ok',
+    'committed_proxy_verified_ghost_pending', 'ghost_read_failed', 'ghost_state_mismatch', 'operational_gate_failed', 'execution_failed', 'failed',
+    'halted', 'invalid_input', 'control_path_failed', 'lock_exists', 'pause_present', 'gate_failed', 'invalid_receipt', 'ghost_readback_failed',
+    'batch_failed', 'ghost_parity', 'database_identity_or_schema', 'scope_count_age_or_correlation', 'queue_busy', 'queue_gate',
+    'ghost_unavailable', 'ghost_mismatch', 'count_drift', 'too_recent', 'ambiguous_scope', 'scope_mismatch', 'not_eligible',
+    'out_of_scope', 'ambiguous', 'orphan', 'unmatched', 'oversize', 'other_manifest_skip', 'deferred', 'credential_failed', 'retention_discovery_failed', 'discovery_budget_exceeded', 'manifest_load_failed', 'manifest_save_failed', 'unsafe_state', 'invalid_configuration'])
+const safeStatus = s => statuses.has(s) ? s : 'other'
+const digest = s => typeof s === 'string' && s.length === 64 && /^[0-9a-f]+$/.test(s)
+const counts = ['total','limit','selected','available','discovered','eligible','attempted','processed','succeeded','simulated','committed','applied','skipped','failed','remaining','batches','messages','errors','notifications','recipients','delivered','opened']
+function project(record) {
+    const out = []
+    for (const k of ['state','status','reason']) if (typeof record?.[k] === 'string') out.push(`${k}=${safeStatus(record[k])}`)
+    for (const k of counts) {
+        const n = record?.counts?.[k] ?? record?.totals?.[k] ?? record?.[k]
+        if (isCount(n)) out.push(`${k}=${n}`)
+    }
+    if (typeof record?.ghostVerified === 'boolean') out.push(`ghostVerified=${record.ghostVerified}`)
+    for (const k of ['receiptSha256','campaignSha256','stoppedCampaignSha256','manifestSha256','ghostSnapshotSha256','ghostStateSha256']) {
+        if (digest(record?.[k])) out.push(`${k}=${record[k]}`)
+    }
+    return out.join(' ') || 'details_unavailable'
+}
+function reportParts(summary) {
+    const lines = ['Núcleo retention', project(summary)]
+    if (['simulate','simulation','apply'].includes(summary?.mode)) lines.push(`mode=${summary.mode}`)
+    const reasons = new Map()
+    function addReason(reason, n) {
+        const key = safeStatus(reason), next = (reasons.get(key) ?? 0) + n
+        check(isCount(next)); reasons.set(key, next)
+    }
+    if (Array.isArray(summary?.reasons)) for (const r of summary.reasons) addReason(r, 1)
+    else for (const [k,n] of Object.entries(summary?.reasons ?? {})) if (isCount(n)) addReason(k, n)
+    for (const [k,n] of Object.entries(summary?.skips ?? {})) if (isCount(n)) addReason(k, n)
+    if (reasons.size) lines.push(`reasons: ${[...reasons].sort().map(([k,n]) => `${k}=${n}`).join(' ')}`)
+    const receipts = summary?.receipts
+    if (Array.isArray(receipts)) {
+        lines.push(`receipts=${receipts.length}`)
+        const hash = createHash('sha256')
+        let shown = 0
+        for (const r of receipts) {
+            const line = project(r)
+            hash.update(line + '\n')
+            if (shown < 100) { lines.push(`receipt: ${line}`); shown++ }
+        }
+        lines.push(`receipts_omitted=${receipts.length - shown}`, `projectedReceiptsSha256=${hash.digest('hex')}`)
+    }
+    const parts = []; let text = ''
+    for (const line of lines) {
+        check(line.length <= 4000)
+        if (text.length + 1 + line.length > 4000) { parts.push(text); text = '' }
+        text += (text ? '\n' : '') + line
+    }
+    parts.push(text)
+    return parts.length === 1 ? parts : parts.map((part, i) => `Núcleo retention ${i + 1}/${parts.length}\n${part}`)
+}
+
+// systemd LoadCredential=telegram-token:... ; never accept the token from env,
+// argv, the report, or a URL override. Pin the private directory while opening.
+async function botToken() {
+    const dir = process.env.CREDENTIALS_DIRECTORY
+    check(typeof dir === 'string' && path.isAbsolute(dir) && await realpath(dir) === dir)
+    const safeOwner = uid => uid === process.geteuid() || uid === 0
+    const d = await open(dir, F.O_DIRECTORY | F.O_NOFOLLOW | F.O_RDONLY)
+    try {
+        const ds = await d.stat(); check(safeOwner(ds.uid) && !(ds.mode & 0o077))
+        const f = await open(`/proc/self/fd/${d.fd}/telegram-token`, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK)
+        try {
+            const s = await f.stat(); check(s.isFile() && safeOwner(s.uid) && !(s.mode & 0o177) && s.nlink === 1 && s.size > 0 && s.size <= 256)
+            const token = (await f.readFile('utf8')).replace(/\r?\n$/, '')
+            check(/^[1-9]\d{0,19}:[A-Za-z0-9_-]{20,128}$/.test(token)); return token
+        } finally { await f.close() }
+    } finally { await d.close() }
+}
+
+/** Capped plain-text messages. Never retry a failed/ambiguous delivery automatically. */
+export async function sendTopicReport(summary) {
+    try {
+        const parts = reportParts(summary), token = await botToken(), messageIds = []
+        for (const text of parts) {
+            const resp = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, { method: 'POST', redirect: 'error',
+                signal: AbortSignal.timeout(10000), headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ chat_id: chatId, message_thread_id: threadId, text, protect_content: true }) })
+            check(resp.ok)
+            const { ok, result } = await resp.json()
+            check(ok === true && result?.chat?.id === chatId && result.message_thread_id === threadId && isCount(result.message_id) && result.message_id > 0 && result.text === text)
+            check(!messageIds.includes(result.message_id)); messageIds.push(result.message_id)
+        }
+        return { chatId, threadId, messageIds, reportSha256: createHash('sha256').update(parts.join('\n')).digest('hex') }
+    } catch { throw new Error('topic_report_failed') } // fetch errors may contain the bot token
+}

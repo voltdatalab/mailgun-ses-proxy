@@ -1,0 +1,35 @@
+[Unit]
+Description=Núcleo newsletter retention (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=nuclia
+WorkingDirectory=/opt/nucleo-retention/release
+StateDirectory=nucleo-retention
+StateDirectoryMode=0700
+Environment=RETENTION_MODE=simulate RETENTION_LIMIT=10
+EnvironmentFile=/etc/nucleo-retention/pins.env
+LoadCredential=proxy-password:/etc/nucleo-retention/secrets/proxy-password
+LoadCredential=telegram-token:/etc/nucleo-retention/secrets/telegram-token
+# The DBA/operator must first pin the verified MySQL task's network namespace.
+# An absent namespace fails closed. No published port or DB filesystem mount.
+NetworkNamespacePath=/run/netns/nucleo-retention-proxy
+ExecStart=/bin/sh /opt/nucleo-retention/release/ops/retention/run-unit.sh %i
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+InaccessiblePaths=-/run/docker.sock -/run/containerd
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+MemoryMax=512M
+MemorySwapMax=0
+Restart=no
+TimeoutStartSec=50min

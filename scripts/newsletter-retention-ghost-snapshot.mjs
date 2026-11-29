@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { constants as F, openSync, closeSync, fstatSync, fsyncSync, linkSync, lstatSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { userInfo } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ghostStateSha256 } from '../service/newsletter-retention-ghost-state.mjs'
@@ -46,7 +46,7 @@ export function failureReceipt(state, error) {
     return state === 'ghost_read_failed' && error instanceof GhostReadError && error.mysqlErrorCode
         ? { state, mysqlErrorCode: error.mysqlErrorCode } : { state }
 }
-function readGhost(campaign) {
+function readGhost(campaign, totalsOnly = false) {
     requireTrue(isDigest(campaign)) // sole variable in the SQL stream
     // Sample time immediately BEFORE opening the read view, never after data transfer.
     // A scalar subquery with two matches errors; zero matches produces no totals row.
@@ -60,26 +60,45 @@ START TRANSACTION WITH CONSISTENT SNAPSHOT;
 SELECT 'I', DATABASE(), @@server_uuid, ${isoSql('@snapshot_start')};
 SET @email_id=(SELECT id FROM emails WHERE SHA2(id,256)=@campaign LIMIT 2);
 SELECT 'T', email_count, delivered_count, failed_count, opened_count FROM emails WHERE id=@email_id;
-SELECT 'R', SHA2(LOWER(TRIM(member_email)),256), ${isoSql('delivered_at')}, ${isoSql('failed_at')}, ${isoSql('opened_at')} FROM email_recipients WHERE email_id=@email_id LIMIT ${maxRows + 1};
+${totalsOnly ? '' : `SELECT 'R', SHA2(LOWER(TRIM(member_email)),256), ${isoSql('delivered_at')}, ${isoSql('failed_at')}, ${isoSql('opened_at')} FROM email_recipients WHERE email_id=@email_id LIMIT ${maxRows + 1};`}
 SELECT 'E', COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name IN ('emails','email_recipients') AND engine='InnoDB';
 ROLLBACK;
 SELECT 'END';
 `
     const ssh = spawnSync('/usr/bin/ssh', [
-        '-F', '/dev/null', '-T', '-i', path.join(homedir(), '.ssh/id_ed25519_archlinux'),
+        '-F', '/dev/null', '-T', '-i', path.join(userInfo().homedir, '.ssh/id_ed25519_archlinux'),
         '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
         '-o', 'PreferredAuthentications=publickey', '-o', 'StrictHostKeyChecking=yes',
         '-o', 'UpdateHostKeys=no', '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
         '-o', 'ConnectTimeout=5', '-o', 'ConnectionAttempts=1', 'nuclia@10.0.0.1',
         `exec /usr/bin/timeout -k 2s 20s sh -c ${shellQuote(remoteCommand)}`,
     ], { input: sql, encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024,
-        stdio: ['pipe', 'pipe', 'pipe'] })
+        env: { PATH: '/usr/bin:/bin', LANG: 'C' }, stdio: ['pipe', 'pipe', 'pipe'] })
     return sshOutput(ssh)
 }
 
 function timestamp(value) {
     requireTrue(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) && new Date(value).toISOString() === value)
     return value
+}
+// No proxy input, no recipient scan. Only a successful, complete read on the
+// independently pinned Ghost identity may turn an absent totals row into null.
+export function decodePinnedTotals(wire, {databaseName, serverUuid}) {
+    const lines = wire.split('\n')
+    requireTrue(lines.pop() === '' && lines.pop() === 'END' && lines.pop() === 'E\t2')
+    const fields = lines.shift()?.split('\t')
+    requireTrue(fields?.length === 4 && fields[0] === 'I' && fields[1] === databaseName && fields[2] === serverUuid)
+    timestamp(fields[3])
+    if (lines.length === 0) return null
+    const [tag,...raw] = lines[0].split('\t')
+    requireTrue(lines.length === 1 && tag === 'T' && raw.length === 4 && raw.every(x => /^(?:0|[1-9]\d*)$/.test(x) && Number.isSafeInteger(Number(x))))
+    const [recipients,delivered,failed,opened] = raw.map(Number)
+    requireTrue([delivered,failed,opened].every(n => n <= recipients))
+    return {recipients,delivered,failed,opened}
+}
+export function readPinnedGhostTotals(campaignSha256, pins) {
+    try { return decodePinnedTotals(readGhost(campaignSha256, true), pins) }
+    catch { throw new Error('ghost_read_failed') }
 }
 export function decode(wire, campaignSha256) {
     const lines = wire.split('\n')
