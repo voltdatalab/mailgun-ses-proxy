@@ -1,35 +1,21 @@
 [Unit]
-Description=Núcleo newsletter retention (%i)
+Description=Núcleo newsletter retention controller (%i)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
+# No EnvironmentFile, credentials, service-writable checkout or namespace here.
+# systemd.exec(5): NetworkNamespacePath must exist at fork, including '+'
+# hooks on systemd 249. Only the separately sandboxed worker joins the namespace.
 Type=oneshot
 User=nuclia
-WorkingDirectory=/opt/nucleo-retention/release
-StateDirectory=nucleo-retention
-StateDirectoryMode=0700
-Environment=RETENTION_MODE=simulate RETENTION_LIMIT=10
-EnvironmentFile=/etc/nucleo-retention/pins.env
-LoadCredential=proxy-password:/etc/nucleo-retention/secrets/proxy-password
-LoadCredential=telegram-token:/etc/nucleo-retention/secrets/telegram-token
-# The DBA/operator must first pin the verified MySQL task's network namespace.
-# An absent namespace fails closed. No published port or DB filesystem mount.
-NetworkNamespacePath=/run/netns/nucleo-retention-proxy
-ExecStart=/bin/sh /opt/nucleo-retention/release/ops/retention/run-unit.sh %i
+WorkingDirectory=/
+UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT PYTHONPATH PYTHONHOME
+ExecStartPre=+/usr/bin/python3 -I /usr/local/libexec/nucleo-retention-netns.py prepare %i
+ExecStart=+/usr/bin/python3 -I /usr/local/libexec/nucleo-retention-netns.py run %i
+ExecStopPost=+/usr/bin/python3 -I /usr/local/libexec/nucleo-retention-netns.py clean %i
 UMask=0077
-NoNewPrivileges=yes
-CapabilityBoundingSet=
-PrivateTmp=yes
-PrivateDevices=yes
-ProtectSystem=strict
-ProtectHome=read-only
-InaccessiblePaths=-/run/docker.sock -/run/containerd
-ProtectKernelTunables=yes
-ProtectControlGroups=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LimitCORE=0
-MemoryMax=512M
-MemorySwapMax=0
 Restart=no
-TimeoutStartSec=50min
+TimeoutStartSec=55min
+TimeoutStopSec=3min

@@ -231,7 +231,7 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         }
     }
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (import.meta.main) {
     process.umask(0o077)
     try {
         const result = await runRoutine(process.argv.slice(2)); console.log(result.help ?? JSON.stringify(result))

@@ -5,10 +5,7 @@ import { open, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { GetQueueAttributesCommand, SQSClient } from '@aws-sdk/client-sqs'
 
-const roles = {
-    newsletter: 'NEWSLETTER_QUEUE', newsletterNotifications: 'NEWSLETTER_NOTIFICATION_QUEUE',
-    transactionalNotifications: 'TRANSACTIONAL_NOTIFICATION_QUEUE',
-}
+import { fromPolicy, mainQueues, roles } from './retention-queue-refs.mjs'
 const countAttrs = ['ApproximateNumberOfMessages', 'ApproximateNumberOfMessagesNotVisible', 'ApproximateNumberOfMessagesDelayed']
 const labels = Object.keys(roles).flatMap(k => [k, `${k}Dlq`])
 const gateCodes = ['database_unavailable', 'recent_batches', 'queue_config_invalid', 'newsletter_nonempty', 'newsletter_notifications_over_limit',
@@ -37,34 +34,16 @@ async function observeDb(proxy, siteId, env) {
     return { observedAtUtc: new Date(count(rows[0].observedMs)).toISOString(), recentBatches: count(rows[0].recentBatches) }
 }
 
-// Production uses regional HTTPS queue URLs. Resolve the DLQ only from the
-// returned RedrivePolicy, never from a suffix. Pin both responses to QueueArn.
-function queueRef(region, account, name) {
-    check(/^\d{12}$/.test(account) && /^[\w-]+(?:\.fifo)?$/.test(name) && name.length <= 80)
-    const partition = region.startsWith('cn-') ? 'aws-cn' : region.startsWith('us-gov-') ? 'aws-us-gov' : 'aws'
-    const host = `sqs.${region}.amazonaws.com${partition === 'aws-cn' ? '.cn' : ''}`
-    return { url: `https://${host}/${account}/${name}`, arn: `arn:${partition}:sqs:${region}:${account}:${name}`, account }
-}
-function fromUrl(region, url) {
-    const u = new URL(url), [, account, name] = u.pathname.split('/')
-    const q = queueRef(region, account, name); check(q.url === url); return q
-}
-function fromPolicy(region, account, policy) {
-    const arn = JSON.parse(policy).deadLetterTargetArn
-    const q = queueRef(region, account, arn.split(':').at(-1)); check(q.arn === arn); return q
-}
-async function observeQueues(env, injected) {
+export async function observeQueues(env, injected) {
     const queues = {}, reasons = []
     let client
     try {
-        const region = env.SQS_REGION || env.AWS_REGION
-        check(typeof region === 'string' && /^[a-z]{2}(?:-[a-z0-9]+)+-\d+$/.test(region))
-        const mains = Object.fromEntries(Object.entries(roles).map(([k,key]) => [k, fromUrl(region, env[key])]))
-        const seen = new Set(Object.values(mains).map(q => q.arn)); check(seen.size === 3)
+        const { region, mains } = mainQueues(env)
+        const seen = new Set(Object.values(mains).map(q => q.arn))
         // Provision a dedicated IAM role/profile granting ONLY sqs:GetQueueAttributes
         // on these six ARNs. Do not pass application keys or ambient env secrets.
         check(!env.AWS_ACCESS_KEY_ID && !env.AWS_SECRET_ACCESS_KEY && !env.AWS_SESSION_TOKEN)
-        client = injected ?? new SQSClient({ region, endpoint: new URL(mains.newsletter.url).origin,
+        client = injected ?? new SQSClient({ region, credentials: await queueCredentials(env), endpoint: new URL(mains.newsletter.url).origin,
             useQueueUrlAsEndpoint: false, maxAttempts: 1 })
         const signal = AbortSignal.timeout(12000)
         async function read(q, label, main) {
@@ -164,20 +143,57 @@ function reportParts(summary) {
 
 // systemd LoadCredential=telegram-token:... ; never accept the token from env,
 // argv, the report, or a URL override. Pin the private directory while opening.
-async function botToken() {
-    const dir = process.env.CREDENTIALS_DIRECTORY
+async function credentialText(dir, name, max) {
     check(typeof dir === 'string' && path.isAbsolute(dir) && await realpath(dir) === dir)
     const safeOwner = uid => uid === process.geteuid() || uid === 0
     const d = await open(dir, F.O_DIRECTORY | F.O_NOFOLLOW | F.O_RDONLY)
     try {
         const ds = await d.stat(); check(safeOwner(ds.uid) && !(ds.mode & 0o077))
-        const f = await open(`/proc/self/fd/${d.fd}/telegram-token`, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK)
+        const f = await open(`/proc/self/fd/${d.fd}/${name}`, F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK)
         try {
-            const s = await f.stat(); check(s.isFile() && safeOwner(s.uid) && !(s.mode & 0o177) && s.nlink === 1 && s.size > 0 && s.size <= 256)
-            const token = (await f.readFile('utf8')).replace(/\r?\n$/, '')
-            check(/^[1-9]\d{0,19}:[A-Za-z0-9_-]{20,128}$/.test(token)); return token
+            const s = await f.stat(); check(s.isFile() && safeOwner(s.uid) && [0o400,0o600].includes(s.mode & 0o7777) && s.nlink === 1 && s.size > 0 && s.size <= max)
+            return await f.readFile('utf8')
         } finally { await f.close() }
     } finally { await d.close() }
+}
+
+async function botToken() {
+    const token = (await credentialText(process.env.CREDENTIALS_DIRECTORY, 'telegram-token', 256)).replace(/\r?\n$/, '')
+    check(/^[1-9]\d{0,19}:[A-Za-z0-9_-]{20,128}$/.test(token)); return token
+}
+
+// This unit's one static-key profile. No SDK credential chain, command, second
+// profile, implicit role assumption, home configuration or metadata fallback.
+export async function queueCredentials(env) {
+    const dir = env.CREDENTIALS_DIRECTORY
+    check(typeof dir === 'string' && env.AWS_SHARED_CREDENTIALS_FILE === path.join(dir, 'aws-credentials') &&
+        (env.AWS_PROFILE === undefined || env.AWS_PROFILE === 'nucleo-retention'))
+    const lines = (await credentialText(dir, 'aws-credentials', 8192)).split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+    check(lines.shift() === '[nucleo-retention]')
+    const fields = new Map()
+    for (const line of lines) {
+        const m = /^(aws_access_key_id|aws_secret_access_key|aws_session_token)\s*=\s*([A-Za-z0-9/+=_-]+)$/.exec(line)
+        check(m && !fields.has(m[1])); fields.set(m[1], m[2])
+    }
+    const accessKeyId = fields.get('aws_access_key_id'), secretAccessKey = fields.get('aws_secret_access_key')
+    check(accessKeyId && secretAccessKey)
+    return {accessKeyId, secretAccessKey, ...(fields.has('aws_session_token') ? {sessionToken:fields.get('aws_session_token')} : {})}
+}
+
+export async function checkTelegramAccess() {
+    try {
+        const token = await botToken()
+        async function get(method) {
+            const resp = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+                method:'GET', redirect:'error', signal:AbortSignal.timeout(10000),
+            })
+            check(resp.ok); const {ok,result} = await resp.json(); check(ok === true); return result
+        }
+        const me = await get('getMe')
+        check(me?.is_bot === true && String(me.id) === token.split(':')[0])
+        const chat = await get(`getChat?chat_id=${chatId}`)
+        check(chat?.id === chatId && chat.type === 'supergroup' && chat.is_forum === true)
+    } catch { throw new Error('telegram_access_failed') }
 }
 
 /** Capped plain-text messages. Never retry a failed/ambiguous delivery automatically. */

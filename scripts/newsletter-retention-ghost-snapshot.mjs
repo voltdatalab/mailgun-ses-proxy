@@ -46,6 +46,17 @@ export function failureReceipt(state, error) {
     return state === 'ghost_read_failed' && error instanceof GhostReadError && error.mysqlErrorCode
         ? { state, mysqlErrorCode: error.mysqlErrorCode } : { state }
 }
+// Shared with the access check: same identity, host key policy and route.
+export function ghostSshArgs(remote) {
+    return [
+        '-F', '/dev/null', '-T', '-i', path.join(userInfo().homedir, '.ssh/id_ed25519_archlinux'),
+        '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
+        '-o', 'PreferredAuthentications=publickey', '-o', 'StrictHostKeyChecking=yes',
+        '-o', 'UpdateHostKeys=no', '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
+        '-o', 'ConnectTimeout=5', '-o', 'ConnectionAttempts=1', 'nuclia@10.0.0.1',
+        remote,
+    ]
+}
 function readGhost(campaign, totalsOnly = false) {
     requireTrue(isDigest(campaign)) // sole variable in the SQL stream
     // Sample time immediately BEFORE opening the read view, never after data transfer.
@@ -65,14 +76,9 @@ SELECT 'E', COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE(
 ROLLBACK;
 SELECT 'END';
 `
-    const ssh = spawnSync('/usr/bin/ssh', [
-        '-F', '/dev/null', '-T', '-i', path.join(userInfo().homedir, '.ssh/id_ed25519_archlinux'),
-        '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none',
-        '-o', 'PreferredAuthentications=publickey', '-o', 'StrictHostKeyChecking=yes',
-        '-o', 'UpdateHostKeys=no', '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
-        '-o', 'ConnectTimeout=5', '-o', 'ConnectionAttempts=1', 'nuclia@10.0.0.1',
+    const ssh = spawnSync('/usr/bin/ssh', ghostSshArgs(
         `exec /usr/bin/timeout -k 2s 20s sh -c ${shellQuote(remoteCommand)}`,
-    ], { input: sql, encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024,
+    ), { input: sql, encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024,
         env: { PATH: '/usr/bin:/bin', LANG: 'C' }, stdio: ['pipe', 'pipe', 'pipe'] })
     return sshOutput(ssh)
 }
@@ -190,4 +196,4 @@ try {
     console.error(JSON.stringify(failureReceipt(state, error))); process.exitCode = 1
 }
 }
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main()
+if (import.meta.main) main()

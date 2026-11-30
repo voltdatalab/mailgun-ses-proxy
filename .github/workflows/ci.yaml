@@ -33,8 +33,12 @@ jobs:
       - run: npx prisma generate
       - run: npm run lint
       - run: npm run typecheck
+      - name: Test automatic namespace lifecycle offline (no privileges or Docker)
+        run: python3 -IB tests/scripts/test_retention_netns.py -v
+      - name: Prove real FD bind and cleanup in private hosted-runner namespaces
+        run: sudo --preserve-env=RUNNER_ENVIRONMENT,GITHUB_ACTIONS /usr/bin/unshare --mount --net --propagation private -- /usr/bin/python3 -IB tests/scripts/retention-netns-kernel.py
       - name: Test routine orchestrator, simulation and topic reporting offline
-        run: node --test tests/scripts/retention-routine.node.mjs tests/scripts/retention-ops.node.mjs
+        run: node --test tests/scripts/retention-routine.node.mjs tests/scripts/retention-ops.node.mjs tests/scripts/retention-access.node.mjs
       - name: Regression-test CI subprocess failures and bounded cleanup
         run: node --test tests/scripts/retention-ci-processes.node.mjs tests/scripts/retention-ci-userns.node.mjs tests/scripts/retention-ci-teardown.node.mjs tests/scripts/retention-ci-scratch.node.mjs tests/scripts/retention-historical-db.node.mjs tests/scripts/retention-historical-db-report.node.mjs tests/scripts/retention-readonly-preflight.node.mjs
         env:
