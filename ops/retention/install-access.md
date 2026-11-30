@@ -2,7 +2,7 @@
 
 **Procedimento futuro; não executar na revisão.** A identidade, a política e a chave IAM já existem. São três decisões diferentes: conferir a permissão existente, instalar a credencial no N02 e testar a unidade com rede. Uma não autoriza a seguinte. Nenhuma autoriza mudar IAM, simular envio, habilitar timer, executar `apply` ou mudar o proxy. Nunca publicar inventário, conta, URLs, chaves, bot ou respostas de API.
 
-**Ordem das fases de [INSTALL.md](INSTALL.md):** o inventário pode ser reunido na fase 1; o gerador do §1 depende da **release já instalada e conferida na fase 2** ([publicação](install-release.md)), não do DBA nem das credenciais. A conferência de Felippe em [iam-policy.md](iam-policy.md) usa a política esperada do §1; seu resultado não é autorização para abrir o cofre. Só na **fase 4**, com essa conferência válida e aprovação específica, Felippe executa §§2–3. O §4 é o teste da **fase 7**, depois dos pins da fase 5 e das unidades da fase 6. Pode parar ao fim de qualquer etapa; ao retomar, reconfira autorização, alvo, proveniência e estado dos arquivos. Não repita uma publicação confirmada nem trate um arquivo preexistente como recibo.
+**Ordem das fases de [INSTALL.md](INSTALL.md):** o inventário pode ser reunido na fase 1; o gerador do §1 depende da **release já instalada e conferida na fase 2** ([publicação](install-release.md)), não do DBA nem das credenciais. A conferência de Felippe em [iam-policy.md](iam-policy.md) usa a política esperada do §1; seu resultado não é autorização para abrir o cofre. A comparação do §2 pertence à **fase 2C**; só na **fase 4**, com essa conferência válida e aprovação específica, Felippe materializa os segredos dos §§2–3. O §4 remete ao teste da **fase 5**, depois dos blocos de pins e de unidades da mesma fase. Pode parar ao fim de qualquer etapa; ao retomar, reconfira autorização, alvo, proveniência e estado dos arquivos. Não repita uma publicação confirmada nem trate um arquivo preexistente como recibo.
 
 ## 1. Preparar o inventário e gerar a política **sem rede**
 
@@ -139,15 +139,7 @@ O helper abre o arquivo local sem seguir links, aceita apenas atribuições simp
 
 ## 4. Verificar na unidade real, sem nenhuma campanha
 
-Somente na fase 7, com aprovação de rede, pins e unidades das fases 5–6 já conferidos, confirme o pin independente da chave do host SSH existente e o procedimento aprovado do N02 para preparar o namespace efêmero `/run/netns/nucleo-retention-proxy` por ativação. Não monte o caminho manualmente nem aceite host key nova automaticamente. O controlador prepara, inicia um worker com o mesmo namespace da rotina e limpa a montagem; nunca inicie o worker diretamente. Exija release/unidades aprovadas **com timer desligado**. O ramo `check` do wrapper deve executar `node scripts/retention-access-check.mjs check` com o Node da release. Não use shell de login, `sudo -u`, `curl` do host, `systemd-run` em outro namespace ou uma descoberta sem candidatas como prova de acesso.
-
-```sh
-inicio=$(date '+%Y-%m-%d %H:%M:%S.%6N')
-systemctl start nucleo-retention@check.service
-systemctl show nucleo-retention@check.service -p Result -p ExecMainStatus
-journalctl -u 'nucleo-retention-worker@*-check.service' --since "$inicio" -o cat --no-pager --grep='^\{"ok":'
-test ! -e /run/netns/nucleo-retention-proxy && test ! -L /run/netns/nucleo-retention-proxy
-```
+Na **fase 5**, depois dos blocos de pins e de unidades, execute somente o bloco oficial em [install-units.md §3](install-units.md#teste-de-acesso). Confirme o pin independente da chave do host SSH e a release aprovada. O controlador prepara o namespace por ativação, inicia o worker e limpa a montagem. O ramo `check` do wrapper usa o Node da release e a sonda `retention-access-check.mjs`. Não monte o caminho à mão, não inicie o worker diretamente e não aceite uma host key nova automaticamente. Um teste no host, em outro namespace ou uma descoberta sem candidatas não comprova acesso.
 
 Exija `Result=success`, `ExecMainStatus=0` e, no journal do **worker** com o namespace conferido antes do `exec`, o recibo desta ativação `{"ok":true,"ssh":true,"sqs":true,"telegram":true}`. Não é necessário criar manifesto ou encontrar campanha: o script `check` não chama descoberta, executor, banco, Docker ou relator. A preparação privilegiada do namespace pelo controlador é uma atividade distinta e só pode ocorrer na janela autorizada. Cada sonda dá uma prova positiva:
 
