@@ -139,6 +139,8 @@ O helper abre o arquivo local sem seguir links, aceita apenas atribuições simp
 
 ## 4. Verificar na unidade real, sem nenhuma campanha
 
+Antes do teste, exija release e unidades aprovadas e o timer desligado. Não use shell de login, `sudo -u`, `curl` do host nem `systemd-run` em outro namespace como prova de acesso.
+
 Na **fase 5**, depois dos blocos de pins e de unidades, execute somente o bloco oficial em [install-units.md §3](install-units.md#teste-de-acesso). Confirme o pin independente da chave do host SSH e a release aprovada. O controlador prepara o namespace por ativação, inicia o worker e limpa a montagem. O ramo `check` do wrapper usa o Node da release e a sonda `retention-access-check.mjs`. Não monte o caminho à mão, não inicie o worker diretamente e não aceite uma host key nova automaticamente. Um teste no host, em outro namespace ou uma descoberta sem candidatas não comprova acesso.
 
 Exija `Result=success`, `ExecMainStatus=0` e, no journal do **worker** com o namespace conferido antes do `exec`, o recibo desta ativação `{"ok":true,"ssh":true,"sqs":true,"telegram":true}`. Não é necessário criar manifesto ou encontrar campanha: o script `check` não chama descoberta, executor, banco, Docker ou relator. A preparação privilegiada do namespace pelo controlador é uma atividade distinta e só pode ocorrer na janela autorizada. Cada sonda dá uma prova positiva:
