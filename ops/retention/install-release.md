@@ -4,6 +4,8 @@
 
 ## 1. Aprovar a origem e preparar insumos públicos — revisor + construtor
 
+**Preparação da fase 2A.** Claude Code (T3) é o construtor. Usa a VM descartável do UTM no Mac de Felippe: Ubuntu 22.04.5 amd64 emulada, glibc 2.35, OpenSSL 3.0.2; usuário `builder` sem sudo, sem credenciais e sem `ssh-agent`. Só a obtenção dos insumos públicos usa rede; retirar o acesso externo antes da geração e mantê-lo desligado até o fim. O N02 não acessa essa VM. Felippe designa o revisor: agente de **outro provedor**, em VM separada e compatível, sem reutilizar a árvore nem o cache de T3. O Mac de Felippe é a estação de transferência; a aprovação do build não autoriza a promoção.
+
 O revisor registra **fora do Git**, após a revisão final e CI, o repositório, o SHA completo do **commit que contém a versão aprovada**, plataforma, pins abaixo e identidade do construtor. Não se inscreve o SHA do próprio commit neste arquivo; merge, rebase ou qualquer edição produz outro candidato a revisar. Não usar `HEAD`, branch, tag, `refs/pull/*/head` ou SHA curto como autorização. O segundo controle, depois do build, associa o SHA-256 do pacote exato ao mesmo registro de aprovação. Sem os dois valores independentes, não publicar.
 
 Usar uma VM descartável, sem dados, credenciais, socket de contêiner, mounts, agente SSH, perfis de nuvem ou acesso à produção. Mesmo Linux **x86_64 glibc, família Debian, OpenSSL 3** do alvo; em plataforma diferente, parar e aprovar outro conjunto. Bash, Git, GNU tar/coreutils, curl, unzip, Python 3 e util-linux. Todos os passos desta e da próxima seção rodam como **UID dedicado não root**, nunca como `nuclia` do serviço; nem `sudo npm`, nem instalador `curl | sh`. Iniciar em shell limpa (`env -i HOME="$HOME" PATH=/usr/bin:/bin /bin/bash --noprofile --norc`) nessa VM. Blocos consecutivos na mesma sessão.
@@ -72,7 +74,9 @@ BUILD
 sha256sum "$W/$SHA.tar.gz"
 ```
 
-Em sua própria VM sem privilégios, o **revisor** busca o mesmo SHA como no passo 1, recebe o pacote candidato em `$W/$SHA.tar.gz`, confere os checks, os hashes dos insumos, procedência do build e a lista `tar -tzf "$W/$SHA.tar.gz"`. Compara os fontes efetivamente embarcados com os blobs do Git, inclusive os auxiliares que receberão privilégio — não confiar só em `SOURCE_COMMIT` produzido pelo construtor:
+**Saída do construtor.** Só depois de fechar o pacote e calcular seu SHA-256, anexar à VM ainda sem rede um disco virtual de transporte vazio. Copiar para ele somente o arquivo compactado, desmontar e desanexar o disco da VM. Felippe abre o disco somente para leitura no Mac, confere o hash e entrega uma cópia do arquivo ao revisor. Não compartilhar pasta do Mac com a VM, religar a rede nem transferir a imagem da VM ou credenciais.
+
+**Revisão independente.** O revisor obtém o mesmo SHA e os insumos por conta própria e refaz os passos 1–2 em sua VM sem privilégios, incluindo a geração sem rede. Preserva o pacote que reconstruiu **separado** do candidato recebido, sem sobrescrever nenhum dos dois. No bloco abaixo, `A` deve apontar para o pacote real de T3, não para o reconstruído. O revisor confere a procedência, os pins dos insumos e a lista de membros (`tar -tzf "$W/$SHA.tar.gz"`); compara os fontes efetivamente embarcados com os blobs do Git, inclusive os auxiliares privilegiados. Não executa conteúdo do candidato nem confia apenas em `SOURCE_COMMIT`:
 
 ```bash
 set -euo pipefail; cd "$W"; A="$W/$SHA.tar.gz"
@@ -103,7 +107,13 @@ PY
 sha256sum "$A"
 ```
 
-Só então registrar o SHA-256 do pacote por canal autenticado **separado da entrega**. Não copiar cache, HOME, `.git` ou arquivos de ambiente. Falhou resolução offline, geração, import ou aprovação: descartar a VM sem promover nada. Entregar o pacote pelo canal de artefatos autorizado como **arquivo**, não como checkout compartilhado. Convenção abaixo: conta de transferência não privilegiada `retention-upload` no N02, pacote em `/var/spool/retention-upload/<SHA>.tar.gz`; a conta não é o construtor, root nem o serviço. Provisionar o canal/conta separadamente se ausente. Na **estação de transferência** autorizada (não na VM de build), após comparar o hash do arquivo recebido com o registro do revisor, usar o alias administrativo aprovado `N02` com host key já fixada por canal independente:
+**Conferência adicional obrigatória, a cargo do revisor:**
+
+1. Ler **os dois pacotes** sem executar seus membros. Para cada pacote, produzir um manifesto de `node_modules` e outro de `lib/generated`, sobre os arquivos regulares **como embarcados**, não sobre o diretório de trabalho. Exigir ambas as árvores presentes; rejeitar caminhos ambíguos, duplicados ou tipos inesperados antes de indexar os arquivos.
+2. Cada entrada contém o caminho relativo à raiz do pacote e o SHA-256 dos bytes integrais do arquivo. Usar a mesma codificação inequívoca nos dois lados (por exemplo, pares em JSON) e ordenar por caminho em ordem de bytes, sem depender da localidade. Comparar as listas completas de cada árvore. Arquivo extra, ausente, duplicado ou com conteúdo diferente **bloqueia a aprovação**. Não excluir diferenças para obter igualdade.
+3. Só se os fontes e os dois manifestos coincidirem, o revisor envia a Felippe, em canal autenticado separado da entrega, o resultado e o par **SHA completo do commit + SHA-256 do pacote real de T3 que conferiu**. Felippe aprova esse par no Telegram; Hermes recebe o mesmo par para conferir a cópia no N02. Não aprovar o hash do pacote reconstruído em seu lugar. A comparação por arquivo não depende de datas, donos ou ordem dos membros no tar; não se exige que os dois arquivos compactados tenham o mesmo hash.
+
+Não copiar cache, HOME, `.git` ou arquivos de ambiente. Falhou resolução offline, geração, import ou aprovação: descartar a VM sem promover nada. Entregar o pacote pelo canal de artefatos autorizado como **arquivo**, não como checkout compartilhado. Convenção abaixo: conta de transferência não privilegiada `retention-upload` no N02, pacote em `/var/spool/retention-upload/<SHA>.tar.gz`; a conta não é o construtor, root nem o serviço. Provisionar o canal/conta separadamente se ausente. No **Mac de Felippe**, após comparar o hash do arquivo recebido com o registro aprovado, usar o alias administrativo aprovado `N02` com host key já fixada por canal independente:
 
 ```bash
 set -euo pipefail
