@@ -11,12 +11,9 @@ Não há migration ou integração com o bootstrap do proxy. O timer só tem efe
 
 ## Primeira simulação, só após provisionamento autorizado
 
-No MySQL com `caching_sha2_password`, provisionar **a chave pública RSA do servidor de autenticação** em `/etc/nucleo-retention/proxy-rsa-public.pem`, a partir de fonte DBA independente. Não é a chave privada nem um segredo; manter íntegra e não gravável pelo serviço. Permite a primeira autenticação e o login após perda do cache sem aceitar chave fornecida por endpoint não validado. Não muda nenhum grant.
+No MySQL com `caching_sha2_password`, **exportar a chave pública RSA de autenticação do próprio MySQL alvo**, pela sessão DBA por socket já validada. Da fonte independente aprovada vem somente o **pin SHA-256 do DER SubjectPublicKeyInfo (SPKI)**. Comparar antes de publicar `/etc/nucleo-retention/proxy-rsa-public.pem` e conferir novamente no arquivo instalado ([DBA §5](install-database.md)). Manter a chave pública íntegra e não gravável pelo serviço; ela permite o primeiro login e o login após perda do cache, sem recuperação automática pelo cliente. Não muda nenhum grant.
 
-```sh
-systemctl start nucleo-retention@simulation.service
-journalctl -u 'nucleo-retention-worker@*-simulation.service' -n 50 --no-pager
-```
+Para iniciar a primeira simulação, seguir o [bloco completo da fase 6](INSTALL.md#fase-6--primeira-simulação-e-relatório), com aprovação própria, após conferir timer, instâncias e destino do relatório.
 
 Essa instância força simulação mesmo que a configuração da instância noturna mude. Não habilita o timer. No mesmo ambiente protegido, a alternativa em duas fases é `node scripts/retention-routine.mjs discover onda-01.json` e `node scripts/retention-routine.mjs simulate onda-01.json`. O destino é `/var/lib/nucleo-retention/manifests/`; arquivos 0600, não substituídos, validade 24 h. A precedência é sempre menores primeiro; a descoberta examina uma janela limitada e reporta `deferred`. Campanhas bloqueadas repetidamente no início devem ser revisadas, nunca forçadas. O teto do executor de 20 mil linhas por tabela/campanha continua em vigor.
 
