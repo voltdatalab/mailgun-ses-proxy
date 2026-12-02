@@ -1,6 +1,6 @@
 # DBA no N02: credencial do proxy, sem tocar em campanhas
 
-**Plano futuro, não um instalador.** Escopo: uma conta nova `newsletter_retention`@`127.0.0.1` no MySQL existente, seis grants e dois arquivos de retenção no N02 e, somente se a rota temporária for aprovada, o `ADMIN_CNF` e seu diretório efêmero dentro da tarefa. Não criar schema, publicar porta, reiniciar, alterar logs, instalar pacote, iniciar a rotina ou habilitar timer. Não executar nada sem janela e autorização próprias. Os blocos são para o DBA (salvo os testes externos de T3), em sequência, numa sessão Bash root privada do N02; a transmissão do segredo é não interativa. No caso de `ADMIN_CNF` temporário, registrar em privado início e prazo final absolutos (UTC) **antes** da abertura e o fim efetivo depois. O arquivo só pode existir nessa janela: ela termina no primeiro destes eventos: sucesso do §7, conclusão da reconciliação do §8 ou prazo final. Desconectar ou abortar exige limpeza imediata, sem esperar o prazo. **Qualquer divergência: parar**, não adaptar aos dados observados.
+**Plano futuro, não um instalador.** Escopo: uma conta nova `newsletter_retention`@`127.0.0.1` no MySQL existente, seis grants e dois arquivos de retenção no N02 e, somente se a rota temporária for aprovada, o `ADMIN_CNF` e seu diretório efêmero dentro da tarefa. Não criar schema, publicar porta, reiniciar, alterar logs, instalar pacote, iniciar a rotina ou habilitar o timer de retenção. Não executar nada sem janela e autorização próprias. Os blocos são para o DBA (salvo os testes externos de T3), em sequência, numa sessão Bash root privada do N02; a transmissão do segredo é não interativa. No caso de `ADMIN_CNF` temporário, registrar em privado início e prazo final absolutos (UTC) **antes** da abertura e o fim efetivo depois. O arquivo só pode existir nessa janela: ela termina no primeiro destes eventos: sucesso do §7, conclusão da reconciliação do §8 ou prazo final. Em saída ou sinal tratável, limpar já; se a sessão morrer sem trap, o timer independente da sessão limpa antes do prazo. **Qualquer divergência: parar**, não adaptar aos dados observados.
 
 1. **Obter os pins antes de consultar o alvo.** Do inventário aprovado/DBA (canal independente), obter: ID de nó Swarm do N02 (`NODE`), nome e ID exatos do serviço (`SERVICE`, `SID`), ID da única tarefa atual (`TASK`), referência exata da spec (`IMAGE`, por digest ou pela exceção de tag abaixo) e ID local esperado da imagem dessa plataforma (`IMAGE_ID`, mesmo pin de `proxy-image-id` da unidade; não confundir com digest do manifesto), schema existente e UUID (`SCHEMA`, `UUID`), SHA-256 em hex minúsculo do **DER SubjectPublicKeyInfo da chave RSA pública de autenticação** (`RSA_SHA`). Não é o certificado TLS. O par schema/UUID precisa coincidir com os pins independentes do proxy aprovados na fase 1, não com os do Ghost; `pins.env` só será criado na fase 5. Não descobrir o valor “esperado” consultando o mesmo endpoint. O N02 precisa ser manager do Swarm: `check_task` consulta o serviço pelo socket local. Confirmar com `docker info` (`Swarm.ControlAvailable` verdadeiro e `Swarm.NodeID` pinado; guarda do §2); se não for manager, parar sem trocar de daemon. No manager autorizado, conferir só os campos necessários: `docker service inspect --format '{{.ID}} {{.Spec.Name}} {{.Spec.TaskTemplate.ContainerSpec.Image}}' "$SERVICE"` e `docker service ps --no-trunc --filter desired-state=running --format '{{.ID}} {{.Node}} {{.CurrentState}}' "$SERVICE"`. Exigir uma única tarefa Running, no N02, sem rollout. Confirmar que nenhum mount substitui os binários.
 
@@ -22,11 +22,11 @@
 
    Este roteiro suporta **Oracle MySQL 8.0 ou 8.4**, com cliente `mysql` da imagem revisada e `caching_sha2_password`. Antes de acessar o alvo, obter do inventário independente da imagem aprovada **duas strings literais do servidor**: `MYSQL_VERSION` (`VERSION()` completa, inclusive patch/sufixo) e `MYSQL_VENDOR` (`@@version_comment` completo da distribuição Oracle aprovada). Família 8.x, versão do cliente ou valores aprendidos da tarefa não servem como pins. O operador deve identificar o caminho absoluto do cliente (`MYSQL_BIN`), socket (`SOCK`) e uma rota DBA **já provisionada** para `root@localhost`: `ROUTE=auth_socket` (UID 0 por socket), ou `ROUTE=option_file` com `ADMIN_CNF` já protegido na tarefa (somente seção `[client]` com credencial; sem `!include`, debug, saída ou opções de execução). No segundo caso informar também `ADMIN_PLUGIN`, plugin já conhecido da conta. Nenhum segredo é uma variável deste roteiro. **Imagem, versão, localização do socket ou rota administrativa desconhecida: obter do operador os pins de imagem acima e a rota de socket suportada; não tentar logins ou senhas para descobrir.** MariaDB, múltiplas tarefas, somente TCP ou a ausência de rota DBA provisionada bloqueiam a execução. A proposta a seguir não remove esse bloqueio sem aprovação. Não recorrer à senha do proxy, `MYSQL_PWD`, `docker exec ... env`, `--password=...` ou prompt de senha.
 
-   **Rota temporária (`ROUTE=option_file`, `ADMIN_SOURCE=temporary`): PENDENTE da aprovação específica de Felippe; não executar.** Somente Felippe transfere, por ação humana, a credencial administrativa do painel ao cofre privado; não ler o ambiente do app ou da tarefa. Somente o operador autorizado usa o exportador real do cofre. Antes de abrir a janela, aprovar e testar sem segredo a interface não interativa que entrega em stdout exclusivamente o arquivo `[client]` válido, com `user` e `password` corretamente representados, sem includes nem outras opções. A seleção do item/campos e o comando ficam no registro privado; não inferi-los aqui. Nada de clipboard, colar/digitar senha, TTY, `tmux`/`screen`, spool, captura de stdin/stdout ou credencial em argv/env/log. Se faltarem comando, acesso não interativo, `ADMIN_PLUGIN` atestado ou aprovação, encerrar sem aguardar prompt. Para `option_file` já provisionado, declarar explicitamente `ADMIN_SOURCE=existing`; nunca limpá-lo.
+   **`ROUTE=option_file`, `ADMIN_SOURCE=temporary`: execução PENDENTE do sim específico de Felippe na fase 3.** A ação humana painel → cofre continua de Felippe, sem leitura de env do app/tarefa. O cofre e seu exportador ficam na estação do operador (Mac), nunca no N02. Comando exato no registro privado: exportador do Mac → stdin de `ssh -T` → `sudo -n` no N02 → FIFO único da janela. Abrir o FIFO existente só para escrita, **sem criar arquivo** se a janela já fechou; não usar redirecionador que crie um arquivo regular. Sem TTY, clipboard, colagem, tmux/screen, spool, echo, segredo em argv/env ou captura de stdin. Nenhuma credencial de acesso ao cofre vai ao N02. A entrada é exclusivamente o option file de três linhas: `[client]`, `user=root`, `password="<valor>"`; valor não vazio, sem aspas duplas, barra invertida, CR ou quebra de linha. Nunca usar valores reais em ensaio. Para a rota já provisionada declarar `ADMIN_SOURCE=existing`; não a remover.
 
    **Gates de limpeza e memória (antes de criar).** D2: o N02 usa swap em disco sem criptografia. Páginas do tmpfs contendo o `ADMIN_CNF` podem ficar no swap mesmo depois de `rm`; Felippe aceitou esse risco residual. Registrar `swapon --show` do N02 somente na evidência privada. Confirmar que `/dev/shm` é montagem tmpfs exclusiva daquela tarefa (modo IPC, mounts efetivos e ausência de compartilhamento/bind, snapshot ou backup); tmpfs, sozinho, não prova exclusividade nem impede swap. Não alterar mounts/spec. Exigir controle exclusivo de mutações sob o diretório novo (inclusive outros processos da tarefa), pai real root com sticky bit e sem ACL delegando a terceiros controle dos objetos de root.
 
-   Antes da criação, exigir **supervisor independente já aprovado e armado no N02** para a sessão e o prazo UTC. Ele deve detectar perda de conexão sem depender de um shell receber HUP, impedir novas operações, interromper e aguardar toda a árvore de exportação/exec/clientes da janela (não usar PID solto), e disparar a limpeza identificada do §2 também no prazo, inclusive após queda do operador. Reservar tempo para concluir a limpeza antes do limite. Serializar criação, escrita, uso e limpeza com o supervisor; guardar recibo privado de criação, inclusive se a sessão cair durante a preparação. Exigir confirmação privada de inscrição da janela antes de criar e de recebimento das identidades antes do segredo. Sem mecanismo ativo, testado e capaz de recuperar o recibo sem a sessão, **não criar**. Um `trap`, `sleep` em background ou promessa de retorno do operador não atende. Este documento não instala timer/watchdog.
+   O trap da sessão e o timer transitório chamam o mesmo `cleanup.sh` do §2. O timer é exclusivo da limpeza DBA: não é o timer da retenção. Ambos ficam armados **antes** de criar o diretório na tarefa. O estado no host fica em `/run` e não é instalado nem sobrevive a reboot.
 
 2. **Fixar a tarefa.** Usar a release imutável, verificada e não gravável por `nuclia`. Em terminal root privado e confiável, iniciar **primeiro**, como comando isolado, `exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HISTFILE=/dev/null /bin/bash --noprofile --norc -i`. Aguardar o novo prompt: não anexar os blocos ao comando de abertura. Nessa Bash limpa, desabilitar histórico e sua expansão (`set +o history; set +H`) e repopular manualmente **somente** os pins e parâmetros não secretos do registro independente (§1), inclusive rota e caminhos aplicáveis. Não herdar variáveis, funções ou opções da sessão anterior nem usar `source`. Nada de xtrace, core dumps, debug do Docker/driver ou gravação da sessão/stdin. Confirmar localmente que o daemon/API e o canal DBA não capturam o stdin de exec. Não habilitar instalação para obter ferramenta ausente.
 
@@ -86,80 +86,223 @@
    }
    ```
 
-   **Só para o temporário:** o operador fornece `VAULT_EXPORT` como array do comando real aprovado (executável absoluto e argumentos **não secretos**). A integração privada já revisada deve fornecer três funções Bash: `admin_arm` confirma autorização, alvo, exclusão, desconexão e deadline; `admin_receipt` persiste e confirma o recibo original para o supervisor; `admin_closed` registra a ausência verificada e o UTC efetivo antes de desarmar. Não são comandos fornecidos pela release. Não substituir por `true`, confirmação manual posterior ou um timer da rotina. O supervisor precisa guardar a saída de metadados da preparação mesmo se o shell morrer antes de `admin_receipt`. Confirmar previamente os caminhos e utilitários da imagem. O `ulimit` de `X` roda **dentro** de cada exec, antes do comando; o limite do cliente Docker no host não se propaga.
+   **Controle da janela temporária.** Na Bash limpa, preencher do registro privado `PRAZO` (fim UTC em segundos Unix), `MARGEM` (segundos reservados para a espera de até 60 s e a remoção), `ENSAIO_CORTE` (disparo UTC curto na mesma janela) e `CLEAN_SHA` (sha256 dos bytes do heredoc `CLEANUP`, sem a indentação Markdown). Registrar o início, nomes/caminhos efetivos e o fim. O sim da fase 3 abrange o ensaio e a transmissão privada do Mac. Só a limpeza usa o timer transitório. Sem timer ativo, não criar nada na tarefa. Se a sessão morrer durante o preparo no host, antes mesmo de armar o timer, não existe intenção nem objeto na tarefa. No encerramento, conferir o `$W` registrado, ausência do recibo e da unidade armada; remover somente auxiliares identificados e o diretório vazio, sem executar uma cópia incompleta do script. Ao copiar o bloco de uma lista Markdown, usar o conteúdo renderizado do bloco, não os três espaços da lista nos heredocs.
+
+   O `new` grava primeiro a intenção no host e só acrescenta os dois `stat` depois da criação. Não há seleção por glob nem adoção de nomes. No estado parcial a exclusividade de mutações do §1 vale desde a primeira conferência de ausência. O helper é o mesmo no trap, no encerramento e no timer. Se expirar a espera do lock, remove mesmo assim: o cliente MySQL já iniciado lê o arquivo na abertura; a remoção **não cancela DDL em curso**. A barreira de reconciliação do §8 permanece obrigatória.
 
    ```bash
    {
-   admin_state=none
-   # Dentro do CID literal; sem PID, glob de remoção, descoberta de substituto ou sudo.
-   admin_op='set -euo pipefail; umask 077; set -C
-   op=$1; shm=$2; d=$3; ds=$4; fs=$5
-   fmt="%d:%i:%u:%g:%a:%h:%F:%s"
-   snap() { stat -c "$fmt" -- "$1"; }
-   absent_path() { [[ ! -e $1 && ! -L $1 ]]; }
-   mount_type=$(findmnt -rn -M /dev/shm -o TARGET,FSTYPE) || exit 1
-   [[ ! -L /dev/shm && $mount_type == "/dev/shm tmpfs" ]]
-   [[ $(stat -c "%d:%i:%u:%g:%a" -- /dev/shm) == "$shm" ]]
-   if [[ $op == new ]]; then
-     d=$(mktemp -d -- /dev/shm/retention-admin.XXXXXXXXXX)
-     cd -P -- "$d"; [[ $PWD == "$d" && $(stat -c "%u:%g:%a" .) == 0:0:700 ]]
-     : > admin.cnf                         # noclobber, diretório novo, umask 077
-     ds=$(snap "$d"); fs=$(snap admin.cnf)
-     [[ $ds =~ ^[0-9]+:[0-9]+:0:0:700:2:directory:[0-9]+$ ]]
-     [[ $fs =~ ^[0-9]+:[0-9]+:0:0:600:1:regular\ empty\ file:0$ ]]
-     printf "%s\t%s\t%s\n" "$d" "$ds" "$fs"; exit 0
-   fi
-   [[ $d =~ ^/dev/shm/retention-admin\.[A-Za-z0-9]{10}$ ]]
-   if [[ $op == clean ]] && absent_path "$d"; then absent_path "$d/admin.cnf"; exit; fi
-   [[ ! -L $d && $(snap "$d") == "$ds" ]] || {
-     # Só o tamanho do diretório pode ter mudado após unlink parcial.
-     [[ $op == clean && ! -L $d && $(stat -c "%d:%i:%u:%g:%a:%h:%F" -- "$d") == "${ds%:*}" ]] || exit 1;
+   admin_state=none; W=; unit=
+   window_time() { local now; now=$(date -u +%s) || return 1; (( now < CORTE )); }
+   timed_step() (
+     if [[ $ROUTE == option_file && ${ADMIN_SOURCE:-} == temporary ]]; then
+       [[ -n $W && -d $W && ! -L $W ]] || exit 1
+       exec 7<"$W/lock" || exit 1; flock -x 7 || exit 1
+       [[ -d $W && ! -L $W && /proc/self/fd/7 -ef $W/lock ]] || exit 1
+       window_time || exit 1
+     fi
+     "$@"
+   )
+   # A unidade fica consultável após disparo. Colher o Result FINAL antes de liberar o serviço.
+   timer_result() {
+     local required=$1 ls state result started now
+     ls=$(systemctl show "$unit.service" -p LoadState --value) || [[ $ls == not-found ]] || return 1
+     if [[ $ls == not-found ]]; then [[ $required == no ]]; return; fi
+     while :; do
+       state=$(systemctl show "$unit.service" -p SubState --value) || return 1
+       case $state in exited|failed|dead) break;; esac
+       now=$(date -u +%s) || return 1; (( now < PRAZO )) || return 1; sleep 1
+     done
+     started=$(systemctl show "$unit.service" -p ExecMainStartTimestampMonotonic --value) || return 1
+     if [[ $started == 0 && $state == dead ]]; then [[ $required == no ]]; return; fi
+     result=$(systemctl show "$unit.service" -p Result --value) || return 1
+     printf 'Result=%s\n' "$result"  # registro privado, inclusive se falhou
+     [[ $state == exited && $result == success ]] || return 1
+     systemctl stop "$unit.service"
    }
-   cd -P -- "$d"; [[ $PWD == "$d" && $(stat -c "%d:%i:%u:%g:%a:%h:%F" .) == "${ds%:*}" ]]
-   if [[ $op == load ]]; then
-     exec 8< admin.cnf                     # sem criar/truncar por nome
-     [[ $(snap admin.cnf) == "$fs" && $(stat -Lc "$fmt" /proc/self/fd/8) == "$fs" ]]
-     exec 9>>/proc/self/fd/8               # mesmo inode, ainda vazio e 0600
-     [[ $(stat -Lc "$fmt" /proc/self/fd/9) == "$fs" ]]
-     cat >&9; [[ -s admin.cnf ]]; exit
-   fi
-   if ! absent_path admin.cnf; then
-     # Tipo regular (inclusive vazio), dev:ino, uid:gid, modo e link originais.
-     [[ -f admin.cnf && ! -L admin.cnf && $(stat -c "%d:%i:%u:%g:%a:%h" admin.cnf) == "${fs%:*:*}" ]]
-     if [[ $op == check ]]; then [[ -s admin.cnf ]]; exit; fi
-     [[ $op == clean ]]; rm -- admin.cnf
-   fi
-   [[ $op == clean ]]; absent_path admin.cnf
-   cd /dev/shm; [[ ! -L $d && $(stat -c "%d:%i:%u:%g:%a:%h:%F" -- "$d") == "${ds%:*}" ]]
-   rmdir -- "$d"; absent_path "$d"; absent_path "$d/admin.cnf"'
-
-   admin_run() { "${X[@]}" /bin/bash -c "$admin_op" -- "$1" "$shm_id" "$ad" "$ad_stat" "$af_stat"; }
    admin_finish() {
-     [[ $admin_state != none ]] || return 0
-     [[ $admin_state == owned ]] || return 1   # recibo parcial: supervisor reconcilia
-     admin_run clean </dev/null || return 1
-     admin_closed "$TASK" "$CID" "$shm_id" "$ad" || return 1
-     admin_state=none
+     local fired=no
+     [[ -n ${W:-} ]] || return 0
+     if [[ $admin_state == preparing ]]; then
+       # Só no host: timer ainda não solicitado, nenhum recibo nem objeto na tarefa.
+       [[ $W =~ ^/run/nucleo-dba\.[[:alnum:]]{8}$ && -d $W && ! -L $W && ! -e $W/receipt && ! -L $W/receipt ]] || return 1
+       rm -f -- "$W/CID" "$W/lock" "$W/cleanup.sh" && rmdir -- "$W" || return 1
+       [[ ! -e $W && ! -L $W ]] || return 1; W=; admin_state=none; return 0
+     fi
+     if [[ -d $W && ! -L $W ]]; then "$W/cleanup.sh" || return 1; else fired=yes; fi
+     [[ ! -e $W && ! -L $W ]] || return 1
+     timer_result "$fired" || return 1; W=; admin_state=none
    }
    admin_exit() { local rc=$?; trap - EXIT; trap '' HUP INT TERM; admin_finish || rc=1; exit "$rc"; }
-
-   if [[ $ROUTE == option_file && ${ADMIN_SOURCE:?} == temporary ]]; then
-     [[ $ADMIN_PLUGIN =~ ^[a-z0-9_]+$ && ${VAULT_EXPORT[0]:?} == /* && -x ${VAULT_EXPORT[0]} ]]
-     for hook in admin_arm admin_receipt admin_closed; do declare -F "$hook" >/dev/null; done
-     check_task
-     shm_id=$("${X[@]}" stat -c '%d:%i:%u:%g:%a' -- /dev/shm); [[ $shm_id =~ ^[0-9]+:[0-9]+:0:0:1777$ ]]
-     admin_arm "$TASK" "$CID" "$shm_id" </dev/null
-     ad= ad_stat= af_stat=; admin_state=arming
-     # Armados antes de mktemp, portanto já ativos imediatamente após a criação.
+   new_objects() {
+     local got
+     check_task || return 1
+     # Evitar reivindicar um homônimo preexistente. A exclusividade do §1 permanece.
+     "${X[@]}" /bin/bash -c 'p=$1; [[ ! -e $p && ! -L $p ]]' -- "$ad" </dev/null || return 1
+     ( umask 077; set -C; printf '%s\n' "$ad" >"$W/receipt" ) || return 1
+     got=$(stat -c '%u:%g:%a:%h' "$W/receipt") || return 1; [[ $got == 0:0:600:1 ]] || return 1
+     window_time || return 1
+     "${X[@]}" /bin/bash -c 'set -euo pipefail; umask 077; set -C
+       p=$1; cutoff=$2; shm=$3
+       mt=$(findmnt -rn -M /dev/shm -o TARGET,FSTYPE); sm=$(stat -c "%d:%i:%u:%g:%a" /dev/shm)
+       [[ ! -L /dev/shm && $mt == "/dev/shm tmpfs" && $sm == "$shm" ]]
+       now=$(date -u +%s); (( now < cutoff ))
+       if [[ ! -e $p && ! -L $p ]] && mkdir -m 0700 -- "$p"; then :; else
+         printf "CONFLITO\n"; exit 1   # impede limpeza por nome em caso de colisão
+       fi
+       cd -P -- "$p"; [[ $PWD == "$p" && . -ef $p ]]; : >admin.cnf
+       fmt="%d:%i:%u:%g:%a:%h:%F:%s"; ds=$(stat -c "$fmt" .); fs=$(stat -c "$fmt" admin.cnf)
+       printf "%s\t%s\n" "$ds" "$fs"' -- "$ad" "$CORTE" "$shm_id" </dev/null >>"$W/receipt" || return 1
+   }
+   open_window() {
+     CORTE=$1; check_task; window_time
+     admin_state=preparing
      trap admin_exit EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
-     receipt=$(admin_run new </dev/null) || exit 1
-     IFS=$'\t' read -r ad ad_stat af_stat <<< "$receipt"
-     [[ $ad =~ ^/dev/shm/retention-admin\.[A-Za-z0-9]{10}$ && -n $ad_stat && -n $af_stat ]]
-     ADMIN_CNF=$ad/admin.cnf; admin_state=owned
-     admin_receipt "$TASK" "$CID" "$shm_id" "$ad" "$ad_stat" "$af_stat" </dev/null
-     check_task
-     "${VAULT_EXPORT[@]}" </dev/null 2>/dev/null | admin_run load 2>/dev/null || exit 1
-     admin_run check </dev/null
+     W=$(mktemp -d /run/nucleo-dba.XXXXXXXX); [[ ! -L $W && $(stat -c '%u:%g:%a' "$W") == 0:0:700 ]]
+     suffix=${W##*.}; unit=nucleo-dba-clean-$suffix; ad=/dev/shm/retention-admin.$suffix
+     printf 'controle=%s unidade=%s corte=%s\n' "$W" "$unit" "$CORTE"  # registro privado
+     shm_id=$("${X[@]}" stat -c '%d:%i:%u:%g:%a' /dev/shm); [[ $shm_id =~ ^[0-9]+:[0-9]+:0:0:1777$ ]]
+     ( umask 077; set -C; printf '%s\n' "$CID" "$TASK" "$SID" "$NODE" "$shm_id" >"$W/CID"; : >"$W/lock" )
+     cat >"$W/cleanup.sh" <<'CLEANUP'
+   #!/bin/bash
+   set +x; set -euo pipefail; umask 077; ulimit -c 0
+   export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+   W=${0%/*}; [[ $W =~ ^/run/nucleo-dba\.([[:alnum:]]{8})$ ]]; suffix=${BASH_REMATCH[1]}
+   unit=nucleo-dba-clean-$suffix; p=/dev/shm/retention-admin.$suffix
+   absent() { [[ ! -e $1 && ! -L $1 ]]; }
+   stop_bad() { printf '%s\n' 'Limpeza inconclusiva: preservar, parar e escalar.' >&2; exit 1; }
+   [[ ! -L $W && -d $W && $(stat -c '%u:%g:%a' -- "$W") == 0:0:700 ]] || stop_bad
+   exec 8<"$W/lock"  # o mesmo inode da sessão; não recriar o lock
+   rc=0; flock -x -w 60 -E 75 8 || rc=$?
+   case $rc in 0) :;; 75) printf '%s\n' 'Lock ocupado por 60 s: limpar a cópia identificada.';; *) stop_bad;; esac
+   # Outro chamador pode ter terminado enquanto esperávamos pelo mesmo lock.
+   if absent "$W"; then printf '%s\n' 'Janela já removida.'; exit 0; fi
+   mapfile -t pin <"$W/CID"; [[ ${#pin[@]} == 5 ]] || stop_bad
+   cid=${pin[0]}; task=${pin[1]}; sid=${pin[2]}; node=${pin[3]}; shm=${pin[4]}
+   [[ $cid =~ ^[0-9a-f]{64}$ && $task =~ ^[a-z0-9]{25}$ && $sid =~ ^[a-z0-9]{25}$ && $node =~ ^[a-z0-9]{25}$ && $shm =~ ^[0-9]+:[0-9]+:0:0:1777$ ]] || stop_bad
+   D=(/usr/bin/docker --host=unix:///var/run/docker.sock)
+   rows=(); if ! absent "$W/receipt"; then
+     [[ ! -L $W/receipt && -f $W/receipt && $(stat -c '%u:%g:%a:%h' "$W/receipt") == 0:0:600:1 ]] || stop_bad
+     mapfile -t rows <"$W/receipt"
+   fi
+   if ((${#rows[@]} == 0)); then
+     printf '%s\n' 'Sem intenção gravada: nada criado na tarefa.'
+   else
+     [[ ${rows[0]} == "$p" && ${#rows[@]} -le 2 ]] || stop_bad
+     ds= fs=
+     if ((${#rows[@]} == 2)); then
+       IFS=$'\t' read -r ds fs <<< "${rows[1]}"
+       [[ $ds =~ ^[0-9]+:[0-9]+:0:0:700:2:directory:[0-9]+$ && $fs =~ ^[0-9]+:[0-9]+:0:0:600:1:regular\ empty\ file:0$ && ${rows[1]} == "$ds"$'\t'"$fs" ]] || stop_bad
+     fi
+     ids=$("${D[@]}" ps -aq --no-trunc) || stop_bad
+     if ! grep -Fxq -- "$cid" <<< "$ids"; then
+       manager=$("${D[@]}" info -f '{{.Swarm.NodeID}} {{.Swarm.ControlAvailable}}') || stop_bad
+       [[ $manager == "$node true" ]] || stop_bad
+       running=$("${D[@]}" service ps --no-trunc --filter desired-state=running --format '{{.ID}}' "$sid") || stop_bad
+       if grep -Fxq -- "$task" <<< "$running"; then stop_bad; fi
+       ids=$("${D[@]}" ps -aq --no-trunc) || stop_bad
+       if grep -Fxq -- "$cid" <<< "$ids"; then stop_bad; fi
+       printf '%s\n' 'Tarefa baixada e container ausente, inclusive entre parados: tmpfs exclusivo perdido.'
+     else
+       got=$("${D[@]}" inspect -f '{{index .Config.Labels "com.docker.swarm.task.id"}}' "$cid") || stop_bad
+       [[ $got == "$task" ]] || stop_bad
+       "${D[@]}" exec -i --user=0:0 "$cid" /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /bin/bash -s -- "$p" "$shm" "$ds" "$fs" <<'IN_TASK' || stop_bad
+   ulimit -c 0 || exit 1; set -euo pipefail
+   p=$1; shm=$2; ds=$3; fs=$4
+   [[ $p =~ ^/dev/shm/retention-admin\.[[:alnum:]]{8}$ && ! -L /dev/shm ]]
+   mt=$(findmnt -rn -M /dev/shm -o TARGET,FSTYPE); sm=$(stat -c '%d:%i:%u:%g:%a' /dev/shm)
+   [[ $mt == '/dev/shm tmpfs' && $sm == "$shm" ]]
+   absent() { [[ ! -e $1 && ! -L $1 ]]; }
+   if absent "$p"; then absent "$p/admin.cnf"; printf '%s\n' 'Caminho ausente: nada a remover.'; exit 0; fi
+   [[ -d $p && ! -L $p ]]; cd -P -- "$p"; [[ $PWD == "$p" && . -ef $p ]]
+   dmeta=$(stat -c '%d:%i:%u:%g:%a:%h:%F' .); dm=$(stat -c '%d:%u:%g:%a' .)
+   [[ $dm == "${shm%%:*}:0:0:700" ]]; if [[ -n $ds ]]; then [[ $dmeta == "${ds%:*}" ]]; fi
+   shopt -s dotglob nullglob; entries=(*); ((${#entries[@]} <= 1))
+   if ((${#entries[@]})); then
+     [[ ${entries[0]} == admin.cnf && -f admin.cnf && ! -L admin.cnf ]]
+     fm=$(stat -c '%d:%i:%u:%g:%a:%h' admin.cnf)
+     if [[ -n $fs ]]; then [[ $fm == "${fs%:*:*}" ]]; else
+       [[ ! -s admin.cnf && $fm =~ ^[0-9]+:[0-9]+:0:0:600:1$ && ${fm%%:*} == "${shm%%:*}" ]]
+     fi
+     rm -- admin.cnf
+   fi
+   absent admin.cnf; [[ ! -L $p && . -ef $p ]]; cd /dev/shm
+   now=$(stat -c '%d:%i:%u:%g:%a:%h:%F' -- "$p"); [[ $now == "$dmeta" ]]
+   rmdir -- "$p"; absent "$p"; absent "$p/admin.cnf"
+   IN_TASK
+     fi
+   fi
+   # Somente DEPOIS da ausência: se a unidade nunca chegou a carregar, não há o que parar.
+   load=$(systemctl show "$unit.timer" -p LoadState --value) || [[ $load == not-found ]]
+   if [[ $load != not-found ]]; then systemctl stop "$unit.timer"; fi
+   active=$(systemctl show "$unit.timer" -p ActiveState --value) || [[ $active == inactive ]]
+   [[ $active == inactive ]]
+   rm -f -- "$W/vault.fifo" "$W/receipt" "$W/CID" "$W/lock" "$W/cleanup.sh"
+   rmdir -- "$W"; absent "$W"; printf '%s\n' 'Ausências conferidas; controle da janela removido.'
+   CLEANUP
+     chmod 0700 -- "$W/cleanup.sh"
+     digest=$(sha256sum -- "$W/cleanup.sh"); [[ ${digest%% *} == "${CLEAN_SHA:?}" ]]
+     printf 'cleanup.sh sha256=%s\n' "${digest%% *}"   # somente no registro privado
+     trap admin_exit EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+     # Não parar/adotar unidade alheia se um sufixo antigo ainda estiver carregado.
+     for kind in timer service; do
+       ls=$(systemctl show "$unit.$kind" -p LoadState --value) || [[ $ls == not-found ]]
+       [[ $ls == not-found ]] || exit 1
+     done
+     admin_state=guarded
+     when=$(date -u -d "@$CORTE" '+%F %T UTC'); window_time
+     systemd-run --unit="$unit" --on-calendar="$when" --timer-property=AccuracySec=1s \
+       --property=RemainAfterExit=yes "$W/cleanup.sh" || exit 1
+     systemctl is-active --quiet "$unit.timer" || exit 1
+     next=$(TZ=UTC systemctl show "$unit.timer" -p NextElapseUSecRealtime --value) || exit 1
+     next_epoch=$(date -u -d "$next" +%s) || exit 1; [[ $next_epoch == "$CORTE" ]] || exit 1
+     timed_step new_objects || exit 1
+     { IFS= read -r path && IFS=$'\t' read -r ad_stat af_stat; } <"$W/receipt" || exit 1
+     [[ $path == "$ad" && $ad_stat =~ ^[0-9]+:[0-9]+:0:0:700:2:directory:[0-9]+$ && $af_stat =~ ^[0-9]+:[0-9]+:0:0:600:1:regular\ empty\ file:0$ ]]
+     ADMIN_CNF=$ad/admin.cnf
+   }
+   if [[ $ROUTE == option_file && ${ADMIN_SOURCE:?} == temporary ]]; then
+     [[ $PRAZO =~ ^[1-9][0-9]{0,9}$ && $MARGEM =~ ^[1-9][0-9]{0,9}$ && $ENSAIO_CORTE =~ ^[1-9][0-9]{0,9}$ ]]
+     (( MARGEM > 60 && ENSAIO_CORTE < PRAZO - MARGEM )); [[ $CLEAN_SHA =~ ^[0-9a-f]{64}$ ]]
+     # Primeiro, ensaio da própria janela: arquivo vazio, sem FIFO alimentado, sem chamar load.
+     open_window "$ENSAIO_CORTE"
+     while [[ -d $W ]]; do
+       st=$(systemctl show "$unit.service" -p ActiveState --value); [[ $st != failed ]]
+       now=$(date -u +%s); (( now < PRAZO - MARGEM )); sleep 1
+     done
+     [[ ! -e $W && ! -L $W ]]; timer_result yes || exit 1
+     "${X[@]}" /bin/bash -c '[[ ! -e $1 && ! -L $1 && ! -e $1/admin.cnf && ! -L $1/admin.cnf ]]' -- "$ad" </dev/null
+     W=; admin_state=none
+     # Só após prova do disparo/Result e da ausência: recibo, unidade e FIFO novos.
+     open_window "$(( PRAZO - MARGEM ))"
+     mkfifo -m 0600 "$W/vault.fifo"
+     [[ -p $W/vault.fifo && ! -L $W/vault.fifo && $(stat -c '%u:%g:%a:%h' "$W/vault.fifo") == 0:0:600:1 ]]
+     VAULT_EXPORT=(/usr/bin/timeout 300 /usr/bin/cat -- "$W/vault.fifo")
+     load_op=$(cat <<'LOAD'
+   set +x; set -euo pipefail
+   p=$1; ds=$2; fs=$3
+   [[ ! -L $p && -d $p && ! -L $p/admin.cnf && -f $p/admin.cnf ]]
+   cd -P -- "$p"; [[ $PWD == "$p" && . -ef $p ]]
+   fmt='%d:%i:%u:%g:%a:%h:%F:%s'; dm=$(stat -c "$fmt" .); [[ $dm == "$ds" ]]
+   exec 8<admin.cnf; fm=$(stat -Lc "$fmt" /proc/self/fd/8); [[ $fm == "$fs" ]]
+   exec 9>>/proc/self/fd/8; fm=$(stat -Lc "$fmt" /proc/self/fd/9); [[ $fm == "$fs" ]]
+   cat >&9
+   # Só builtins a partir daqui; read -d vazio detecta NUL (read por linha o ignoraria).
+   if IFS= read -r -d '' bytes <&8; then exit 1; fi
+   prefix=$'[client]\nuser=root\npassword="'; bytes=${bytes%$'\n'}
+   [[ $bytes == "$prefix"*'"' ]]; value=${bytes#"$prefix"}; value=${value%\"}
+   [[ -n $value && $value != *'"'* && $value != *'\'* && $value != *$'\r'* && $value != *$'\n'* ]]
+   unset bytes value
+   LOAD
+     )
+     load_once() {
+       local now; now=$(date -u +%s) || return 1
+       (( now + 300 < CORTE )) || return 1  # não iniciar com a leitura do FIFO pendente no disparo
+       "${VAULT_EXPORT[@]}" | "${X[@]}" /bin/bash -c "$load_op" -- "$ad" "$ad_stat" "$af_stat" 2>/dev/null || return 1
+       rm -- "$W/vault.fifo" || return 1; [[ ! -e $W/vault.fifo && ! -L $W/vault.fifo ]]
+     }
+     # O operador do Mac usa o comando privado aprovado; não há exportador do cofre no N02.
+     check_task; timed_step load_once || exit 1; admin_state=owned
    fi
    case "$ROUTE" in
      auth_socket) opts=(--no-defaults); ADMIN_PLUGIN=auth_socket ;;
@@ -169,7 +312,7 @@
        cnf_stat=$("${X[@]}" /usr/bin/stat -c '%u:%g:%a:%F:%h' "$ADMIN_CNF") || exit 1
        case "$ADMIN_SOURCE" in
          existing) [[ $cnf_stat == '0:0:600:regular file:1' ]] ;;
-         temporary) [[ $admin_state == owned && $cnf_stat == '0:0:600:regular file:1' ]]; admin_run check </dev/null ;;
+         temporary) [[ $admin_state == owned && $cnf_stat == '0:0:600:regular file:1' ]] ;;
          *) exit 1 ;;
        esac
        opts=("--defaults-file=$ADMIN_CNF") ;;
@@ -179,9 +322,9 @@
    }
    ```
 
-   **Encerramento único:** ao primeiro sucesso do §7 (incluída a leitura administrativa final), ou ao concluir o §8, executar imediatamente `admin_finish || exit 1`. Em erro, sinal, desconexão ou prazo, usar a mesma limpeza (§1); não aguardar reconciliação para apagar a cópia administrativa. O supervisor usa o CID completo e o recibo original, nunca o nome do serviço ou a tarefa substituta. Se a tarefa desapareceu, registrar em privado a baixa daquele TASK/CID **e** a evidência de que seu tmpfs exclusivo se desfez, sem mounts ou descritores remanescentes. Confirmar com o manager pinado e uma listagem local de todos os containers (incluindo parados) concluída com êxito: o TASK original não está mais em execução e o CID original não existe. Um registro histórico de tarefa encerrada não é um container vivo. Falha de `docker exec`, daemon indisponível ou mera mudança do CID corrente não provam a perda do tmpfs. Identidade divergente, recibo parcial ou ausência não comprovada: não apagar homônimos nem desarmar como se estivesse limpo; registrar incidente e escalar. Se o §8 precisar recriar o arquivo na mesma janela ainda válida, exigir limpeza comprovada da cópia anterior e **nova transmissão do cofre coberta explicitamente pela aprovação dessa mesma janela**, em outro diretório aleatório com novo recibo; nova janela exige nova aprovação de Felippe.
+   **Encerramento único:** ao sucesso do §7, conclusão do §8 ou fim do prazo (o primeiro), usar `admin_finish`; na saída/sinais, o trap chama o mesmo script, e na perda abrupta da sessão o timer faz a limpeza. O script parte do CID e do recibo em `$W`: ausente/vazio → nada criado; só caminho → verificar ausência ou remover somente diretório root 0700 e arquivo regular root ainda vazio; completo → conferir identidades antes de remover. Em conflito, conteúdo inesperado ou prova incompleta, registrar e escalar sem apagar por nome nem declarar sucesso. Só após ausência dos dois caminhos na tarefa (ou baixa confirmada do container original e de seu tmpfs exclusivo) parar o timer, remover os objetos conhecidos de `$W` e confirmar que `$W` também não existe, nem como symlink. Colher em privado `Result` do serviço transitório se disparou; se a sessão caiu, o operador recolhe esse estado pelo nome anotado e libera o serviço após a leitura, sem reexecutá-lo. Recriação na mesma janela válida usa novo `$W`, recibo, FIFO e nova transmissão já coberta; outra janela exige nova aprovação.
 
-   Confirmar que a versão do cliente é a revisada. Em `option_file`, verificar ainda que todos os ancestrais são confiáveis, que o arquivo não é gravável por terceiros e que o DBA atesta o conteúdo permitido; não exibi-lo nem usar `--print-defaults`. Um erro encerra a tentativa, sem habilitar diagnósticos literais.
+   Conferir a versão do cliente e a confiança dos ancestrais. No temporário, exigir sucesso do verificador de três linhas no `load` antes de usar o cliente; não substituir por atestado, inspeção visual nem `--print-defaults`. Não exibir diagnósticos literais. A rota preexistente mantém as verificações de §1.
 
 3. **Validar o banco e a política de logs antes de gerar segredo.** Conectar ao schema existente (sem `CREATE DATABASE`). A guarda abaixo roda **na mesma conexão** antes de cada lote. Com divergência, a subconsulta devolve duas linhas, erro fatal em batch; nunca usar `--force`. Versão/fornecedor devem corresponder à imagem aprovada. Além de `log_raw=OFF`, o DBA deve confirmar para essa configuração que CREATE USER reconhecido é mascarado no general/slow/binlog/relay e nos destinos de auditoria, performance/statement tracing, APM, captura de tráfego, gravação de comandos/erros e backups; logs de verificador permanecem protegidos. Não confiar só em stderr suprimido, nem desligar auditoria para contornar o requisito. Se a política de qualquer coletor for desconhecida, **não enviar CREATE**. [MySQL: Passwords and Logging](https://dev.mysql.com/doc/refman/8.0/en/password-logging.html).
 
@@ -219,7 +362,7 @@
 
 Usar apenas os destinos numéricos, interfaces, porta, origens esperadas e redes da tarefa do inventário privado independente. Não descobrir novos alvos nem publicar saídas. Nova conexão por teste; nunca usar conta existente, senha, credencial do proxy ou arquivo de opções. T3 e DBA mantêm a matriz da janela (origem, rota, destino, família ativa, resultado, horário e peer visto) em privado. A sonda não substitui a regra do provedor nem a verificação de saúde do proxy. Na recuperação, o §8 permite reconciliar por socket sem repetir o provisionamento; qualquer DDL autorizado requer novamente as travas aplicáveis, inclusive §1b.
 
-**DBA, no N02 — regra e topologia.** Obter do inventário `FILTER_UNIT`, `WG_IF` e `EXPECTED_NETWORK_IDS` (lista exata de IDs das redes efetivamente anexadas à tarefa, uma linha por rede, inclusive redes auxiliares aprovadas). No registro privado conferir, com `wg show "$WG_IF" allowed-ips` e `wg show "$WG_IF" endpoints`, unicidade da associação e endpoint do mesmo peer, sem copiar chaves para o tópico. Revisar a ordem efetiva dos hooks e regras nas duas famílias e os contadores **antes e depois** da matriz. Uma tentativa bloqueada no provedor não precisa atingir os contadores locais. Manter a configuração congelada até o fim da janela.
+**DBA, no N02 — regra e topologia.** Obter do inventário `FILTER_UNIT`, `WG_IF`, `WG_EXTRA_CONFIGS` (array dos caminhos fora do padrão, inclusive array vazio quando não houver), `WG_ACTIVE_UNITS` (array dos nomes completos de todas as instâncias wg-quick ativas esperadas) e `EXPECTED_NETWORK_IDS` (lista exata de IDs das redes efetivamente anexadas à tarefa, uma linha por rede, inclusive redes auxiliares aprovadas). No registro privado conferir, com `wg show "$WG_IF" allowed-ips` e `wg show "$WG_IF" endpoints`, unicidade da associação e endpoint do mesmo peer, sem copiar chaves para o tópico. Revisar a ordem efetiva dos hooks e regras nas duas famílias e os contadores **antes e depois** da matriz. Uma tentativa bloqueada no provedor não precisa atingir os contadores locais. Manter a configuração congelada até o fim da janela.
 
 ```bash
 {
@@ -252,6 +395,11 @@ done
 [[ -r /etc/ufw/ufw.conf ]] && awk -F= '/^[[:space:]]*ENABLED[[:space:]]*=/ {n++; if ($2 !~ /^[[:space:]]*no[[:space:]]*$/) bad=1} END{exit !(n==1 && !bad)}' /etc/ufw/ufw.conf || exit 1
 # Não imprimir perfis WireGuard: podem conter chaves. Incluir caminhos externos usados
 # por qualquer wg-quick ativo, além dos perfis padrão; origem desconhecida bloqueia.
+declare -p WG_EXTRA_CONFIGS WG_ACTIVE_UNITS >/dev/null || exit 1
+wg_rows=$(systemctl list-units 'wg-quick@*' --state=active --plain --no-legend --no-pager) || exit 1
+wg_actual=$(awk 'NF {print $1}' <<< "$wg_rows" | LC_ALL=C sort) || exit 1
+wg_expected=$(printf '%s\n' "${WG_ACTIVE_UNITS[@]}" | LC_ALL=C sort) || exit 1
+[[ $wg_actual == "$wg_expected" ]] || exit 1
 shopt -s nullglob
 for conf in /etc/wireguard/*.conf "${WG_EXTRA_CONFIGS[@]}"; do
   [[ -f $conf && -r $conf ]] || exit 1
@@ -386,7 +534,7 @@ O DBA só aceita recibos da mesma janela, tarefa e usuário de prova; confere ma
    ```bash
    {
    check_task || exit 1; [[ ${NETWORK_PROOF_TASK:?} == "$TASK" ]] || exit 1; require_absent || exit 1
-   python3 -I "$OPS/provision-db.py" create "$RSA_SHA" "$guard" "${client[@]}"
+   timed_step python3 -I "$OPS/provision-db.py" create "$RSA_SHA" "$guard" "${client[@]}"
    pw_meta=$(stat -c '%u:%g:%a:%s:%h' -- "$pw") || exit 1
    [[ $pw_meta == 0:0:600:64:1 ]]
    principal="'newsletter_retention'@'127.0.0.1'"
@@ -419,7 +567,7 @@ O DBA só aceita recibos da mesma janela, tarefa e usuário de prova; confere ma
      ordered=$(printf '%s\n' "$rows" | LC_ALL=C sort) || return 1
      [[ $ordered == "$expected_grants" ]]
    }
-   q "$grants" || exit 1
+   timed_step q "$grants" || exit 1
    require_grants || exit 1
    }
    ```
@@ -467,7 +615,7 @@ O DBA só aceita recibos da mesma janela, tarefa e usuário de prova; confere ma
 
    Só aceitar com saída zero e a conta/grants ainda exatos em leitura administrativa independente. Não aquecer o cache para esconder falha de pin. Entregar a localização dos arquivos pelo canal privado; no relato, somente o resultado das comparações, sem imprimir UUID, schema, identificadores ou grants. `LoadCredential=proxy-password:` da unidade é o mecanismo normal de consumo; não alterar owner da senha. Se a tarefa ou chave mudar, parar e revalidar fora desta janela; não substituir o PEM automaticamente.
 
-8. **Falha parcial: conter e reconciliar, sem replay.** DDL de conta e GRANT têm commits próprios. Manter rotina/timer inativos e a janela exclusiva. Recuperar os pins, a rota DBA e as guardas dos §§1–3 numa sessão nova no mesmo alvo, **sem executar a exigência de ausência nem DDL**. Impedir novos envios e confirmar com o operador/supervisor que os produtores da janela anterior terminaram e não podem iniciar outro `docker exec` (inclusive um envio já enfileirado). Um timeout ou a saída do cliente local não provam que o cliente na tarefa ou o DDL no servidor terminaram.
+8. **Falha parcial: conter e reconciliar, sem replay.** DDL de conta e GRANT têm commits próprios. Manter rotina/timer inativos e a janela exclusiva. Recuperar os pins, a rota DBA e as guardas dos §§1–3 numa sessão nova no mesmo alvo, **sem executar a exigência de ausência nem DDL**. Impedir novos envios e confirmar com o operador que os produtores da janela anterior terminaram e não podem iniciar outro `docker exec` (inclusive um envio já enfileirado). Um timeout ou a saída do cliente local não provam que o cliente na tarefa ou o DDL no servidor terminaram.
 
    **Barreira antes de ler o estado da conta.** Na tarefa pinada, exigir `ExecIDs` vazio antes e depois da observação SQL (nem sequer tolerar exec de terceiros). Na sessão DBA nova exigir visibilidade completa da processlist e nenhuma outra conexão root, inclusive ociosa, bloqueada ou encerrando: não basta procurar uma palavra de DDL. Ler somente a capacidade `PROCESS` e contagens; nunca `INFO`, texto SQL, argumentos, IDs ou senhas. Exigir que a API aprovada exponha `ExecIDs`; ausência de suporte não é zero.
 
@@ -489,4 +637,4 @@ O DBA só aceita recibos da mesma janela, tarefa e usuário de prova; confere ma
 
    Em contagem inesperada, erro de leitura ou visibilidade incerta, **parar sem reconciliar nem desfazer**; aguardar a conclusão comprovada e repetir a barreira inteira sob exclusividade. Não matar sessões nem reexecutar DDL para resolver a dúvida. Somente após a barreira, ler em privado `Host,plugin,account_locked` e, se existir a conta exata, seus grants. Nunca consultar ou registrar `authentication_string`/`SHOW CREATE USER`. Sem `CREATE acknowledged`, perda de transporte, alvo trocado, acesso concorrente, estado incompatível ou origem incerta: **não remover a conta nem os arquivos de retenção**, não repetir; entregar evidência mínima ao DBA para reconciliar. A preservação dos arquivos de retenção, mesmo após ACK incerto, **não suspende a limpeza de `ADMIN_CNF` temporário**. Aplicar o encerramento único do §2, inclusive para recriação e prazo; o arquivo preexistente fica intocado. Se a conta já existia antes da tentativa, não é desta mudança.
 
-   A aprovação dos §§1–7 não cobre DROP; só quando houver prova de ausência anterior, ACK do CREATE **desta** janela, ausência de recriação/transferência e confirmação do alvo, o DBA autorizado à reversão pode remover a conta nova (mesmo com grants parciais): `check_task || exit 1; q "DROP USER 'newsletter_retention'@'127.0.0.1';" || exit 1` e, em nova conexão, `require_absent || exit 1`. Não usar `IF EXISTS`, wildcard ou DROP automático. Se a requisição CREATE comprovadamente nunca foi enviada, basta confirmar a ausência. Com a ausência **confirmada** e sem consumidor, remover individualmente apenas arquivos `NEW` desta tentativa sob o diretório confiável, depois de conferir `! -L`, tipo regular, root:root, link count 1 e `stat -c '%d:%i'` idêntico ao registro. Confirmar que cada nome deixou de existir (inclusive symlinks pendentes). `rmdir` somente em diretórios vazios, do mesmo inode e comprovadamente criados nesta janela; nunca `rm -rf`, `mv -f`, remover credenciais de terceiros ou sobrescrever para “recomeçar”. Ao concluir a reconciliação, executar `admin_finish || exit 1` (§2), registrar o fim e não deixar arquivo nem diretório temporários. Na dúvida sobre arquivos de retenção, preservar sob proteção root e escalar. Não publicar senhas, PEM, SQL renderizado ou diagnósticos brutos.
+   A aprovação dos §§1–7 não cobre DROP; só quando houver prova de ausência anterior, ACK do CREATE **desta** janela, ausência de recriação/transferência e confirmação do alvo, o DBA autorizado à reversão pode remover a conta nova (mesmo com grants parciais): `check_task || exit 1; timed_step q "DROP USER 'newsletter_retention'@'127.0.0.1';" || exit 1` e, em nova conexão, `require_absent || exit 1`. Não usar `IF EXISTS`, wildcard ou DROP automático. Se a requisição CREATE comprovadamente nunca foi enviada, basta confirmar a ausência. Com a ausência **confirmada** e sem consumidor, remover individualmente apenas arquivos `NEW` desta tentativa sob o diretório confiável, depois de conferir `! -L`, tipo regular, root:root, link count 1 e `stat -c '%d:%i'` idêntico ao registro. Confirmar que cada nome deixou de existir (inclusive symlinks pendentes). `rmdir` somente em diretórios vazios, do mesmo inode e comprovadamente criados nesta janela; nunca `rm -rf`, `mv -f`, remover credenciais de terceiros ou sobrescrever para “recomeçar”. Ao concluir a reconciliação, executar `admin_finish || exit 1` (§2), registrar o fim e não deixar arquivo nem diretório temporários. Na dúvida sobre arquivos de retenção, preservar sob proteção root e escalar. Não publicar senhas, PEM, SQL renderizado ou diagnósticos brutos.
