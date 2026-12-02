@@ -129,7 +129,7 @@
        rm -f -- "$W/CID" "$W/lock" "$W/cleanup.sh" && rmdir -- "$W" || return 1
        [[ ! -e $W && ! -L $W ]] || return 1; W=; admin_state=none; return 0
      fi
-     if [[ -d $W && ! -L $W ]]; then "$W/cleanup.sh" || return 1; else fired=yes; fi
+     if [[ -d $W && ! -L $W ]]; then /bin/bash "$W/cleanup.sh" || return 1; else fired=yes; fi
      [[ ! -e $W && ! -L $W ]] || return 1
      timer_result "$fired" || return 1; W=; admin_state=none
    }
@@ -144,7 +144,10 @@
      window_time || return 1
      "${X[@]}" /bin/bash -c 'set -euo pipefail; umask 077; set -C
        p=$1; cutoff=$2; shm=$3
-       mt=$(findmnt -rn -M /dev/shm -o TARGET,FSTYPE); sm=$(stat -c "%d:%i:%u:%g:%a" /dev/shm)
+       n=0; while read -r -a f; do [[ ${f[4]-} == /dev/shm ]] || continue; i=6
+         while [[ ${f[i]-} != - ]]; do i=$((i+1)); ((i < ${#f[@]})) || exit 1; done
+         [[ ${f[i+1]-} == tmpfs ]] || exit 1; n=$((n+1)); done </proc/self/mountinfo; ((n == 1)); mt="/dev/shm tmpfs"
+       sm=$(stat -c "%d:%i:%u:%g:%a" /dev/shm)
        [[ ! -L /dev/shm && $mt == "/dev/shm tmpfs" && $sm == "$shm" ]]
        now=$(date -u +%s); (( now < cutoff ))
        if [[ ! -e $p && ! -L $p ]] && mkdir -m 0700 -- "$p"; then :; else
@@ -210,7 +213,10 @@
    ulimit -c 0 || exit 1; set -euo pipefail
    p=$1; shm=$2; ds=$3; fs=$4
    [[ $p =~ ^/dev/shm/retention-admin\.[[:alnum:]]{8}$ && ! -L /dev/shm ]]
-   mt=$(findmnt -rn -M /dev/shm -o TARGET,FSTYPE); sm=$(stat -c '%d:%i:%u:%g:%a' /dev/shm)
+   n=0; while read -r -a f; do [[ ${f[4]-} == /dev/shm ]] || continue; i=6
+     while [[ ${f[i]-} != - ]]; do i=$((i+1)); ((i < ${#f[@]})) || exit 1; done
+     [[ ${f[i+1]-} == tmpfs ]] || exit 1; n=$((n+1)); done </proc/self/mountinfo; ((n == 1)); mt="/dev/shm tmpfs"
+   sm=$(stat -c '%d:%i:%u:%g:%a' /dev/shm)
    [[ $mt == '/dev/shm tmpfs' && $sm == "$shm" ]]
    absent() { [[ ! -e $1 && ! -L $1 ]]; }
    if absent "$p"; then absent "$p/admin.cnf"; printf '%s\n' 'Caminho ausente: nada a remover.'; exit 0; fi
@@ -252,7 +258,7 @@
      admin_state=guarded
      when=$(date -u -d "@$CORTE" '+%F %T UTC'); window_time
      systemd-run --unit="$unit" --on-calendar="$when" --timer-property=AccuracySec=1s \
-       --property=RemainAfterExit=yes "$W/cleanup.sh" || exit 1
+       --property=RemainAfterExit=yes /bin/bash "$W/cleanup.sh" || exit 1
      systemctl is-active --quiet "$unit.timer" || exit 1
      next=$(TZ=UTC systemctl show "$unit.timer" -p NextElapseUSecRealtime --value) || exit 1
      next_epoch=$(date -u -d "$next" +%s) || exit 1; [[ $next_epoch == "$CORTE" ]] || exit 1
