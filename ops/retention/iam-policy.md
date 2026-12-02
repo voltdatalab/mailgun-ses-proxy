@@ -2,7 +2,7 @@
 
 **Felippe, somente após a release aprovada e a geração de `/run/nucleo-retention-access/sqs-policy.json`** conforme [inventário e geração, §1](install-access.md). A referência são as três filas realmente configuradas (`QueueArn` conferido com a URL) e os três destinos das respectivas `RedrivePolicy`; não deduza nomes de DLQ. Sem inventário atual ou sem o JSON gerado, pare.
 
-Na estação privada, use a cópia exata do arquivo como `./sqs-policy.json`, seu SHA-256 recebido por canal independente e um perfil de consulta **já autenticado** na conta `872515276820`. Use Bash, AWS CLI v2 e Python 3, endpoints oficiais, sem gravação, tracing ou debug. Não use credenciais do serviço. O bloco consulta a versão **padrão** da política `nucleo-retention-read-six` e verifica se ela é tanto o único anexo direto quanto o limite de permissões (*boundary*) de `nucleo-retention`.
+Na estação privada, use a cópia exata do arquivo como `./sqs-policy.json`, seu SHA-256 recebido por canal independente e um perfil de consulta **já autenticado** na conta atestada independentemente no inventário privado aprovado. Use Bash, AWS CLI v2 e Python 3, endpoints oficiais, sem gravação, tracing ou debug. Não use credenciais do serviço. O bloco consulta a versão **padrão** da política `nucleo-retention-read-six` e verifica se ela é tanto o único anexo direto quanto o limite de permissões (*boundary*) de `nucleo-retention`.
 
 ```bash
 set +x
@@ -12,7 +12,10 @@ python3 -I - "$perfil" "$sha" <<'PY'
 import hashlib, json, re, subprocess, sys
 from pathlib import Path
 
-account, region = '872515276820', 'us-east-2'
+from getpass import getpass
+account = getpass('Conta esperada do inventário privado aprovado (não inferir da sessão AWS): ')
+if not re.fullmatch(r'[0-9]{12}', account): sys.exit('PARE: pin da conta inválido')
+region = 'us-east-2'
 user, name = 'nucleo-retention', 'nucleo-retention-read-six'
 base = f'arn:aws:iam::{account}:'
 policy = base + 'policy/' + name

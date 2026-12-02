@@ -6,7 +6,7 @@
 
 Felippe aprovou o commit de **código da release** `5edb196648f287b35de25f954a4af41250f86c17` e os pins de imagem e bancos registrados em SES-RET-INSTALA-17/18. **Este roteiro é uma revisão documental:** consultar estes anexos na revisão do roteiro, mas construir os executáveis do SHA aprovado, não do HEAD do PR. Um pacote novo ainda requer aprovação do SHA-256 dos seus bytes.
 
-Felippe informou que a política `nucleo-retention-read-six` já existe na conta `872515276820`, com as seis filas de `us-east-2`, como única política anexada e *permissions boundary* de `nucleo-retention`. Não criar identidade, política, versão ou chave. A conferência técnica independente vem **depois** da instalação da release; a declaração da fase 1 não a substitui.
+Felippe informou que a política `nucleo-retention-read-six` já existe na conta indicada pelo inventário privado aprovado, com as seis filas de `us-east-2`, como única política anexada e *permissions boundary* de `nucleo-retention`. Não criar identidade, política, versão ou chave. A conferência técnica independente vem **depois** da instalação da release; a declaração da fase 1 não a substitui.
 
 ## Fase 2 — instalar a release em `/opt`, depois conferir a política existente
 
@@ -31,7 +31,7 @@ Felippe informou que a política `nucleo-retention-read-six` já existe na conta
 
 ## Fase 6 — primeira simulação e relatório
 
-**Aprovar exclusivamente o bloco abaixo**, após sucesso da fase 5, sem outra ativação. Ele força simulação e autoriza o envio do relatório ao tópico 43569, não `DELETE` nem agendamento.
+**Aprovar exclusivamente o bloco abaixo**, após sucesso da fase 5, sem outra ativação. Ele força simulação e autoriza o envio do relatório ao tópico indicado no inventário privado aprovado, não `DELETE` nem agendamento.
 
 ```bash
 set -euo pipefail
@@ -43,4 +43,4 @@ test ! -e /run/netns/nucleo-retention-proxy && test ! -L /run/netns/nucleo-reten
 [[ $(systemctl is-enabled nucleo-retention.timer || :) == disabled && $(systemctl is-active nucleo-retention.timer || :) == inactive ]]
 ```
 
-**Conferência:** `Result=success`, worker em `simulate`, limite 10; confrontar com o relatório do tópico **43569**, tentativas, puladas por motivo e recibos `preflight_ok` das simuladas, zero commits. Zero candidatas não prova paridade de uma campanha. Resultado `paused`, `locked`, envio não confirmado, falta do recibo ou falha de desmontagem não são sucesso operacional. Conferir o journal privadamente, não reenviar nem repetir às cegas. **Desfazer:** não há DML a reverter. Manter manifesto e recibos; não iniciar timer, não executar `apply`.
+**Conferência:** `Result=success`, worker em `simulate`, limite 10; confrontar com o relatório do tópico do inventário privado aprovado, tentativas, puladas por motivo e recibos `preflight_ok` das simuladas, zero commits. Zero candidatas não prova paridade de uma campanha. Resultado `paused`, `locked`, envio não confirmado, falta do recibo ou falha de desmontagem não são sucesso operacional. Conferir o journal privadamente, não reenviar nem repetir às cegas. **Desfazer:** não há DML a reverter. Manter manifesto e recibos; não iniciar timer, não executar `apply`.
