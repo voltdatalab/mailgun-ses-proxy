@@ -412,9 +412,9 @@ for conf in /etc/wireguard/*.conf "${WG_EXTRA_CONFIGS[@]}"; do
   if grep -Eiq '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown)[[:space:]]*=' -- "$conf"; then exit 1; else [[ $? == 1 ]] || exit 1; fi
 done
 shopt -u nullglob
-# Conferir as regras em privado antes das conexões. Esta inspeção não é a leitura dos contadores da matriz.
-iptables -t raw -S PREROUTING
-ip6tables -t raw -S PREROUTING
+# Conferir em privado interface/origem, porta, descarte restante e ordem, antes das conexões.
+iptables -t raw -S
+ip6tables -t raw -S
 actual=$("${D[@]}" inspect --format '{{range .NetworkSettings.Networks}}{{println .NetworkID}}{{end}}' "$CID") || exit 1
 actual=$(printf '%s\n' "$actual" | LC_ALL=C sort) || exit 1
 expected=$(printf '%s\n' "${EXPECTED_NETWORK_IDS:?}" | LC_ALL=C sort) || exit 1
@@ -476,12 +476,12 @@ for i in range(0,len(a),3): print(a[i],probe(u,a[i+1],int(a[i+2])))
 2. Selecionar o nome **somente com dois 1045** (`DENIED origem=...`): origem numérica igual ao gateway pinado da `docker_gwbridge` no teste local e ao IP WireGuard pinado do N01 no outro; nunca loopback. `ACCEPTED`, `NOCONNECT`, origem inesperada, saída ausente ou qualquer outro inconclusivo interrompe a janela, mesmo se o outro lado devolver 1524.
 3. Se houver `INCONCLUSIVE codigo=1524` e nenhum resultado impeditivo do passo 2, descartar o nome. Repetir **as mesmas quatro linhas** do §1b (gerar `PROBE_USER`, validar o formato, consultar a ausência e exigir contagem zero), comunicar o novo nome a T3 e repetir os dois caminhos. Limite de dez nomes, incluindo o primeiro; sem um par válido, parar. **1524 nunca conta como prova**, nem autoriza novo sorteio durante a matriz.
 
-**Contadores antes da matriz (DBA no N02).** Só depois de selecionar o nome, registrar em privado as duas leituras abaixo. Manter esse nome para toda a matriz e repetir as leituras ao final; comparar os deltas sem incluir as conexões da pré-seleção.
+**Contadores antes da matriz (DBA no N02).** Só depois de selecionar o nome, registrar em privado as duas leituras abaixo. Manter esse nome para toda a matriz e repetir as leituras ao final; comparar os deltas dos contadores exatos regra a regra, sem incluir as conexões da pré-seleção.
 
 ```bash
 {
-iptables -t raw -nvL PREROUTING --line-numbers || exit 1
-ip6tables -t raw -nvL PREROUTING --line-numbers || exit 1
+iptables -t raw -nvxL --line-numbers || exit 1
+ip6tables -t raw -nvxL --line-numbers || exit 1
 }
 ```
 
