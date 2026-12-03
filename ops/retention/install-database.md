@@ -368,7 +368,7 @@
 
 Usar apenas os destinos numéricos, interfaces, porta, origens esperadas e redes da tarefa do inventário privado independente. Não descobrir novos alvos nem publicar saídas. Nova conexão por teste; nunca usar conta existente, senha, credencial do proxy ou arquivo de opções. T3 e DBA mantêm a matriz da janela (origem, rota, destino, família ativa, resultado, horário e peer visto) em privado. A sonda não substitui a regra do provedor nem a verificação de saúde do proxy. Na recuperação, o §8 permite reconciliar por socket sem repetir o provisionamento; qualquer DDL autorizado requer novamente as travas aplicáveis, inclusive §1b.
 
-**DBA, no N02 — regra e topologia.** Obter do inventário `FILTER_UNIT`, `WG_IF`, `WG_EXTRA_CONFIGS` (array dos caminhos fora do padrão, inclusive array vazio quando não houver), `WG_ACTIVE_UNITS` (array dos nomes completos de todas as instâncias wg-quick ativas esperadas) e `EXPECTED_NETWORK_IDS` (lista exata de IDs das redes efetivamente anexadas à tarefa, uma linha por rede, inclusive redes auxiliares aprovadas). No registro privado conferir, com `wg show "$WG_IF" allowed-ips` e `wg show "$WG_IF" endpoints`, unicidade da associação e endpoint do mesmo peer, sem copiar chaves para o tópico. Revisar a ordem efetiva dos hooks e regras nas duas famílias e os contadores **antes e depois** da matriz. Uma tentativa bloqueada no provedor não precisa atingir os contadores locais. Manter a configuração congelada até o fim da janela.
+**DBA, no N02 — regra e topologia.** Obter do inventário `FILTER_UNIT`, `WG_IF`, `WG_EXTRA_CONFIGS` (array dos caminhos fora do padrão, inclusive array vazio quando não houver), `WG_ACTIVE_UNITS` (array dos nomes completos de todas as instâncias wg-quick ativas esperadas) e `EXPECTED_NETWORK_IDS` (lista exata de IDs das redes efetivamente anexadas à tarefa, uma linha por rede, inclusive redes auxiliares aprovadas). No registro privado conferir, com `wg show "$WG_IF" allowed-ips` e `wg show "$WG_IF" endpoints`, unicidade da associação e endpoint do mesmo peer, sem copiar chaves para o tópico. Revisar a ordem efetiva dos hooks e regras nas duas famílias; colher os contadores **depois da pré-seleção**, imediatamente antes da matriz, e novamente depois da matriz. Uma tentativa bloqueada no provedor não precisa atingir os contadores locais. Manter a configuração congelada até o fim da janela.
 
 ```bash
 {
@@ -412,10 +412,9 @@ for conf in /etc/wireguard/*.conf "${WG_EXTRA_CONFIGS[@]}"; do
   if grep -Eiq '^[[:space:]]*(PreUp|PostUp|PreDown|PostDown)[[:space:]]*=' -- "$conf"; then exit 1; else [[ $? == 1 ]] || exit 1; fi
 done
 shopt -u nullglob
-# Saída dos dois comandos somente no registro privado: verificar interface/origem,
-# porta, descarte restante, ordem e contadores; saída zero não certifica o conteúdo.
-iptables -t raw -nvL PREROUTING --line-numbers
-ip6tables -t raw -nvL PREROUTING --line-numbers
+# Conferir as regras em privado antes das conexões. Esta inspeção não é a leitura dos contadores da matriz.
+iptables -t raw -S PREROUTING
+ip6tables -t raw -S PREROUTING
 actual=$("${D[@]}" inspect --format '{{range .NetworkSettings.Networks}}{{println .NetworkID}}{{end}}' "$CID") || exit 1
 actual=$(printf '%s\n' "$actual" | LC_ALL=C sort) || exit 1
 expected=$(printf '%s\n' "${EXPECTED_NETWORK_IDS:?}" | LC_ALL=C sort) || exit 1
@@ -451,7 +450,7 @@ def probe(u,host,port):
     except OSError: return 'NOCONNECT'
     try:
         q,b=rd(s)
-        if b[:1]==b'\xff': return 'INCONCLUSIVE'
+        if b[:1]==b'\xff': return 'INCONCLUSIVE codigo='+str(struct.unpack('<H',b[1:3])[0])
         wr(s,q+1,struct.pack('<IIB',0x88200,1<<24,45)+bytes(23)+u+b'\0\0caching_sha2_password\0')
         for _ in range(4):
             q,b=rd(s)
@@ -459,15 +458,31 @@ def probe(u,host,port):
             if b[:1]==b'\xff':
                 m=b[3:].decode('utf-8','replace'); m=m[6:] if m.startswith('#') else m
                 p="Access denied for user '"+u.decode()+"'@'"
-                if struct.unpack('<H',b[1:3])[0]==1045 and m.startswith(p) and "'" in m[len(p):]:
+                code=struct.unpack('<H',b[1:3])[0]
+                if code==1045 and m.startswith(p) and "'" in m[len(p):]:
                     return 'DENIED origem='+m[len(p):].split("'")[0]
-                return 'INCONCLUSIVE'
+                return 'INCONCLUSIVE codigo='+str(code)
             wr(s,q+1,b'')
         return 'INCONCLUSIVE'
     except Exception: return 'INCONCLUSIVE'
     finally: s.close()
 u=sys.argv[1].encode(); a=sys.argv[2:]
 for i in range(0,len(a),3): print(a[i],probe(u,a[i+1],int(a[i+2])))
+```
+
+**Pré-seleção do nome (não é prova da matriz).** No MySQL 8.4, a autenticação simulada de um usuário inexistente pode escolher `mysql_native_password` em função do nome. Com o plugin desativado, o servidor devolve 1524 sem informar a origem; repetir o mesmo nome não resolve.
+
+1. Após o sorteio e a conferência de ausência em `mysql.user` acima, usar o **mesmo** `PROBE_USER` em duas conexões novas. O DBA no N02 usa um destino local pinado que alcança a publicação: `python3 -I "$PROBE_FILE" "$PROBE_USER" pre_local "$DESTINO_LOCAL" "$PUBLISHED_PORT"`. T3 no N01, pela WireGuard, usa `python3 -I "$PROBE_FILE" "$PROBE_USER" pre_wg "$N02_WG" "$PUBLISHED_PORT"`. Conferir cada linha em privado.
+2. Selecionar o nome **somente com dois 1045** (`DENIED origem=...`): origem numérica igual ao gateway pinado da `docker_gwbridge` no teste local e ao IP WireGuard pinado do N01 no outro; nunca loopback. `ACCEPTED`, `NOCONNECT`, origem inesperada, saída ausente ou qualquer outro inconclusivo interrompe a janela, mesmo se o outro lado devolver 1524.
+3. Se houver `INCONCLUSIVE codigo=1524` e nenhum resultado impeditivo do passo 2, descartar o nome. Repetir **as mesmas quatro linhas** do §1b (gerar `PROBE_USER`, validar o formato, consultar a ausência e exigir contagem zero), comunicar o novo nome a T3 e repetir os dois caminhos. Limite de dez nomes, incluindo o primeiro; sem um par válido, parar. **1524 nunca conta como prova**, nem autoriza novo sorteio durante a matriz.
+
+**Contadores antes da matriz (DBA no N02).** Só depois de selecionar o nome, registrar em privado as duas leituras abaixo. Manter esse nome para toda a matriz e repetir as leituras ao final; comparar os deltas sem incluir as conexões da pré-seleção.
+
+```bash
+{
+iptables -t raw -nvL PREROUTING --line-numbers || exit 1
+ip6tables -t raw -nvL PREROUTING --line-numbers || exit 1
+}
 ```
 
 **Oráculo da matriz, em cada estação.** Usar o wrapper abaixo na Bash privada; `PROBE_FILE` designa a cópia revisada e `PUBLISHED_PORT` a porta pinada. Só uma classificação e uma linha por chamada. Para resultados DENIED aceitar exclusivamente a origem numérica do inventário (comparação canônica); bloquear nomes, loopback inclusive mapeado, ACCEPTED, INCONCLUSIVE e tudo o que não for esperado. Para NOCONNECT validar antes o IP literal e o caminho de rede ativo: o cliente trata todo erro de conexão como NOCONNECT.
