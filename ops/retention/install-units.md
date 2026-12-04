@@ -122,8 +122,10 @@ dest=$(realpath -e -- /etc/resolv.conf) || exit 1
 # Assim nenhum resolve (nem após dns) ou ação NSS pode desviar a checagem pelo host.
 LC_ALL=C awk '
   { sub(/#.*/, ""); if ($0 ~ /\\[[:space:]]*$/) bad=1 }
-  tolower($0) ~ /^[[:space:]]*hosts[[:space:]]*:/ {
-    lines++; sub(/^[^:]*:/, ""); if (NF!=2 || $1!="files" || $2!="dns") bad=1
+  { sub(/^[[:space:]]*/, "") }
+  tolower($0) ~ /^hosts([[:space:]:]|$)/ && $0 !~ /^hosts:/ { bad=1 }
+  /^hosts:/ {
+    lines++; sub(/^hosts:/, ""); if (NF!=2 || $1!="files" || $2!="dns") bad=1
   }
   END { if (lines!=1 || bad) exit 1 }
 ' /etc/nsswitch.conf || exit 1
@@ -144,6 +146,10 @@ with os.fdopen(fd, 'w') as log:
     def record(path, st):
         print(json.dumps(dict(path=path, dev=st.st_dev, ino=st.st_ino, size=st.st_size)), file=log)
         log.flush(); os.fsync(log.fileno())
+        # Tornar durável também a entrada do recibo no diretório, antes de prosseguir.
+        parent = os.open('/root', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try: os.fsync(parent)
+        finally: os.close(parent)
     def create(path, data):
         with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'wb') as out:
             st = os.fstat(out.fileno()); record(path, st)
@@ -190,6 +196,20 @@ for dir in "${dirs[@]}"; do
     if [[ $drop == "$D" && -d $drop && ! -L $drop ]]; then continue; fi
     printf 'Drop-in inesperado: %s\n' "$drop" >&2; exit 1
   done
+
+  # Verificar dependências em TODAS as unidades do UnitPath, não só nas da retenção.
+  for deps in "$dir"/*.wants "$dir"/*.requires; do
+    [[ -d $deps && -r $deps && -x $deps ]] || exit 1
+    for entry in "$deps"/*; do
+      name=${entry##*/}
+      if [[ $name == nucleo-retention* ]]; then exit 1; fi
+      if [[ -L $entry ]]; then
+        target=$(readlink -- "$entry") || exit 1
+        final=$(realpath -m -- "$entry") || exit 1
+        if [[ ${target##*/} == nucleo-retention* || ${final##*/} == nucleo-retention* ]]; then exit 1; fi
+      fi
+    done
+  done
 done
 shopt -u nullglob
 # Não basta inspecionar o template: o controlador @check não recebe o drop-in do worker.
@@ -200,6 +220,21 @@ headers=$(SYSTEMD_COLORS=0 systemctl cat "$worker" --no-pager | grep '^# /') || 
 [[ $headers == "# $U/$worker"$'\n'"# $D/dns.conf" ]] || exit 1
 cmp -- "$O/$worker" "$U/$worker"
 cmp -- "$D/dns.conf" <(printf '%s\n' '[Unit]' 'AssertFileNotEmpty=/etc/resolv.conf' '' '[Service]' 'BindReadOnlyPaths=/etc/nucleo-retention/resolv.conf:/etc/resolv.conf')
+# O disco e a definição carregada devem concordar. Não recarregar para passar pela guarda.
+check=nucleo-retention@check.service
+for unit in nucleo-retention@.service "$check"; do
+  reload=$(SYSTEMD_COLORS=0 systemctl show -p NeedDaemonReload --value "$unit") || exit 1
+  [[ $reload == no ]] || { printf 'Parar: NeedDaemonReload não é no para %s\n' "$unit" >&2; exit 1; }
+done
+# WorkingDirectory=/, slice padrão por template no systemd de sistema e sysinit.
+# Comparar o conjunto inteiro, sem depender da ordem nem permitir *.mount ou *.slice genéricos.
+escaped=$(systemd-escape -- nucleo-retention) || exit 1
+required=$(SYSTEMD_COLORS=0 systemctl show -p Requires --value "$check") || exit 1
+[[ -n $required && $required != *$'\n'* ]] || exit 1
+read -r -a actual <<< "$required"
+got=$(printf '%s\n' "${actual[@]}" | LC_ALL=C sort) || exit 1
+want=$(printf '%s\n' '-.mount' "system-$escaped.slice" sysinit.target | LC_ALL=C sort) || exit 1
+[[ $got == "$want" ]] || { printf 'Parar: Requires inesperado em @check.\n' >&2; exit 1; }
 rc=0
 inicio=$(date '+%Y-%m-%d %H:%M:%S.%6N')
 systemctl start nucleo-retention@check.service || rc=$?

@@ -10,6 +10,8 @@ Felippe informou que a política `nucleo-retention-read-six` já existe na conta
 
 ## Fase 2 — instalar a release em `/opt`, depois conferir a política existente
 
+**Estado: concluída.**
+
 - **2A · Preparação e build.** Felippe designa um revisor de outro provedor e aprova o build do SHA completo da fase 1. Claude Code (T3) constrói na VM descartável do UTM do Mac de Felippe, não no N02: [release §§1–2](install-release.md), dependências do lock, Prisma gerado sem rede, Node `v22.23.2` e Bun `1.3.6`. Só o pacote sai da VM, por disco virtual de transporte.
 - **Revisão independente.** Na sua própria VM, o revisor refaz o build, confere os fontes do pacote de T3 contra o Git e compara os manifestos de conteúdo de `node_modules` e `lib/generated` com os do seu build. Divergência bloqueia a aprovação; T3 não revisa o próprio pacote.
 - **Aprovação, transferência e promoção.** Só após a revisão, Felippe aprova no Telegram o par **SHA do commit + SHA-256 do pacote real de T3**. Do seu Mac, estação de transferência, confere o hash e envia esse mesmo arquivo. Hermes recebe o par aprovado, não constrói nem revisa; só com **aprovação separada de Felippe para [a promoção no N02 (§3)](install-release.md)** confere a cópia privada antes de extraí-la e promove a release. Exigir `SOURCE_COMMIT` correto, release root não gravável pelo serviço, apontadores `release`/`bin` e versões conferidos. Nenhum segredo, unidade ou banco nesta etapa.
@@ -17,6 +19,8 @@ Felippe informou que a política `nucleo-retention-read-six` já existe na conta
 - **2C · Felippe, só leitura na estação AWS.** Executar o [bloco de comparação](iam-policy.md) contra a **versão padrão** de `nucleo-retention-read-six` usando perfil administrativo de consulta, não a chave do serviço. Exigir só `sqs:GetQueueAttributes`, os mesmos seis ARNs, anexo e boundary corretos. Entregar versão e resultado; em divergência, parar sem corrigir AWS. Reversão da promoção: somente [release → Desfazer](install-release.md), com aprovação separada.
 
 ## Fase 3 — criar o usuário MySQL dedicado e conferir a RSA
+
+**Estado: concluída.**
 
 **Pedido de aprovação a Felippe, na própria mensagem da fase 3:** listar [DBA §§1–7, incluindo §1b](install-database.md), a janela e os responsáveis abaixo. Pedir um **sim explícito para T3 executar as provas externas do Mac de Felippe e do N01**, indicando as quatro rotas da tabela. Aprovação para o DBA não autoriza T3. O DBA executa somente a parte local no N02; não deve substituir uma origem externa por um teste no N02.
 
@@ -40,14 +44,20 @@ Felippe informou que a política `nucleo-retention-read-six` já existe na conta
 
 ## Fase 4 — materializar somente AWS e token do bot
 
+**Estado: concluída.**
+
 - **Aprovar [acessos §2](install-access.md); Felippe executa em sessão privada.** Após o `OK` de 2C, usar exclusivamente o item **`AWS nucleo-retention key`**, cofre Proton Pass **`nuclia`**. O bloco sem eco confere a chave ativa aprovada e publica, sem sobrescrita, `/etc/nucleo-retention/secrets/aws-credentials` (root:root `0600`, perfil único `[nucleo-retention]`). O agente não abre o cofre. Sem canal de entrada privado, parar; nunca colar os campos no chat ou no shell.
 - **Aprovar separadamente o comando `prepare-access.mjs token` de [acessos §3](install-access.md)**, confirmando o perfil Hermes indicado. Copiar somente o token para `secrets/telegram-token`, não o `.env`; conferir proprietário, modo e existência, não conteúdo. Reportar só os dois estados de instalação. Reversão local: [acessos §5](install-access.md); não revogar a chave, a política ou o bot compartilhado.
 
 ## Fase 5 — escrever `pins.env`, instalar unidades e verificar acessos
 
+**Estado: concluída.**
+
 **Aprovar os blocos no N02, em ordem: [pins (§1), unidades (§2), DNS do worker (§2a) e checagem (§3)](install-units.md).** (1) validar inventário e pins aprovados, criar `proxy-image-id` e `pins.env` com `RETENTION_MODE=simulate`, `RETENTION_LIMIT=10`; (2) instalar scripts/unidades, `systemd-analyze verify` e `systemctl daemon-reload`, mantendo o timer **disabled/inactive**; (2a) com aprovação própria, criar o `resolv.conf` do worker e o único drop-in DNS, sem sobrescrita; verificar as unidades, recarregar o systemd e confirmar que o timer segue **disabled/inactive**; só então (3) `systemctl start nucleo-retention@check.service` com autorização das seis leituras SQS e das sondas SSH e Telegram. Exigir `Result=success`, recibo com `ssh`, `sqs` e `telegram` verdadeiros, e vínculo de namespace removido. Essa checagem não envia mensagem nem autoriza simulação. `ssh:true, sqs:false, telegram:false` é compatível com falha de DNS no worker. Em falha, parar; reversão só pelos blocos locais do anexo.
 
 ## Fase 6 — primeira simulação e relatório
+
+**Estado: concluída.**
 
 **Aprovar exclusivamente o bloco abaixo**, após sucesso da fase 5. Manter a janela exclusiva no N02, sem troca de release nem outra ativação. A autorização cobre uma simulação e o envio do relatório ao **chat e tópico** do inventário privado aprovado, não `DELETE` nem agendamento. Em terminal privado sem gravação, informar os dois IDs desse inventário independente, nunca da release ou do próprio bot; `getChat` da fase 5 não valida o tópico. A comparação é local: lê os literais usados por `sendTopicReport`, sem importar o módulo nem consultar o Telegram.
 
