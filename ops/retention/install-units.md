@@ -55,8 +55,10 @@ Cada bloco abaixo exige a aprovação indicada na [fase 5](INSTALL.md); não ini
    for cmd in /usr/bin/docker /usr/bin/mount /usr/bin/umount /usr/bin/systemctl /usr/bin/python3; do test -x "$cmd"; done
    for f in "$H" "$T" "$U/nucleo-retention@.service" "$U/nucleo-retention-worker@.service" "$U/nucleo-retention.timer" /run/netns/nucleo-retention-proxy; do [[ ! -e $f && ! -L $f ]]; done
    # Confirmar também ausência de overrides, unidades de fornecedor e timers/transações anteriores.
-   systemctl list-unit-files 'nucleo-retention*' --no-pager
-   systemctl list-units --all 'nucleo-retention*' --no-pager
+   # No systemd 249, sem correspondências a listagem pode sair com 1. É informativa;
+   # o teste explícito de cada caminho acima continua obrigatório. Erro de consulta não prova ausência.
+   systemctl list-unit-files 'nucleo-retention*' --no-pager || :
+   systemctl list-units --all 'nucleo-retention*' --no-pager || :
    # Parar se houver uma definição, drop-in ou ativação anterior. Sem sobrescritas.
    test -d /usr/local/libexec || mkdir -m 0755 /usr/local/libexec
    namei -l /usr/local/libexec "$U" /etc/tmpfiles.d "$O/nucleo-retention-netns.py"
@@ -76,11 +78,52 @@ Cada bloco abaixo exige a aprovação indicada na [fase 5](INSTALL.md); não ini
    [[ $(systemctl is-active nucleo-retention.timer || :) == inactive ]]
    ```
 
-   **Conferência:** examinar os avisos do `verify` (nenhum das unidades da retenção); `systemctl cat nucleo-retention@.service nucleo-retention-worker@.service nucleo-retention.timer` deve corresponder aos bytes aprovados, sem drop-ins. Não usar `enable`, `enable --now`, nem iniciar a instância noturna. **Desfazer:** §4 deste anexo.
+   **Conferência:** examinar os avisos do `verify` (nenhum das unidades da retenção); `systemctl cat nucleo-retention@.service nucleo-retention-worker@.service nucleo-retention.timer` deve corresponder aos bytes aprovados, sem drop-ins além do DNS do §2a (somente após sua instalação). Não usar `enable`, `enable --now`, nem iniciar a instância noturna. **Desfazer:** §4 deste anexo.
+
+<a id="dns-do-worker"></a>
+
+**§2a — DNS do worker (aprovação própria).** Executar em Bash root após o §2, sem reinstalar as unidades e sem iniciar serviços. O worker entra no namespace de rede da tarefa, mas herdaria o `/etc/resolv.conf` do host. O stub `127.0.0.53` do `systemd-resolved` do host não é alcançável nesse namespace. `127.0.0.11` é o DNS embutido do Docker que o próprio contêiner usa: esse endereço serve como resolvedor dentro do netns da tarefa, sem depender do stub do host. O bind é somente leitura e só no worker; não alterar o DNS do host, da tarefa ou do controlador.
+
+```bash
+set -euo pipefail; umask 077
+O=/opt/nucleo-retention/release/ops/retention; U=/etc/systemd/system
+B=/etc/nucleo-retention; R=$B/resolv.conf; worker=nucleo-retention-worker@.service
+D=$U/$worker.d; F=$D/dns.conf
+[[ $(id -u) == 0 && $(hostname -s) == nucleotech-02 ]]
+[[ $(systemctl is-enabled nucleo-retention.timer || :) == disabled ]]
+[[ $(systemctl is-active nucleo-retention.timer || :) == inactive ]]
+# Janela exclusiva, sem ativação nem outro instalador. Confirmar os ancestrais protegidos.
+namei -l "$U" "$B" "$U/$worker"
+[[ ! -L $B && -d $B && $(stat -c '%u:%g:%a' -- "$B") == 0:0:755 ]]
+for p in "$R" "$D" "$F"; do [[ ! -e $p && ! -L $p ]]; done
+cmp -- "$O/$worker" "$U/$worker"
+# O único fragmento antes deste bloco deve ser o da release, sem override de fornecedor/local.
+headers=$(SYSTEMD_COLORS=0 systemctl --no-pager cat "$worker" | grep '^# /')
+[[ $headers == "# $U/$worker" ]]
+dns_resolver() { printf '%s\n' 'nameserver 127.0.0.11'; }
+dns_dropin() { printf '%s\n' '[Service]' 'BindReadOnlyPaths=/etc/nucleo-retention/resolv.conf:/etc/resolv.conf'; }
+# Sem -p e sem sobrescrita; parar e reconciliar pelo registro se houver criação parcial.
+mkdir -m 0755 -- "$D"; chown root:root -- "$D"
+( set -C; dns_resolver >"$R"; dns_dropin >"$F" )
+chown root:root -- "$R" "$F"; chmod 0644 -- "$R" "$F"
+[[ $(stat -c '%u:%g:%a' -- "$D") == 0:0:755 ]]
+for p in "$R" "$F"; do [[ -f $p && ! -L $p && $(stat -c '%u:%g:%a:%h' -- "$p") == 0:0:644:1 ]]; done
+cmp -- "$R" <(dns_resolver); cmp -- "$F" <(dns_dropin)
+systemd-analyze verify "$U/nucleo-retention@.service" "$U/$worker" "$U/nucleo-retention.timer"
+systemctl daemon-reload
+SYSTEMD_COLORS=0 systemctl --no-pager cat "$worker"
+headers=$(SYSTEMD_COLORS=0 systemctl --no-pager cat "$worker" | grep '^# /')
+[[ $headers == "# $U/$worker"$'\n'"# $F" ]]
+cmp -- "$O/$worker" "$U/$worker"; cmp -- "$F" <(dns_dropin)
+[[ $(systemctl is-enabled nucleo-retention.timer || :) == disabled ]]
+[[ $(systemctl is-active nucleo-retention.timer || :) == inactive ]]
+```
+
+**Conferência:** o `systemctl cat` deve mostrar os bytes do worker da release seguidos de exatamente `dns.conf`, sem outro drop-in. Em divergência ou aviso do `verify` relativo às unidades da retenção, não seguir para §3. **Desfazer:** §4.
 
 <a id="teste-de-acesso"></a>
 
-3. **Agente após autorização para a checagem de rede, Felippe autoriza as leituras AWS — teste de acesso.** Na fase 5, somente depois dos blocos de pins (§1) e de unidades (§2), com timer desligado e host key já conferida:
+3. **Agente após autorização para a checagem de rede, Felippe autoriza as leituras AWS — teste de acesso.** Na fase 5, somente depois dos blocos de pins (§1), unidades (§2) e DNS do worker (§2a) conferidos, com timer desligado e host key já conferida:
 
 ```sh
 inicio=$(date '+%Y-%m-%d %H:%M:%S.%6N')
@@ -90,7 +133,7 @@ journalctl -u 'nucleo-retention-worker@*-check.service' --since "$inicio" -o cat
 test ! -e /run/netns/nucleo-retention-proxy && test ! -L /run/netns/nucleo-retention-proxy
 ```
 
-Do namespace real exige SSH autenticado ao N01 com host key já conhecida, seis `GetQueueAttributes`, e `getMe`/`getChat` no Telegram sem enviar mensagem. Não toca em campanhas. Conferir recibo com quatro `true`, saída zero do controlador e ausência do vínculo após a saída. Se falhar, parar: não substituir por teste no host, aceitar outra host key ou dar privilégios. **Desfazer:** sem escrita remota pela sonda; se a limpeza falhar, preservar a montagem para identificação, sem `umount` genérico.
+Do namespace real exige SSH autenticado ao N01 com host key já conhecida, seis `GetQueueAttributes`, e `getMe`/`getChat` no Telegram sem enviar mensagem. Não toca em campanhas. Conferir recibo com quatro `true`, saída zero do controlador e ausência do vínculo após a saída. Uma falha de DNS no worker pode produzir `ssh:true, sqs:false, telegram:false`: esse padrão é compatível com falha de resolução, não prova erro de credencial. Se falhar, parar: não substituir por teste no host, aceitar outra host key ou dar privilégios. **Desfazer:** sem escrita remota pela sonda; se a limpeza falhar, preservar a montagem para identificação, sem `umount` genérico.
 
 4. **Agente apenas se aprovado; somente objetos locais — desinstalar.** Verificar primeiro `systemctl list-units --all 'nucleo-retention*'` e o último recibo. Não interromper operação em voo, não limpar `RUNNING`, `BATCH`, `PAUSE` ou lease ambíguo. Esperar conclusão; se houver divergência, parar e reconciliar. Primeira instalação, arquivos desta janela ainda idênticos:
 
@@ -101,6 +144,15 @@ Do namespace real exige SSH autenticado ao N01 com host key já conhecida, seis 
    for n in nucleo-retention@.service nucleo-retention-worker@.service nucleo-retention.timer; do cmp -- "$O/$n" "$U/$n"; done
    cmp -- "$O/nucleo-retention-netns.py" /usr/local/libexec/nucleo-retention-netns.py
    cmp -- /etc/tmpfiles.d/nucleo-retention-netns.conf <(printf '%s\n' 'd /run/netns 0755 root root -')
+   # Reverter o §2a se consta como instalado nesta mudança. Nunca remover por nome apenas.
+   R=/etc/nucleo-retention/resolv.conf; D=$U/nucleo-retention-worker@.service.d; F=$D/dns.conf
+   if [[ -e $D || -L $D || -e $R || -L $R ]]; then
+     [[ -d $D && ! -L $D && $(stat -c '%u:%g:%a' -- "$D") == 0:0:755 ]]
+     for p in "$F" "$R"; do [[ -f $p && ! -L $p && $(stat -c '%u:%g:%a:%h' -- "$p") == 0:0:644:1 ]]; done
+     cmp -- "$F" <(printf '%s\n' '[Service]' 'BindReadOnlyPaths=/etc/nucleo-retention/resolv.conf:/etc/resolv.conf')
+     cmp -- "$R" <(printf '%s\n' 'nameserver 127.0.0.11')
+     unlink "$F"; rmdir -- "$D"; unlink "$R"  # rmdir só aceita diretório vazio
+   fi
    for n in nucleo-retention@.service nucleo-retention-worker@.service nucleo-retention.timer; do unlink "$U/$n"; done
    unlink /usr/local/libexec/nucleo-retention-netns.py; unlink /etc/tmpfiles.d/nucleo-retention-netns.conf
    systemctl daemon-reload; systemctl list-unit-files 'nucleo-retention*' --no-pager
