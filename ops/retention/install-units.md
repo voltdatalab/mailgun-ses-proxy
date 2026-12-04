@@ -222,19 +222,24 @@ cmp -- "$O/$worker" "$U/$worker"
 cmp -- "$D/dns.conf" <(printf '%s\n' '[Unit]' 'AssertFileNotEmpty=/etc/resolv.conf' '' '[Service]' 'BindReadOnlyPaths=/etc/nucleo-retention/resolv.conf:/etc/resolv.conf')
 # O disco e a definição carregada devem concordar. Não recarregar para passar pela guarda.
 check=nucleo-retention@check.service
-for unit in nucleo-retention@.service "$check"; do
-  reload=$(SYSTEMD_COLORS=0 systemctl show -p NeedDaemonReload --value "$unit") || exit 1
-  [[ $reload == no ]] || { printf 'Parar: NeedDaemonReload não é no para %s\n' "$unit" >&2; exit 1; }
-done
+# No systemd 249, consultar a instância: ela carrega o fragmento do template.
+reload=$(SYSTEMD_COLORS=0 systemctl show -p NeedDaemonReload --value "$check") || exit 1
+[[ $reload == no ]] || { printf 'Parar: NeedDaemonReload não é no para %s\n' "$check" >&2; exit 1; }
 # WorkingDirectory=/, slice padrão por template no systemd de sistema e sysinit.
 # Comparar o conjunto inteiro, sem depender da ordem nem permitir *.mount ou *.slice genéricos.
 escaped=$(systemd-escape -- nucleo-retention) || exit 1
 required=$(SYSTEMD_COLORS=0 systemctl show -p Requires --value "$check") || exit 1
 [[ -n $required && $required != *$'\n'* ]] || exit 1
-read -r -a actual <<< "$required"
-got=$(printf '%s\n' "${actual[@]}" | LC_ALL=C sort) || exit 1
-want=$(printf '%s\n' '-.mount' "system-$escaped.slice" sysinit.target | LC_ALL=C sort) || exit 1
-[[ $got == "$want" ]] || { printf 'Parar: Requires inesperado em @check.\n' >&2; exit 1; }
+# O systemctl cita e escapa nomes na lista; interpretar como dados, nunca como comandos.
+python3 -I - "$required" "system-$escaped.slice" <<'PY' || exit 1
+import shlex, sys
+try:
+    actual = shlex.split(sys.argv[1], posix=True)
+except ValueError:
+    sys.exit('Parar: Requires malformado em @check.')
+if sorted(actual) != sorted(['sysinit.target', '-.mount', sys.argv[2]]):
+    sys.exit('Parar: Requires inesperado em @check.')
+PY
 rc=0
 inicio=$(date '+%Y-%m-%d %H:%M:%S.%6N')
 systemctl start nucleo-retention@check.service || rc=$?
