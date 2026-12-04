@@ -53,21 +53,26 @@ Cada bloco abaixo exige a aprovação indicada na [fase 5](INSTALL.md); não ini
    [[ $(id -u) == 0 ]]; [[ $(hostname -s) == nucleotech-02 ]]
    systemd --version; /usr/bin/python3 -I -c 'import os; assert hasattr(os,"pidfd_open")'
    for cmd in /usr/bin/docker /usr/bin/mount /usr/bin/umount /usr/bin/systemctl /usr/bin/python3; do test -x "$cmd"; done
-   for f in "$H" "$T" "$U/nucleo-retention@.service" "$U/nucleo-retention-worker@.service" "$U/nucleo-retention.timer" /run/netns/nucleo-retention-proxy; do [[ ! -e $f && ! -L $f ]]; done
+   for f in "$H" "$T" "$U/nucleo-retention@.service" "$U/nucleo-retention-worker@.service" "$U/nucleo-retention.timer" /run/netns/nucleo-retention-proxy; do if [[ -e $f || -L $f ]]; then exit 1; fi; done
    # No systemd 249, consulta com padrão sem correspondências pode retornar 1.
    # Exigir sucesso das listagens completas e só então exigir ausência de unidades da retenção.
-   files=$(LC_ALL=C systemctl list-unit-files --no-pager --no-legend --full) || exit 1
-   units=$(LC_ALL=C systemctl list-units --all --plain --no-pager --no-legend --full) || exit 1
+   files=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-unit-files --no-pager --no-legend --full) || exit 1
+   units=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-units --all --plain --no-pager --no-legend --full) || exit 1
    # Filtrar o nome da unidade (não a descrição); os dois produtores já tiveram status conferido.
    matches=$(awk '$1 ~ /^nucleo-retention/ {print $1}' <<< "$files"$'\n'"$units") || exit 1
    [[ -z $matches ]] || { printf 'Unidades restantes: %s\n' "$matches" >&2; exit 1; }
-   # Inclui templates, instâncias do controlador/worker e caminhos gerados/transitórios.
-   shopt -s nullglob
-   for dir in /etc/systemd/system /run/systemd/system /run/systemd/transient /run/systemd/generator* /usr/local/lib/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
+   paths=$(SYSTEMD_COLORS=0 systemctl show -p UnitPath --value) || exit 1
+   [[ -n $paths && $paths != *$'\n'* ]] || exit 1
+   read -r -a dirs <<< "$paths"; (( ${#dirs[@]} )) || exit 1
+   unset GLOBIGNORE; shopt -s nullglob
+   for dir in "${dirs[@]}"; do
+     # Só aceitar caminhos absolutos inequívocos; não interpretar escapes ou executar a saída.
+     [[ $dir =~ ^/[a-zA-Z0-9._/@+-]+$ ]] || exit 1
      if [[ ! -e $dir && ! -L $dir ]]; then continue; fi
      [[ -d $dir && -r $dir && -x $dir ]] || exit 1
-     drops=("$dir"/nucleo-retention*.d)
-     (( ${#drops[@]} == 0 )) || { printf 'Drop-in pré-existente: %s\n' "${drops[@]}" >&2; exit 1; }
+     for drop in "$dir"/nucleo-retention*.d; do
+       printf 'Drop-in inesperado: %s\n' "$drop" >&2; exit 1
+     done
    done
    shopt -u nullglob
    test -d /usr/local/libexec || mkdir -m 0755 /usr/local/libexec
@@ -110,22 +115,17 @@ D=$U/$worker.d; F=$D/dns.conf
 # Janela exclusiva, sem ativação nem outro instalador. Confirmar os ancestrais protegidos.
 namei -l "$U" "$B" "$U/$worker"
 [[ ! -L $B && -d $B && $(stat -c '%u:%g:%a' -- "$B") == 0:0:755 ]]
-for p in "$R" "$D" "$F"; do [[ ! -e $p && ! -L $p ]]; done
+for p in "$R" "$D" "$F"; do if [[ -e $p || -L $p ]]; then exit 1; fi; done
 dest=$(realpath -e -- /etc/resolv.conf) || exit 1
 [[ -f $dest && -s $dest ]] || exit 1
-# Exigir uma única política hosts: com dns e sem resolve à sua esquerda. O NSS
-# resolve poderia usar o socket Unix do host, sem consultar o DNS do namespace.
+# Nesta janela aceitar somente a sequência de serviços aprovada: files dns.
+# Assim nenhum resolve (nem após dns) ou ação NSS pode desviar a checagem pelo host.
 LC_ALL=C awk '
-  { sub(/#.*/, ""); if ($0 ~ /\\[[:space:]]*$/) exit 2 }
-  /^[[:space:]]*hosts[[:space:]]*:/ {
-    lines++; sub(/^[[:space:]]*hosts[[:space:]]*:[[:space:]]*/, "")
-    gsub(/\[[^][]*\]/, " "); if ($0 ~ /[][]/) bad=1
-    for (i=1; i<=NF; i++) {
-      if (tolower($i)=="dns") dns=1
-      if (tolower($i)=="resolve" && !dns) bad=1
-    }
+  { sub(/#.*/, ""); if ($0 ~ /\\[[:space:]]*$/) bad=1 }
+  tolower($0) ~ /^[[:space:]]*hosts[[:space:]]*:/ {
+    lines++; sub(/^[^:]*:/, ""); if (NF!=2 || $1!="files" || $2!="dns") bad=1
   }
-  END { if (lines!=1 || !dns || bad) exit 1 }
+  END { if (lines!=1 || bad) exit 1 }
 ' /etc/nsswitch.conf || exit 1
 cmp -- "$O/$worker" "$U/$worker"
 # O único fragmento antes deste bloco deve ser o da release, sem override de fornecedor/local.
@@ -133,12 +133,26 @@ headers=$(SYSTEMD_COLORS=0 systemctl --no-pager cat "$worker" | grep '^# /')
 [[ $headers == "# $U/$worker" ]]
 dns_resolver() { printf '%s\n' 'nameserver 127.0.0.11'; }
 dns_dropin() { printf '%s\n' '[Unit]' 'AssertFileNotEmpty=/etc/resolv.conf' '' '[Service]' 'BindReadOnlyPaths=/etc/nucleo-retention/resolv.conf:/etc/resolv.conf'; }
-# Ordem deliberada R → D → F; registrar cada criação no recibo privado, não só o bloco completo.
-recibo() { stat -c 'criado: %n dev:ino=%d:%i uid:gid=%u:%g tipo=%F' -- "$1"; }
-( set -C; dns_resolver >"$R" ); recibo "$R"
-mkdir -m 0755 -- "$D"; recibo "$D"; chown root:root -- "$D"
-( set -C; dns_dropin >"$F" ); recibo "$F"
-chown root:root -- "$R" "$F"; chmod 0644 -- "$R" "$F"
+# Primeiro abrir um recibo privado novo. Anotar o caminho impresso no registro da janela.
+# Sob exclusividade, criar R → D → F; confirmar o registro em disco ANTES de gravar bytes.
+/usr/bin/python3 -I - "$R" "$D" "$F" <<'PY'
+import json, os, stat, sys, tempfile
+r, d, f = sys.argv[1:]
+fd, receipt = tempfile.mkstemp(prefix='retention-dns-receipt.', dir='/root')
+print('Recibo privado:', receipt, flush=True)
+with os.fdopen(fd, 'w') as log:
+    def record(path, st):
+        print(json.dumps(dict(path=path, dev=st.st_dev, ino=st.st_ino, size=st.st_size)), file=log)
+        log.flush(); os.fsync(log.fileno())
+    def create(path, data):
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'wb') as out:
+            st = os.fstat(out.fileno()); record(path, st)
+            if st.st_size or not stat.S_ISREG(st.st_mode): raise SystemExit('arquivo inicial inesperado')
+            out.write(data); out.flush(); os.fchown(out.fileno(), 0, 0); os.fchmod(out.fileno(), 0o644); os.fsync(out.fileno())
+    create(r, b'nameserver 127.0.0.11\n')
+    os.mkdir(d, 0o755); record(d, os.lstat(d)); os.chown(d, 0, 0); os.chmod(d, 0o755)
+    create(f, b'[Unit]\nAssertFileNotEmpty=/etc/resolv.conf\n\n[Service]\nBindReadOnlyPaths=/etc/nucleo-retention/resolv.conf:/etc/resolv.conf\n')
+PY
 [[ $(stat -c '%u:%g:%a' -- "$D") == 0:0:755 ]]
 for p in "$R" "$F"; do [[ -f $p && ! -L $p && $(stat -c '%u:%g:%a:%h' -- "$p") == 0:0:644:1 ]]; done
 cmp -- "$R" <(dns_resolver); cmp -- "$F" <(dns_dropin)
@@ -158,12 +172,41 @@ cmp -- "$O/$worker" "$U/$worker"; cmp -- "$F" <(dns_dropin)
 
 3. **Agente após autorização para a checagem de rede, Felippe autoriza as leituras AWS — teste de acesso.** Na fase 5, somente depois dos blocos de pins (§1), unidades (§2) e DNS do worker (§2a) conferidos, com timer desligado e host key já conferida:
 
-```sh
+```bash
+set -euo pipefail
+U=/etc/systemd/system; O=/opt/nucleo-retention/release/ops/retention
+worker=nucleo-retention-worker@.service; D=$U/$worker.d
+# Repetir a varredura agora: o §2 pode pertencer a uma janela anterior.
+paths=$(SYSTEMD_COLORS=0 systemctl show -p UnitPath --value) || exit 1
+[[ -n $paths && $paths != *$'\n'* ]] || exit 1
+read -r -a dirs <<< "$paths"; (( ${#dirs[@]} )) || exit 1
+unset GLOBIGNORE; shopt -s nullglob
+for dir in "${dirs[@]}"; do
+  # Só aceitar caminhos absolutos inequívocos; não interpretar escapes ou executar a saída.
+  [[ $dir =~ ^/[a-zA-Z0-9._/@+-]+$ ]] || exit 1
+  if [[ ! -e $dir && ! -L $dir ]]; then continue; fi
+  [[ -d $dir && -r $dir && -x $dir ]] || exit 1
+  for drop in "$dir"/nucleo-retention*.d; do
+    if [[ $drop == "$D" && -d $drop && ! -L $drop ]]; then continue; fi
+    printf 'Drop-in inesperado: %s\n' "$drop" >&2; exit 1
+  done
+done
+shopt -u nullglob
+# Não basta inspecionar o template: o controlador @check não recebe o drop-in do worker.
+headers=$(SYSTEMD_COLORS=0 systemctl cat nucleo-retention@check.service --no-pager | grep '^# /') || exit 1
+[[ $headers == "# $U/nucleo-retention@.service" ]] || exit 1
+cmp -- "$O/nucleo-retention@.service" "$U/nucleo-retention@.service"
+headers=$(SYSTEMD_COLORS=0 systemctl cat "$worker" --no-pager | grep '^# /') || exit 1
+[[ $headers == "# $U/$worker"$'\n'"# $D/dns.conf" ]] || exit 1
+cmp -- "$O/$worker" "$U/$worker"
+cmp -- "$D/dns.conf" <(printf '%s\n' '[Unit]' 'AssertFileNotEmpty=/etc/resolv.conf' '' '[Service]' 'BindReadOnlyPaths=/etc/nucleo-retention/resolv.conf:/etc/resolv.conf')
+rc=0
 inicio=$(date '+%Y-%m-%d %H:%M:%S.%6N')
-systemctl start nucleo-retention@check.service
-systemctl show nucleo-retention@check.service -p Result -p ExecMainStatus
-journalctl -u 'nucleo-retention-worker@*-check.service' --since "$inicio" -o cat --no-pager --grep='^\{"ok":'
-test ! -e /run/netns/nucleo-retention-proxy && test ! -L /run/netns/nucleo-retention-proxy
+systemctl start nucleo-retention@check.service || rc=$?
+systemctl show nucleo-retention@check.service -p Result -p ExecMainStatus || { (( rc != 0 )) || rc=1; }
+SYSTEMD_COLORS=0 journalctl -u 'nucleo-retention-worker@*-check.service' --since "$inicio" -o cat --no-pager --grep='^\{"ok":' || { (( rc != 0 )) || rc=1; }
+if [[ -e /run/netns/nucleo-retention-proxy || -L /run/netns/nucleo-retention-proxy ]]; then exit 1; fi
+exit "$rc"
 ```
 
 Do namespace real exige SSH autenticado ao N01 com host key já conhecida, seis `GetQueueAttributes`, e `getMe`/`getChat` no Telegram sem enviar mensagem. Não toca em campanhas. Conferir recibo com quatro `true`, saída zero do controlador e ausência do vínculo após a saída. Uma falha de DNS no worker pode produzir `ssh:true, sqs:false, telegram:false`: esse padrão é compatível com falha de resolução, não prova erro de credencial. Se falhar, parar: não substituir por teste no host, aceitar outra host key ou dar privilégios. **Desfazer:** sem escrita remota pela sonda; se a limpeza falhar, preservar a montagem para identificação, sem `umount` genérico.
@@ -172,11 +215,13 @@ Do namespace real exige SSH autenticado ao N01 com host key já conhecida, seis 
 
    ```bash
    set -euo pipefail; O=/opt/nucleo-retention/release/ops/retention; U=/etc/systemd/system
-   units=$(LC_ALL=C systemctl list-units --all --plain --no-pager --no-legend --full) || exit 1
+   units=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-units --all --plain --no-pager --no-legend --full) || exit 1
+   jobs=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --no-legend --no-pager --full) || exit 1
+   awk '$2 ~ /^nucleo-retention/ {bad=1} END {exit bad+0}' <<< "$jobs" || exit 1
    # Nome, carga, estado e subestado: não desmontar na presença de instância em voo ou falha não reconciliada.
    awk '$1 ~ /^nucleo-retention/ {print $1,$2,$3,$4; if ($3!="inactive") bad=1} END {exit bad+0}' <<< "$units" || exit 1
    [[ $(systemctl is-active nucleo-retention.timer || :) == inactive && $(systemctl is-enabled nucleo-retention.timer || :) == disabled ]]
-   test ! -e /run/netns/nucleo-retention-proxy && test ! -L /run/netns/nucleo-retention-proxy
+   if [[ -e /run/netns/nucleo-retention-proxy || -L /run/netns/nucleo-retention-proxy ]]; then exit 1; fi
    for n in nucleo-retention@.service nucleo-retention-worker@.service nucleo-retention.timer; do cmp -- "$O/$n" "$U/$n"; done
    cmp -- "$O/nucleo-retention-netns.py" /usr/local/libexec/nucleo-retention-netns.py
    cmp -- /etc/tmpfiles.d/nucleo-retention-netns.conf <(printf '%s\n' 'd /run/netns 0755 root root -')
@@ -195,15 +240,70 @@ Do namespace real exige SSH autenticado ao N01 com host key já conhecida, seis 
    for n in nucleo-retention@.service nucleo-retention-worker@.service nucleo-retention.timer; do unlink "$U/$n"; done
    unlink /usr/local/libexec/nucleo-retention-netns.py; unlink /etc/tmpfiles.d/nucleo-retention-netns.conf
    systemctl daemon-reload
-   files=$(LC_ALL=C systemctl list-unit-files --no-pager --no-legend --full) || exit 1
-   units=$(LC_ALL=C systemctl list-units --all --plain --no-pager --no-legend --full) || exit 1
+   files=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-unit-files --no-pager --no-legend --full) || exit 1
+   units=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-units --all --plain --no-pager --no-legend --full) || exit 1
    # Filtrar o nome da unidade (não a descrição); os dois produtores já tiveram status conferido.
    matches=$(awk '$1 ~ /^nucleo-retention/ {print $1}' <<< "$files"$'\n'"$units") || exit 1
    [[ -z $matches ]] || { printf 'Unidades restantes: %s\n' "$matches" >&2; exit 1; }
    ```
 
-   **Recuperação parcial do §2a (não executar a desinstalação completa acima).** Com o timer desligado e sem ativação, reconciliar primeiro os três caminhos com as ausências iniciais e o recibo privado. Antes de **qualquer** remoção, conferir tipo real, dono e `dev:ino` de cada objeto presente (sem seguir symlinks); conferir os bytes dos arquivos com os literais do §2a. O modo pode ainda ser `0600` antes do `chmod`. Se `.d` existir, enumerá-lo incluindo nomes ocultos: deve estar vazio se `dns.conf` não foi criado, ou conter **exatamente** o `dns.conf` identificado. Em identidade/conteúdo incerto, ou se houver entrada extra, parar **antes do primeiro unlink**; um caminho conhecido não é prova de criação.
+   **Recuperação parcial do §2a (alternativa ao bloco completo acima).** Abrir nova Bash root na janela exclusiva aprovada, sem outro escritor nem ativação. Usar o recibo privado **da tentativa interrompida**, cujo caminho foi anotado no §2a; não usar o “mais recente” nem reconstruir o recibo com `stat` depois da falha. Se a queda ocorreu entre a criação e o registro correspondente, a ausência de prova bloqueia a remoção. Os tamanhos registrados são os da criação: zero nos arquivos, não o tamanho esperado após a escrita. O diretório pode mudar de tamanho ao ganhar ou perder a entrada `dns.conf`.
 
-   Remover em ordem inversa, pulando os passos que o recibo e a conferência provarem ausentes: `unlink "$F"` somente para o drop-in identificado, `rmdir -- "$D"` somente para o diretório criado e vazio, `unlink "$R"` somente para o resolvedor criado. Se só `R` existir, remover só `R`; se houver `R` e `D` vazio, remover `D` e depois `R`. Conferir ausência dos três caminhos, inclusive symlinks, executar `systemctl daemon-reload` e conferir que o worker voltou à definição do §2 e o timer continua `disabled/inactive`. Não remover as unidades do §2 para reverter só o DNS.
+   ```bash
+   set -euo pipefail; umask 077
+   U=/etc/systemd/system; B=/etc/nucleo-retention; O=/opt/nucleo-retention/release/ops/retention
+   worker=nucleo-retention-worker@.service; D=$U/$worker.d; F=$D/dns.conf; R=$B/resolv.conf
+   [[ $(id -u) == 0 && $(hostname -s) == nucleotech-02 ]] || exit 1
+   [[ -d $B && ! -L $B && $(stat -c '%u:%g:%a' -- "$B") == 0:0:755 ]] || exit 1
+   [[ $(systemctl is-active nucleo-retention.timer || :) == inactive && $(systemctl is-enabled nucleo-retention.timer || :) == disabled ]] || exit 1
+   if [[ -e /run/netns/nucleo-retention-proxy || -L /run/netns/nucleo-retention-proxy ]]; then exit 1; fi
+   jobs=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --no-legend --no-pager --full) || exit 1
+   awk '$2 ~ /^nucleo-retention/ {bad=1} END {exit bad+0}' <<< "$jobs" || exit 1
+   units=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-units --all --plain --no-pager --no-legend --full) || exit 1
+   awk '$1 ~ /^nucleo-retention/ && $3!="inactive" {bad=1} END {exit bad+0}' <<< "$units" || exit 1
+   IFS= read -r -p 'Caminho do recibo privado desta tentativa: ' receipt </dev/tty
+   [[ $receipt =~ ^/root/retention-dns-receipt\.[a-zA-Z0-9_]+$ ]] || exit 1
+   /usr/bin/python3 -I - "$receipt" "$R" "$D" "$F" <<'PY'
+   import json, os, stat, sys
+   log, r, d, f = sys.argv[1:]; paths = [r, d, f]; records = {}
+   def need(ok):
+       if not ok: raise SystemExit('PARAR: recibo, identidade ou conteúdo divergente')
+   expected = {r: b'nameserver 127.0.0.11\n', f: b'[Unit]\nAssertFileNotEmpty=/etc/resolv.conf\n\n[Service]\nBindReadOnlyPaths=/etc/nucleo-retention/resolv.conf:/etc/resolv.conf\n'}
+   with os.fdopen(os.open(log, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
+       st = os.fstat(src.fileno()); need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600)
+       for line in src:
+           row = json.loads(line); idx = len(records)
+           need(idx < len(paths) and row['path'] == paths[idx] and all(type(row[k]) is int and row[k] >= 0 for k in ('dev','ino','size')))
+           need(row['path'] == d or row['size'] == 0); records[row['path']] = row
+   # Conferir TODOS antes da primeira remoção; lstat distingue symlink pendente de ausência.
+   owned = set()
+   def check(p):
+       st = os.lstat(p); row = records.get(p)
+       need(row and (st.st_dev, st.st_ino) == (row['dev'], row['ino']) and st.st_uid == st.st_gid == 0)
+       if p == d:
+           need(stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) in (0o700,0o755))
+           need(set(os.listdir(d)) <= {'dns.conf'}); return
+       data = expected[p]; need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) in (0o600,0o644) and st.st_size <= len(data))
+       with os.fdopen(os.open(p, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as src:
+           need(os.path.samestat(st, os.fstat(src.fileno())) and src.read(len(data)+1) == data[:st.st_size])
+   for p in paths:
+       try: os.lstat(p)
+       except FileNotFoundError: continue
+       check(p); owned.add(p)
+   # Vazio, prefixo incompleto ou conteúdo final são aceitos só no inode comprovado.
+   for p in reversed(paths):
+       if p not in owned: continue
+       check(p)
+       if p == d: os.rmdir(p)
+       else: os.unlink(p)
+   need(not any(os.path.lexists(p) for p in paths))
+   PY
+   systemctl daemon-reload
+   headers=$(SYSTEMD_COLORS=0 systemctl --no-pager cat "$worker" | grep '^# /') || exit 1
+   [[ $headers == "# $U/$worker" ]] || exit 1; cmp -- "$O/$worker" "$U/$worker"
+   [[ $(systemctl is-enabled nucleo-retention.timer || :) == disabled && $(systemctl is-active nucleo-retention.timer || :) == inactive ]] || exit 1
+   ```
+
+   Manter o recibo no registro privado. Este bloco não depende de variáveis da sessão interrompida nem remove as unidades do §2.
 
    Não remover `/run/netns` compartilhado. Se aprovado separadamente, reverter os pins (§1) e depois as fases locais 4, 3 e 2 nessa ordem, sem revogar chaves nem alterar IAM, cada qual com suas verificações e aprovação; **nunca** remover o perfil Hermes de origem nem tocar em linhas de campanhas. Em interrupção parcial, não executar a sequência inteira: comparar o registro e desfazer só os objetos criados nesta janela.
