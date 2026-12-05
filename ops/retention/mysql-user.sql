@@ -1,0 +1,23 @@
+-- DBA review template only. Every line is a comment: sourcing this file does nothing.
+-- Not a migration or CI input. Provision only after separate approval, on the pinned
+-- proxy server/schema. Use a NEW dedicated account, without roles or inherited grants.
+-- Pin SOURCE_IP to the exact client IP as seen by the server (never % or a subnet).
+-- Replace PROXY_SCHEMA with the verified schema identifier, not a wildcard.
+-- Generate 32 random bytes as 64 hex characters in the secret manager. Supply them
+-- as a quoted SQL literal for <SECRET_LITERAL> through a private DBA channel; never
+-- put the literal in argv, shell history, CI, tickets, logs or version control. Use
+-- a protected connection and disable client history/tracing; retain only the secret
+-- manager reference. Stop if the account exists; never add these grants to an old user.
+--
+-- CREATE USER 'newsletter_retention'@'SOURCE_IP' IDENTIFIED BY <SECRET_LITERAL>;
+-- GRANT SELECT, DELETE ON `PROXY_SCHEMA`.`NewsletterBatch` TO 'newsletter_retention'@'SOURCE_IP';
+-- GRANT SELECT, DELETE ON `PROXY_SCHEMA`.`NewsletterMessages` TO 'newsletter_retention'@'SOURCE_IP';
+-- GRANT SELECT, DELETE ON `PROXY_SCHEMA`.`NewsletterErrors` TO 'newsletter_retention'@'SOURCE_IP';
+-- GRANT SELECT, DELETE ON `PROXY_SCHEMA`.`NewsletterNotifications` TO 'newsletter_retention'@'SOURCE_IP';
+-- GRANT SELECT ON `PROXY_SCHEMA`.`NewsletterNotificationOrphan` TO 'newsletter_retention'@'SOURCE_IP';
+-- GRANT SELECT (`id`, `messageId`) ON `PROXY_SCHEMA`.`SystemMails` TO 'newsletter_retention'@'SOURCE_IP';
+-- SHOW GRANTS FOR 'newsletter_retention'@'SOURCE_IP';
+--
+-- Before handing off the credential, verify exactly these six object grants. USAGE
+-- on *.* is the no-privilege account marker; reject any real global privilege,
+-- schema grant, extra column/table, role or grant option. No FLUSH PRIVILEGES needed.

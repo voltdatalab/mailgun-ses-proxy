@@ -21,7 +21,7 @@ env:
 
 jobs:
   quality:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # CI isolation helpers require GNU coreutils
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
@@ -33,6 +33,16 @@ jobs:
       - run: npx prisma generate
       - run: npm run lint
       - run: npm run typecheck
+      - name: Test automatic namespace lifecycle offline (no privileges or Docker)
+        run: python3 -IB tests/scripts/test_retention_netns.py -v
+      - name: Prove real FD bind and cleanup in private hosted-runner namespaces
+        run: sudo --preserve-env=RUNNER_ENVIRONMENT,GITHUB_ACTIONS /usr/bin/unshare --mount --net --propagation private -- /usr/bin/python3 -IB tests/scripts/retention-netns-kernel.py
+      - name: Test routine orchestrator, simulation and topic reporting offline
+        run: node --test tests/scripts/retention-routine.node.mjs tests/scripts/retention-ops.node.mjs tests/scripts/retention-access.node.mjs
+      - name: Regression-test CI subprocess failures and bounded cleanup
+        run: node --test tests/scripts/retention-ci-processes.node.mjs tests/scripts/retention-ci-userns.node.mjs tests/scripts/retention-ci-teardown.node.mjs tests/scripts/retention-ci-scratch.node.mjs tests/scripts/retention-historical-db.node.mjs tests/scripts/retention-historical-db-report.node.mjs tests/scripts/retention-readonly-preflight.node.mjs
+        env:
+          TMPDIR: ${{ runner.temp }}
       - run: npm run test:run
       - run: npm run build
       - run: npm run test:retention-link-helper
@@ -54,7 +64,7 @@ jobs:
       - run: npm audit --audit-level=high
 
   bun-parity:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # CI isolation helpers require GNU coreutils
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
@@ -70,7 +80,7 @@ jobs:
       - run: bun scripts/test-newsletter-retention-link-helper.mjs
 
   mysql:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # CI isolation helpers require GNU coreutils
     timeout-minutes: 25
     services:
       database:
@@ -81,7 +91,7 @@ jobs:
           MYSQL_PASSWORD: ci-password
           MYSQL_ROOT_PASSWORD: ci-root-password
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci-root-password"
           --health-interval=10s --health-timeout=5s --health-retries=12
@@ -94,20 +104,45 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
       - run: npx prisma migrate deploy
+      - name: Validate offline Ghost snapshot reader
+        run: node node_modules/vitest/vitest.mjs run tests/service/newsletter-retention-ghost-snapshot.test.ts
+      - name: Prove single-campaign preflight, apply and refusals with exact retention grants
+        env:
+          RETENTION_SINGLE_CAMPAIGN_DB_CI: '1'
+        run: |
+          set -euo pipefail
+          RETENTION_CI_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$RETENTION_CI_PASSWORD"
+          export RETENTION_CI_PASSWORD
+          CI_DB_ROOT_PASSWORD=ci-root-password node --experimental-strip-types tests/integration/provision-single-campaign-ci.mjs
+          node node_modules/vitest/vitest.mjs run --config vitest.single-campaign-db.config.ts
       - run: npm run test:analytics-index-migration
         env:
           CI_DB_HOST: 127.0.0.1
           CI_DB_ROOT_PASSWORD: ci-root-password
-      - run: RUN_EVENTS_MYSQL=true npm run test:ci:db
+      - run: npm run test:ci:db
+        env:
+          RUN_EVENTS_MYSQL: 'true'
+          RETENTION_HISTORICAL_DB_CI: '1'
+          RETENTION_HISTORICAL_DB_ENGINE: mysql
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: ${{ always() && hashFiles('artifacts/vitest-report.json') != '' }}
+        if: ${{ always() && hashFiles('artifacts/vitest-*-report.json', 'artifacts/vitest-report.json') != '' }}
         with:
           name: mysql-vitest-report
-          path: artifacts/vitest-report.json
+          path: |
+            artifacts/vitest-db-report.json
+            artifacts/vitest-safe-report.json
+            artifacts/vitest-report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() && hashFiles('artifacts/retention-historical-db-report.json') != '' }}
+        with:
+          name: mysql-retention-historical-db-report
+          path: artifacts/retention-historical-db-report.json
           if-no-files-found: error
 
   mariadb:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # CI isolation helpers require GNU coreutils
     timeout-minutes: 25
     services:
       database:
@@ -118,7 +153,7 @@ jobs:
           MARIADB_PASSWORD: ci-password
           MARIADB_ROOT_PASSWORD: ci-root-password
         ports:
-          - 3306:3306
+          - '127.0.0.1:3306:3306'
         options: >-
           --health-cmd="healthcheck.sh --connect --innodb_initialized"
           --health-interval=10s --health-timeout=5s --health-retries=12
@@ -131,14 +166,39 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
       - run: npx prisma migrate deploy
+      - name: Validate offline Ghost snapshot reader
+        run: node node_modules/vitest/vitest.mjs run tests/service/newsletter-retention-ghost-snapshot.test.ts
+      - name: Prove single-campaign preflight, apply and refusals with exact retention grants
+        env:
+          RETENTION_SINGLE_CAMPAIGN_DB_CI: '1'
+        run: |
+          set -euo pipefail
+          RETENTION_CI_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$RETENTION_CI_PASSWORD"
+          export RETENTION_CI_PASSWORD
+          CI_DB_ROOT_PASSWORD=ci-root-password node --experimental-strip-types tests/integration/provision-single-campaign-ci.mjs
+          node node_modules/vitest/vitest.mjs run --config vitest.single-campaign-db.config.ts
       - run: npm run test:analytics-index-migration
         env:
           CI_DB_HOST: 127.0.0.1
           CI_DB_ROOT_PASSWORD: ci-root-password
-      - run: RUN_EVENTS_MYSQL=true npm run test:ci:db
+      - run: npm run test:ci:db
+        env:
+          RUN_EVENTS_MYSQL: 'true'
+          RETENTION_HISTORICAL_DB_CI: '1'
+          RETENTION_HISTORICAL_DB_ENGINE: mariadb
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: ${{ always() && hashFiles('artifacts/vitest-report.json') != '' }}
+        if: ${{ always() && hashFiles('artifacts/vitest-*-report.json', 'artifacts/vitest-report.json') != '' }}
         with:
           name: mariadb-vitest-report
-          path: artifacts/vitest-report.json
+          path: |
+            artifacts/vitest-db-report.json
+            artifacts/vitest-safe-report.json
+            artifacts/vitest-report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() && hashFiles('artifacts/retention-historical-db-report.json') != '' }}
+        with:
+          name: mariadb-retention-historical-db-report
+          path: artifacts/retention-historical-db-report.json
           if-no-files-found: error
