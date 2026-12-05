@@ -154,19 +154,18 @@ Sem evidência identificável, total ou motivo divergente, parar **antes** do `s
 
 **Só depois** existirão o relatório e o manifesto da fase 7. Identificá-los pela nova janela, repetir a comparação acima com **essas** duas fontes e a mesma linha de base; conferir tentativas, recibos `preflight_ok`, zero commits, timer `disabled/inactive`. Registrar privadamente as contagens das duas simulações e qualquer diferença; no tópico, apenas agregados e decisão. Diferença não explicada, falha de entrega ou conferência incompleta bloqueiam 7B/8. Não há transação a desfazer.
 
-## Fase 7B — backup obrigatório e prova de restauração
+## Ordem da onda manual: descoberta → backup único → exclusão → retirada
 
-Só com autorização específica de Felippe: seguir [backup e restauração de teste — fase 7B](install-activation.md#fase-7b--backup-único-pré-ativação-e-prova-de-restauração-no-mac). Exigir backup anterior à primeira exclusão e **restauração conferida em destino isolado**, nunca por cima da produção. Hash ou sucesso da cópia não substituem a prova. Sem as duas evidências, a fase 8 fica bloqueada. Esta fase não habilita backup periódico, timer ou DML de retenção.
-
-## Fase 8 — onda manual, sem `nightly`
-
-Só com novo sim de Felippe após 7B: seguir [onda manual — fase 8](install-activation.md#fase-8--onda-manual-com-manifesto-aprovado). Usar o manifesto aprovado e o limite de **três tentativas**, uma campanha de cada vez; não redescobrir, repor pulos, iniciar `@nightly` nem habilitar o timer. Contar como commit limpo apenas o que tem recibo, releitura independente do proxy e `postVerify` do Ghost confirmados. Menos de três commits limpos não libera a fase 9.
+1. **8A e 8B, após a fase 7:** [instalar a rota e descobrir](install-activation.md#fase-8--onda-manual-com-manifesto-aprovado), sem `nightly`, timer ou DML. `discover` grava o manifesto e **para**. Felippe revisa a lista, as três primeiras campanhas e aprova os bytes pelo SHA-256. Este sim não autoriza backup nem exclusão.
+2. **7B, só depois do SHA aprovado:** sob aprovação própria, [fazer o único backup e restaurá-lo no Mac](install-activation.md#fase-7b--backup-único-pré-ativação-e-prova-de-restauração-no-mac). Antes de descartar a VM, conferir as seis tabelas e B/M/E/N de **todas** as campanhas do manifesto contra o próprio fluxo do dump. Vincular as contagens, o SHA do manifesto e o digest da cifra no recibo privado. Não congelar a ingestão nem exigir identidade byte a byte das campanhas até o `apply`.
+3. **8C, só com novo sim e recibo 7B válido para aquele SHA:** aplicar o mesmo arquivo, no máximo **três tentativas**, uma campanha de cada vez; não redescobrir, repor pulos, iniciar `@nightly` nem habilitar o timer. Contar como limpo apenas o commit com recibo, releitura independente do proxy e `postVerify` do Ghost confirmados.
+4. **8D:** retirar a rota local e comprovar sua ausência. Sem retirada integral **e** três commits limpos, não abrir a fase 9.
 
 ### O que a política preserva — e o que a exclusão perde
 
 O Ghost é a referência de newsletter do Núcleo. Antes de excluir, a rotina confere os totais `recipients`, `delivered`, `failed`, `opened`. Na comparação proxy × Ghost **por destinatário**, `verifyParity` compara identidade normalizada e instantes de entrega/falha até o segundo; não reconcilia cada evento bruto de abertura do SES. Abertura por destinatário está protegida no **estado do Ghost**: o retrato anterior e o `postVerify` posterior incluem `openedAt` ao lado de `deliveredAt` e `failedAt` de cada destinatário. São provas diferentes. Falha de paridade reconhecida no preflight é **pulo antes de DML** dessa campanha; não forçar nem substituir a candidata. Após o commit, a releitura independente deve achar zero linhas do escopo no proxy; `postVerify` coleta **novo** retrato Ghost e compara os totais e o digest dos estados por destinatário ao pré-commit. Divergência ou leitura inconclusiva **não é pulo nem rollback**: parar a onda, exigir `PAUSE` (ou lock retido se não der para gravá-lo), preservar recibos e reconciliar. Não repetir o `apply`.
 
-A rotina noturna **não faz backups periódicos**. O backup único da fase 7B cobre somente o conteúdo e o instante comprovados na restauração. Quando excluídos, eventos/payloads SES brutos (inclusive detalhes de bounce e histórico de repetições) e HTML individual por destinatário deixam de estar no proxy; relatórios agregados, manifestos e recibos **não contêm nem reconstituem** esses dados. Dados criados após o backup ou fora do seu escopo não estão cobertos por ele. Esta é a decisão de Felippe sobre a cobertura: não fazer backup periódico e aceitar a perda do que não estiver na cópia única. A decisão não dispensa o sim operacional da fase 9.
+A rotina noturna **não faz backups periódicos**. O backup único da fase 7B cobre somente o conteúdo e o instante comprovados na restauração. Quando excluídos, eventos/payloads SES brutos (inclusive detalhes de bounce e histórico de repetições) e HTML individual por destinatário deixam de estar no proxy; relatórios agregados, manifestos e recibos **não contêm nem reconstituem** esses dados. Eventos atrasados do SES que chegarem entre o backup e o `apply` e forem excluídos se perdem: não estão na fotografia. A garantia é o estado por destinatário no Ghost descrito acima, não o evento bruto nem o HTML. Esta é a decisão de Felippe sobre a cobertura: não fazer backup periódico e aceitar a perda do que não estiver na cópia única. A decisão não dispensa o sim operacional da fase 9.
 
 **Pendências para a próxima release; não são garantias da atual:** (1) conferir no Ghost `email_recipient_failures` por destinatário, inclusive **código e mensagem** do bounce; `failed` por si só não comprova esses detalhes; (2) limpar identificadores fixos no código, testes e documentação e revisar a sanitização de relatórios, recibos e diagnósticos; não presumir que um hash seja anônimo. Não publicar os valores no tópico nem alterar a release instalada para realizar essas verificações.
 
@@ -174,7 +173,9 @@ A rotina noturna **não faz backups periódicos**. O backup único da fase 7B co
 
 **Não habilitar por ter três tentativas.** Apresentar a Felippe a conferência da fase 8: **três commits manuais distintos e limpos** do manifesto autorizado, escopos e contagens exatos, zero remanescentes no proxy, três recibos com `ghostVerified=true`, relatório entregue no tópico correto, sem incerteza nem incidente pendente. Se faltar qualquer prova, manter `simulate/10` e timer `disabled/inactive`. A aprovação própria desta fase deve abranger **ativação** (`apply`, limite de dez tentativas/noite, perda descrita acima) e a **contenção/reversão abaixo em caso de falha**. Não começar se algum desses blocos estiver fora do sim. Isto não autoriza disparo imediato, replay de execução perdida, restauração em produção ou retirada de `PAUSE`.
 
-**Preparação comum à ativação e à pausa:** no N02 em Bash root privado, janela exclusiva sem outro instalador/operador, `N02_HOST` (hostname curto) e `RELEASE_SHA` do registro independente. Executar primeiro este bloco; ele só define as verificações e os procedimentos para os blocos seguintes. Numa nova sessão, repetir a preparação. Não carregar `pins.env` com `source`.
+**Pré-requisito: fase [8D](install-activation.md#8d--retirar-a-rota-local-rollback-de-dados-é-outra-autorização) encerrada e recibos arquivados.** Não basta a última onda ter terminado: exigir retirada do controlador manual, de `/run/nucleo-retention-wave` inteiro (inclusive `stage.py`, bilhetes e cópia selada) e de todos os drop-ins por invocação, inclusive `zz-wave.conf`; nenhum job, serviço ou lease da onda. O manifesto original arquivado não é uma rota de execução. Resíduo ou prova ausente bloqueia a fase 9; não limpar pela guarda.
+
+**Preparação comum à ativação e à pausa:** no N02 em Bash root privado, janela exclusiva sem outro instalador/operador nem outra fonte de despacho ou reload durante os blocos, `N02_HOST` (hostname curto) e `RELEASE_SHA` do registro independente. Executar primeiro este bloco; ele só define as verificações e os procedimentos para os blocos seguintes. Numa nova sessão, repetir a preparação. Não carregar `pins.env` com `source`.
 
 ```bash
 set +x; set -euo pipefail; umask 077; export TZ=UTC LC_ALL=C
@@ -182,10 +183,88 @@ set +x; set -euo pipefail; umask 077; export TZ=UTC LC_ALL=C
 timer=nucleo-retention.timer; nightly=nucleo-retention@nightly.service
 state=/var/lib/nucleo-retention
 prop() { systemctl show "$1" --property="$2" --value; }
-sem_servico() {
-  local lista
+quiet9() {
+  local lista jobs
+  # Listagens completas; verificar o status do produtor ANTES de filtrar a coluna UNIT.
+  jobs=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --no-legend --no-pager --full) || return 1
+  awk '$2 ~ /^nucleo-retention/ {bad=1} END {exit bad+0}' <<< "$jobs" || return 1
   lista=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-units --all --plain --no-legend --no-pager --full) || return 1
-  awk '$1 ~ /^nucleo-retention.*\.service$/ && $3!="inactive" && $3!="failed" {exit 1}' <<< "$lista"
+  awk '$1 ~ /^nucleo-retention.*\.service$/ && $3!="inactive" {bad=1} END {exit bad+0}' <<< "$lista"
+}
+definicao9() {
+  # Somente leitura; a única diferença permitida após enable é o link em timers.target.wants.
+  /usr/bin/python3 -I - "${RELEASE_SHA:?}" "$1" <<'PY'
+import os, re, shlex, stat, subprocess, sys
+from pathlib import Path
+sha, estado = sys.argv[1:]
+def exigir(ok, motivo):
+    if not ok: sys.exit('Parar: ' + motivo)
+def ctl(*args):
+    return subprocess.check_output(['/usr/bin/systemctl','--no-pager',*args], text=True,
+        env=dict(os.environ, LC_ALL='C', SYSTEMD_COLORS='0')).rstrip('\n')
+def valor(unit, key): return ctl('show', '-p', key, '--value', unit)
+def igual(unit, key, esperado): exigir(valor(unit,key)==esperado, unit+' / '+key)
+def ausente(p):
+    try: os.lstat(p)
+    except FileNotFoundError: return True
+    return False
+exigir(re.fullmatch('[0-9a-f]{40}',sha) and estado in ('disabled','enabled'), 'pins da janela')
+base=Path('/opt/nucleo-retention'); r=(base/'release').resolve(strict=True)
+exigir(r==base/'releases'/sha and (r/'SOURCE_COMMIT').read_bytes()==(sha+'\n').encode(), 'release/SOURCE_COMMIT')
+o=r/'ops/retention'; u=Path('/etc/systemd/system'); t='nucleo-retention.timer'
+c='nucleo-retention@.service'; w='nucleo-retention-worker@.service'; d=u/(w+'.d'); dns=d/'dns.conf'
+n='nucleo-retention@nightly.service'; link=u/'timers.target.wants'/t
+for nome in (c,w,t):
+    p=u/nome; exigir(stat.S_ISREG(p.lstat().st_mode) and p.read_bytes()==(o/nome).read_bytes(), nome)
+exigir({b'OnCalendar=*-*-* 04:00:00 UTC', b'Persistent=false'} <= set((u/t).read_bytes().splitlines()), 'calendário da release')
+helper=Path('/usr/local/libexec/nucleo-retention-netns.py')
+exigir(stat.S_ISREG(helper.lstat().st_mode) and helper.read_bytes()==(o/helper.name).read_bytes(), 'hook netns')
+exigir(stat.S_ISDIR(d.lstat().st_mode) and set(d.iterdir())=={dns} and stat.S_ISREG(dns.lstat().st_mode), 'diretório DNS')
+exigir(dns.read_bytes()==b'[Unit]\nAssertFileNotEmpty=/etc/resolv.conf\n\n[Service]\nBindReadOnlyPaths=/etc/nucleo-retention/resolv.conf:/etc/resolv.conf\n', 'dns.conf')
+exigir(Path('/etc/nucleo-retention/resolv.conf').read_bytes()==b'nameserver 127.0.0.11\n','resolvedor do worker')
+for p in ('/run/nucleo-retention-wave','/run/systemd/system/nucleo-retention-wave@.service','/run/netns/nucleo-retention-proxy'):
+    exigir(ausente(p),p)
+leases=Path('/run/netns/.nucleo-retention-state')
+exigir(ausente(leases) or (stat.S_ISDIR(leases.lstat().st_mode) and not any(leases.iterdir())), 'lease restante')
+# O helper deriva o worker do InvocationID futuro. Uma sonda sozinha NÃO cobre overrides por ID.
+paths=ctl('show','-p','UnitPath','--value'); dirs=paths.split(' ')
+exigir(all(re.fullmatch('/[a-zA-Z0-9._/@+-]+',s) for s in dirs) and str(u) in dirs, 'UnitPath')
+def ret(nome): return nome.startswith('nucleo-retention')
+def aponta(p):
+    return p.is_symlink() and (ret(Path(os.readlink(p)).name) or ret(p.resolve().name))
+for pasta in map(Path,dirs):
+    if ausente(pasta): continue
+    for p in pasta.iterdir():  # erros, máscaras, links pendentes da retenção: nunca tratá-los como ausência
+        if ret(p.name) or aponta(p): exigir(p in (u/c,u/w,u/t,d), 'fragmento, alias ou override: '+str(p))
+        if p.name.endswith(('.wants','.requires','.upholds')):
+            for e in p.iterdir():
+                if ret(e.name) or aponta(e):
+                    exigir(estado=='enabled' and e==link and e.is_symlink() and e.resolve(strict=True)==u/t,
+                           'dependência não autorizada: '+str(e))
+exigir((link.is_symlink() and link.resolve(strict=True)==u/t) if estado=='enabled' else ausente(link), 'link do timer')
+# Disco limpo não prova que o gerente esqueceu os controladores da 8D.
+for modo in ('discover','apply'):
+    onda='nucleo-retention-wave@'+modo+'.service'
+    try: carga=valor(onda,'LoadState')
+    except subprocess.CalledProcessError as e:
+        if e.returncode!=4: raise  # EXIT_UNKNOWN_UNIT só vale junto com o valor not-found
+        carga=e.output.rstrip('\n')
+    exigir(carga=='not-found',onda+' / LoadState')
+# No systemd 249, consultar INSTÂNCIAS para ver a definição carregada, não iniciar nenhuma.
+sonda='nucleo-retention-worker@'+'1'*32+'-nightly.service'
+for unit,frag,drops in ((n,u/c,[]),(sonda,u/w,[dns]),(t,u/t,[])):
+    headers=[s[2:] for s in ctl('cat',unit).splitlines() if s.startswith('# /')]
+    exigir(headers==list(map(str,[frag,*drops])),unit+' / cat')
+    for key,v in [('LoadState','loaded'),('FragmentPath',str(frag)),('DropInPaths',' '.join(map(str,drops))),('NeedDaemonReload','no')]:
+        igual(unit,key,v)
+# Mesma lista fechada de Requires de @check (§3), sem aceitar slices/mounts por padrão genérico.
+escaped=subprocess.check_output(['systemd-escape','--','nucleo-retention'],text=True).rstrip('\n')
+req=valor(n,'Requires'); exigir('\n' not in req and sorted(shlex.split(req))==sorted(['sysinit.target','-.mount','system-'+escaped+'.slice']), n+' / Requires')
+igual(n,'Wants','network-online.target'); igual(n,'EnvironmentFiles','')
+igual(sonda,'EnvironmentFiles','/etc/nucleo-retention/pins.env (ignore_errors=no)')
+igual(sonda,'User','nuclia'); igual(sonda,'NetworkNamespacePath','/run/netns/nucleo-retention-proxy')
+igual(t,'Unit',n); igual(t,'Persistent','no'); igual(t,'UnitFileState',estado)
+PY
 }
 pins9() {
   # Permitir as duas transições da fase e a releitura sem escrita. Verificar os bytes antes e depois do rename.
@@ -246,60 +325,69 @@ except FileExistsError: pass
 s=os.lstat('PAUSE'); assert stat.S_ISREG(s.st_mode) and s.st_nlink==1 and s.st_uid==os.geteuid() and stat.S_IMODE(s.st_mode)==0o600
 PY
 }
+livre9() {
+  local x
+  for x in "$state/PAUSE" "$state/RUNNING" "$state/BATCH"; do [[ ! -e $x && ! -L $x ]] || return 1; done
+  quiet9
+}
 conter9() {
-  local erro=0
+  local modo=${1:-reconciliado} erro=0
+  [[ $modo == cautelar || $modo == reconciliado ]] || return 1
   pausa9 || erro=1
-  # Tentar ambos mesmo se a criação do PAUSE ou o stop falhar. Nunca parar o serviço.
-  systemctl stop "$timer" || erro=1
+  # Um job/serviço em voo bloqueia até o próximo comando de systemd: não o cancelar nem esperar para “passar”.
+  quiet9 || { printf 'Contenção em aberto: conferir PAUSE e timer; reconciliar job/serviço, sem stop/disable nem escrita de pins.\n' >&2; return 1; }
+  # Só o timer; não cancelar/substituir jobs conflitantes nem parar um serviço.
+  systemctl --job-mode=fail stop "$timer" || { printf 'Stop inconclusivo; reconciliar antes de disable.\n' >&2; return 1; }
+  quiet9 || { printf 'Job ou serviço pendente após stop; parar e reconciliar.\n' >&2; return 1; }
   systemctl disable "$timer" || erro=1
-  [[ $(prop "$timer" ActiveState) == inactive && $(prop "$timer" UnitFileState) == disabled ]] || erro=1
-  (( erro == 0 )) || { printf 'Contenção incompleta; manter incidente aberto.\n' >&2; return 1; }
-  sem_servico || { printf 'Não interromper execução; aguardar, reconciliar e repetir a contenção.\n' >&2; return 1; }
+  definicao9 disabled || erro=1  # disable pode recarregar o manager mesmo sem daemon-reload explícito
+  [[ $(prop "$timer" ActiveState) == inactive ]] || erro=1
+  quiet9 || erro=1
+  if (( erro )) || [[ $modo == cautelar || -e $state/RUNNING || -L $state/RUNNING || -e $state/BATCH || -L $state/BATCH ]]; then
+    printf 'Não publicar pins. Preservar PAUSE e recibos; conferir timer, jobs e último escopo antes de reconciliar.\n' >&2
+    return 1
+  fi
   pins9 simular || return 1
-  printf 'PAUSE presente, timer disabled/inactive, pins simulate/10 conferidos.\n'
+  quiet9 || { printf 'Contenção não fechada: reconciliar; não repetir a escrita.\n' >&2; return 1; }
+  printf 'PAUSE presente, timer disabled/inactive, pins simulate/10 conferidos; sem jobs ou serviços em voo.\n'
 }
 ```
 
-**Ativação autorizada.** Confirmar a mesma release da onda manual, ausência de controles pendentes, timer instalado sem alterações e sem replay. Fazer longe da virada de 04:00 UTC; o primeiro disparo deve ser **futuro**. Não usar `systemctl start` no serviço para testar. O `EnvironmentFile` é lido no próximo início do worker; não há edição de unidade ou reload do proxy.
+**Ativação autorizada.** Confirmar a mesma release da onda manual, ausência de controles pendentes, timer instalado sem alterações e sem replay. Fazer longe da virada de 04:00 UTC; o primeiro disparo deve ser **futuro**. Não usar `systemctl start` no serviço para testar. O `EnvironmentFile` é lido no próximo início do worker; não há edição de unidade ou reload do proxy. Toda recarga do **systemd**, inclusive a implícita de `enable`/`disable`, invalida a prova: repetir `definicao9` com o estado esperado e conferir quiescência antes de prosseguir. Se houver recarga externa, job, serviço não inativo ou leitura inconclusiva, parar a janela e reconciliar; não publicar pins nem usar `daemon-reload` para fazer uma guarda passar.
 
 ```bash
 (
 set -euo pipefail
-sha=${RELEASE_SHA:?SHA completo aprovado}; [[ $sha =~ ^[0-9a-f]{40}$ ]]
-r=$(realpath -e /opt/nucleo-retention/release)
-[[ $r == "/opt/nucleo-retention/releases/$sha" && $(<"$r/SOURCE_COMMIT") == "$sha" ]]
-sem_servico
-for x in "$state/PAUSE" "$state/RUNNING" "$state/BATCH" /run/netns/nucleo-retention-proxy; do
-  [[ ! -e $x && ! -L $x ]]
-done
-u=/etc/systemd/system/$timer
-[[ $(prop "$timer" LoadState) == loaded && $(prop "$timer" FragmentPath) == "$u" ]]
-drop=$(prop "$timer" DropInPaths); [[ -z $drop ]]
-[[ $(prop "$timer" NeedDaemonReload) == no && $(prop "$timer" UnitFileState) == disabled && $(prop "$timer" ActiveState) == inactive ]]
-cmp -- "$r/ops/retention/$timer" "$u"
-grep -Fxq 'OnCalendar=*-*-* 04:00:00 UTC' "$u"; grep -Fxq 'Persistent=false' "$u"
-[[ $(prop "$timer" Persistent) == no && $(prop "$timer" Unit) == "$nightly" ]]
+livre9
+definicao9 disabled
+[[ $(prop "$timer" ActiveState) == inactive ]]
 antes=$(prop "$nightly" ExecMainStartTimestampMonotonic); [[ $antes =~ ^[0-9]+$ ]]
 agora=$(date -u +%s); hoje=$(date -u -d 'today 04:00 UTC' +%s)
 (( agora < hoje-300 || agora > hoje+300 ))
 if (( agora < hoje )); then previsto=$hoje; else previsto=$(date -u -d 'tomorrow 04:00 UTC' +%s); fi
-# A partir da primeira alteração, saída com falha aciona SOMENTE a contenção já autorizada.
-trap 'rc=$?; if (( rc )); then conter9 || printf "Reversão NÃO confirmada; reconciliar no N02.\n" >&2; fi; exit "$rc"' EXIT
+livre9  # última leitura antes de publicar apply/10; falha aqui não arma o trap nem escreve
+# O trap só cria PAUSE e tenta conter o timer; NUNCA escreve pins nem cancela jobs.
+trap 'rc=$?; trap - EXIT; if (( rc )); then conter9 cautelar || :; printf "Ativação NÃO confirmada; reconciliar no N02.\n" >&2; fi; exit "$rc"' EXIT
+trap 'exit 1' HUP INT TERM
 pins9 ativar
+systemctl enable "$timer"  # sem --now: o reload implícito invalida toda a prova anterior
+definicao9 enabled
+[[ $(prop "$timer" ActiveState) == inactive && $(prop "$nightly" ExecMainStartTimestampMonotonic) == "$antes" ]]
+pins9 conferir; livre9
 limite=$(date -u +%s); (( limite >= agora && limite-agora < 60 ))
-systemctl enable --now "$timer"
+systemctl --job-mode=fail start "$timer"   # somente o timer; nunca o controlador ou a sonda
 [[ $(prop "$timer" UnitFileState) == enabled && $(prop "$timer" ActiveState) == active && $(prop "$timer" SubState) == waiting ]]
 [[ $(prop "$timer" Persistent) == no && $(prop "$timer" Unit) == "$nightly" ]]
 prox=$(prop "$timer" NextElapseUSecRealtime); [[ -n $prox ]]
 [[ $(date -u -d "$prox" +%s) == "$previsto" ]]; (( previsto > $(date -u +%s) ))
-[[ $(prop "$nightly" ExecMainStartTimestampMonotonic) == "$antes" ]]; sem_servico; pins9 conferir
+[[ $(prop "$nightly" ExecMainStartTimestampMonotonic) == "$antes" ]]; pins9 conferir; livre9
 printf 'apply/10; próximo disparo: %s; Persistent=false; sem disparo imediato.\n' "$prox"
 )
 ```
 
 **Conferência:** registrar o próximo instante UTC, `enabled/active (waiting)`, unidade alvo, ausência de execução imediata e `apply/10` relido. `Persistent=false` significa que um horário perdido com timer parado ou host desligado **não será reposto**: não executar `nightly` manualmente para compensar. Na primeira execução efetivamente agendada, conferir no journal e no tópico os pulos, recibos e pós-verificações; falha ou entrega incerta exige contenção e reconciliação, não novo despacho.
 
-**Pausa/reversão literal, com autorização de contenção:** repetir a preparação comum se necessário. Parar/desabilitar **só o timer**. `PAUSE` impede novos despachos; não desfaz um commit nem mata a transação em voo. Se ainda houver serviço ativo, o bloco mantém o latch e o timer parado; aguardar, conferir o último escopo no proxy/Ghost e repetir a contenção para voltar a `simulate/10`.
+**Pausa/reversão literal, com autorização de contenção:** repetir a preparação comum se necessário. Parar/desabilitar **só o timer**. `PAUSE` impede novos despachos; não desfaz um commit nem mata a transação em voo. Se for observado um job da retenção, serviço não inativo ou falha de inspeção, **não publicar `simulate/10`**, nem continuar a sequência de `stop`/`disable` se o job foi observado. Confirmar separadamente o latch e o estado do timer; não presumir que a contenção funcionou. Aguardar o dono sem matar serviço nem cancelar job, conferir o último escopo no proxy/Ghost e os recibos. Só após reconciliação repetir o bloco com novas provas. O trap da ativação segue sempre o ramo cautelar, sem escrita de pins.
 
 ```bash
 conter9
