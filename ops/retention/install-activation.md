@@ -331,7 +331,7 @@ prazo7b abrir || exit 1
 
 ### 7B.2 — Vincular as leituras à janela e dimensionar
 
-**Mac.** Transcrever do inventário privado os pins e caminhos literais. Do **recibo novo conferido** do DBA obter `CID` original, `W`, `CORTE` (epoch UTC), `FILE_ID` (prefixo `dev:ino:uid:gid:modo:nlink` de `af_stat`, sem tipo/tamanho). O DBA confirma ancestral, inode, `admin_state=owned`, `timed_step load_once`, `check_task`, opções e `q` de §3 nessa janela, e que o watchdog não disparou. `DUMP_BIN` é o caminho absoluto do `mysqldump` Oracle da **mesma imagem**, revisado e sem mount substituindo binários. Não buscar outro container se o CID sumir. Não há script instalado no N02: o stdin SSH leva só o texto público do comando e seus pins, nunca dados MySQL. Stdout remoto é reservado ao resultado do modo selecionado (estimativa **ou** dump); não mesclar stderr.
+**Mac.** Transcrever do inventário privado os pins e caminhos literais. Do **recibo novo conferido** do DBA obter `CID` original, `W`, `CORTE` (epoch UTC), `FILE_ID` (prefixo `dev:ino:uid:gid:modo:nlink` de `af_stat`, sem tipo/tamanho). O DBA confirma ancestral, inode, `admin_state=owned`, `timed_step load_once`, `check_task`, opções e `q` de §3 nessa janela, e que o watchdog não disparou. `DUMP_BIN` é o caminho absoluto do `mysqldump` Oracle da **mesma imagem**, revisado e sem mount substituindo binários. Não buscar outro container se o CID sumir. Não há script instalado no N02: o stdin SSH leva só o texto público do comando e seus pins, nunca dados MySQL. Stdout remoto leva somente a estimativa ou, no modo dump, um cabeçalho de controle fixo seguido do fluxo. O filtro no Mac consome o cabeçalho antes da compressão. Nunca mesclar stderr; o protocolo não depende de diagnóstico do SSH/Docker/MySQL.
 
 ```bash
 for k in NODE SID SERVICE TASK IMAGE IMAGE_ID REPO_DIGEST CID W CORTE FILE_ID MYSQL_BIN DUMP_BIN SOCK SCHEMA UUID MYSQL_VERSION MYSQL_VENDOR ADMIN_PLUGIN; do
@@ -377,13 +377,33 @@ rows=$("${client[@]}" -e "$g $meta")
 expected=$(printf '%s\n' "${t[@]}" | sort); actual=$(printf '%s\n' "$rows" | cut -f1)
 [[ $expected == "$actual" ]]
 case $mode in
-  estimate) printf '%s\n' "$rows" ;;
+  estimate) # Conferir os executáveis da própria imagem, sem iniciar mysqldump nem instalar ferramentas.
+    v=$("${X[@]}" /usr/bin/timeout --version); [[ $v == 'timeout (GNU coreutils)'* ]]
+    v=$("${X[@]}" /usr/bin/date -u +%s); [[ $v =~ ^[1-9][0-9]{0,9}$ ]]
+    printf '%s\n' "$rows" ;;
   dump) # Cliente distinto de q: mesmos pins, socket, option_file e CID; guardas antes e depois.
-    # O trânsito SSH e as guardas remotas também gastam prazo. Conferir antes de lançar o cliente.
     [[ $DUMP_BEFORE =~ ^[1-9][0-9]{0,9}$ && $DUMP7_SEC =~ ^[1-9][0-9]{0,4}$ ]]
-    t0=$(date -u +%s); (( t0 < DUMP_BEFORE )) || exit 78
-    left=$(( CORTE - t0 - 5 )); (( left > 0 )); if (( left > DUMP7_SEC )); then left=$DUMP7_SEC; fi
-    /usr/bin/timeout --kill-after=2s "${left}s" "${X[@]}" "$DUMP_BIN" "${opts[@]}" \
+    # O daemon pode enfileirar o exec. Calcular o tempo no CID, não ao chamar docker exec.
+    supervise=$(cat <<'SUPERVISE'
+before=$1; cut=$2; budget=$3; final=$4; shift 4
+now=$(/usr/bin/date -u +%s); case $now in ''|*[!0-9]*) exit 70;; esac
+left=$((cut-now-5)); soft=$((budget-2)); if [ "$left" -gt "$soft" ]; then left=$soft; fi  # reservar os 2 s até KILL também no orçamento
+if [ "$now" -ge "$before" ] || [ "$left" -le 0 ]; then printf '7B/1 REFUSED\n'; exit 78; fi
+exec /usr/bin/timeout --kill-after=2s "${left}s" /bin/sh -eu -c "$final" sh "$before" "$cut" "$left" "$@"
+SUPERVISE
+)
+    final=$(cat <<'AT_EXEC'
+before=$1; cut=$2; left=$3; shift 3
+# Já sob o timeout DO CONTAINER. Rechecar junto ao exec, incluindo os 2 s até KILL.
+now=$(/usr/bin/date -u +%s); case $now in ''|*[!0-9]*) exit 70;; esac
+if [ "$now" -ge "$before" ] || [ "$((now+left+2))" -ge "$cut" ]; then printf '7B/1 REFUSED\n'; exit 78; fi
+printf '7B/1 STREAM\n'; exec "$@"
+AT_EXEC
+)
+    # O timeout externo limita só a espera do SSH/Docker; não prova o fim da transação.
+    host_now=$(date -u +%s); wait_s=$(( CORTE-host_now )); (( wait_s > 0 )) || { printf '7B/1 REFUSED\n'; exit 78; }
+    /usr/bin/timeout --kill-after=2s "${wait_s}s" "${X[@]}" /bin/sh -eu -c "$supervise" sh \
+      "$DUMP_BEFORE" "$CORTE" "$DUMP7_SEC" "$final" "$DUMP_BIN" "${opts[@]}" \
       --single-transaction --quick --skip-lock-tables --no-tablespaces --set-gtid-purged=OFF \
       --column-statistics=0 --hex-blob --default-character-set=utf8mb4 --quote-names \
       --complete-insert --skip-extended-insert --skip-add-locks --skip-disable-keys --skip-add-drop-table \
@@ -476,6 +496,9 @@ def parse_values(b,i,names,want):
         return found
 seen=set(); current=None; phase='start'; done=False; limit=64<<20
 try:
+    header=sys.stdin.buffer.readline(64)
+    if header==b'7B/1 REFUSED\n' and sys.stdin.buffer.read(1)==b'': sys.exit(79)
+    if header!=b'7B/1 STREAM\n': raise ValueError()
     while True:
         b=sys.stdin.buffer.readline(limit+1)
         if not b: break
@@ -518,15 +541,18 @@ except Exception: sys.exit(1)  # jamais formatar a exceção/linha SQL
 PY
 )
 # Só bytes já cifrados chegam a este gravador; criação exclusiva, teto e fsync.
-CIPHER_SINK='import os,sys
-p,n=sys.argv[1:]; left=int(n)
+CIPHER_SINK='import hashlib,json,os,sys
+p,n=sys.argv[1:]; left=int(n); h=hashlib.sha256()
 with open(p,"xb") as f:
  while True:
   b=sys.stdin.buffer.read(1<<20)
   if not b: break
   if len(b)>left: sys.exit(1)
-  f.write(b); left-=len(b)
- f.flush(); os.fsync(f.fileno())'
+  f.write(b); h.update(b); left-=len(b)
+ f.flush(); os.fsync(f.fileno()); s=os.fstat(f.fileno())
+ with open(p+".id","x",encoding="ascii") as receipt:
+  json.dump([s.st_dev,s.st_ino,s.st_ctime_ns,s.st_size,h.hexdigest()],receipt); receipt.flush(); os.fsync(receipt.fileno())
+ d=os.open(os.path.dirname(p),os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)'
 START=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 set -C
 # Ponto de decisão 2: nenhuma leitura de payload, criação de .partial ou pipeline antes deste OK.
@@ -534,8 +560,40 @@ DUMP_BEFORE=$(prazo7b dump) || { printf 'Sem dump: pedir fechamento DBA, confirm
 set +e
 remote dump | python3 -I -c "$COUNT_FILTER" "$RUN/manifesto.json" "$MANIFEST_SHA" "${TABLES[@]}" 5>"$RUN/campanhas-dump.tsv" 3>"$RUN/snapshot-counts.tsv" 4>"$RUN/progresso.tsv" 2>/dev/null |
   gzip -c 2>/dev/null | age -r "$RECIPIENT" 2>/dev/null | python3 -I -c "$CIPHER_SINK" "$PART" "$CIPHER_MAX" 2>/dev/null
-rc=("${PIPESTATUS[@]}"); set -e
-[[ ${rc[*]} == '0 0 0 0 0' && -s $PART && -s $RUN/snapshot-counts.tsv ]] || { printf '%s\n' '7B bloqueada: fluxo parcial; encerrar a janela DBA.' >&2; exit 1; }
+rc=("${PIPESTATUS[@]}"); set -e  # primeira instrução: SSH/remoto, filtro, gzip, age, gravador
+[[ ${#rc[@]} == 5 ]] || exit 1
+printf 'PIPESTATUS (remoto filtro gzip age gravador): %s\n' "${rc[*]}" >&2  # console privado, inclusive se o disco encher
+result=inconclusivo
+if [[ ${rc[0]} == 78 && ${rc[1]} == 79 ]]; then result=recusa_pre_dump
+elif [[ ${rc[*]} == '0 0 0 0 0' && -s $PART && -s $RUN/snapshot-counts.tsv ]]; then result=fluxo_completo; fi
+# Recibo exclusivo, 0600; nenhum byte do fluxo ou stderr. Guardar o digest no registro privado da janela.
+python3 -I - "$RUN" "$MANIFEST_SHA" "$CID" "$DUMP_BEFORE" "$START" "$result" "${rc[@]}" <<'PY'
+import datetime,hashlib,json,os,sys
+from pathlib import Path
+run,manifest,cid,cut,start,result,*rc=sys.argv[1:]; p=Path(run); st=p.stat()
+row=dict(resultado=result,PIPESTATUS=list(map(int,rc)),manifesto=manifest,cid=cid,corte=int(cut),
+         inicio=start,fim=datetime.datetime.now(datetime.timezone.utc).isoformat(),diretorio=[st.st_dev,st.st_ino])
+if result=='recusa_pre_dump' and rc[-1]=='0':
+    # Fixar no recibo o metadado gravado pelo próprio sink, não adotar um .id posterior.
+    identity=p/'snapshot.sql.gz.age.partial.id'
+    import stat
+    row['id_parcial_sha256']=None  # preservar os status mesmo se faltar a prova necessária ao descarte
+    try:
+        with os.fdopen(os.open(identity,os.O_NOFOLLOW|os.O_RDONLY|os.O_NONBLOCK),'rb') as f:
+            s=os.fstat(f.fileno())
+            if stat.S_ISREG(s.st_mode) and s.st_uid==os.getuid() and stat.S_IMODE(s.st_mode)==0o600 and s.st_nlink==1 and 0<s.st_size<=1024:
+                x=f.read(1025)
+                if len(x)==s.st_size: row['id_parcial_sha256']=hashlib.sha256(x).hexdigest()
+    except OSError: pass  # nunca promover nem liberar unlink com id nulo
+b=(json.dumps(row,sort_keys=True)+'\n').encode('ascii')
+with (p/'resultado-pipeline.json').open('xb') as f: f.write(b); f.flush(); os.fsync(f.fileno())
+d=os.open(p,os.O_RDONLY|os.O_DIRECTORY); os.fsync(d); os.close(d)
+print('7B:',result,'PIPESTATUS:',*rc,'sha256_recibo:',hashlib.sha256(b).hexdigest())
+PY
+case $result in
+  recusa_pre_dump) printf 'Sem dump; fechar a janela DBA. Não promover; seguir o descarte conferido abaixo.\n' >&2; exit 78 ;;
+  inconclusivo) printf 'Parar: falha ou ACK incerto; fechar a janela DBA, preservar os artefatos e reconciliar.\n' >&2; exit 1 ;;
+esac
 END=$(date -u '+%Y-%m-%dT%H:%M:%SZ'); BYTES=$(stat -f '%z' "$PART"); HASH=$(shasum -a 256 < "$PART"); HASH=${HASH%% *}
 [[ $HASH =~ ^[0-9a-f]{64}$ && ! -e $FINAL && ! -L $FINAL ]]
 ln "$PART" "$FINAL"; rm -- "$PART"  # promoção exclusiva do mesmo inode, sem copiar
@@ -544,6 +602,51 @@ cat "$RUN/snapshot-counts.tsv" >> "$RUN/recibo-privado.txt"
 ```
 
 **Encerrar já a janela no N02**, também em interrupção. O DBA confirma término do processo de leitura/transação no CID original por observação privada sem texto SQL; corte do SSH/remoção do arquivo **não** prova que o processo saiu. Executar `admin_finish` e verificar ausências pelo recibo de §2 (inclusive `W`, FIFO, `admin.cnf`, diretório e watchdog de limpeza; recolher `Result` se disparou). Não remover por glob nem procurar credencial substituta; limpeza incerta bloqueia a fase. O ensaio UTM não precisa nem deve manter a rota DBA aberta.
+
+**Somente na recusa pré-dump confirmada.** O status operacional `78` exige **duas provas**: o `78` do remoto e o `79` exclusivo do filtro ao receber `7B/1 REFUSED` + LF + EOF, sem payload. `STREAM` nunca pode voltar a `REFUSED`. Um `78` do Docker, de um cliente já iniciado ou sem cabeçalho, timeout (`124`/sinal), falha SSH, pipeline interrompido ou recibo não gravado não comprovam recusa. Se não for possível persistir o recibo, arquivar privadamente os cinco status observados e parar para reconciliação, sem descarte nem nova descoberta. Gzip e age podem gerar um arquivo cifrado mesmo sem receber SQL. Nunca promovê-lo nem abri-lo para inspeção. A guarda local `prazo7b dump` que falha **antes** do pipeline não produz `PIPESTATUS` do dump nem deve criar `.partial`.
+
+Depois de comprovados **no CID pinado** o fim do processo/transação e o fechamento DBA acima, Felippe retoma no Mac com os pins do registro privado da mesma tentativa. Usar `RUN` exato, nunca “o mais recente”; `RECIBO_SHA` é o hash ali registrado e `DBA_CLEAN` o resultado conferido do fechamento, não um default. O bloco só descarta o `.partial` que o gravador terminou e identificou **nesta** tentativa. Outro status a jusante, recibo/inode ausente ou ambíguo, arquivo substituído, final já presente ou falha de fsync: preservar e reconciliar, sem retry. O recibo de recusa e o `.id` são metadados privados; ficam guardados, não são backups.
+
+```bash
+set +x; set -euo pipefail; umask 077
+[[ ${DBA_CLEAN:?} == confirmado && ${RECIBO_SHA:?} =~ ^[0-9a-f]{64}$ ]]
+python3 -I - "${RUN:?}" "$RECIBO_SHA" "${MANIFEST_SHA:?}" "${CID:?}" <<'PY'
+import hashlib,json,os,stat,sys
+from pathlib import Path
+p=Path(sys.argv[1]); pin,manifest,cid=sys.argv[2:]; name='snapshot.sql.gz.age.partial'
+def need(ok):
+    if not ok: raise SystemExit('Descarte não confirmado; reconciliar sem repetir.')
+need(p.is_absolute() and p.resolve(strict=True)==p)
+d=os.open(p,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW); s=os.fstat(d)
+need(s.st_uid==os.getuid() and stat.S_IMODE(s.st_mode)==0o700)
+def opened(n):
+    f=os.fdopen(os.open(n,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=d),'rb'); st=os.fstat(f.fileno())
+    need(stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid() and stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1); return f
+def absent(n):
+    try: os.stat(n,dir_fd=d,follow_symlinks=False)
+    except FileNotFoundError: return True
+    return False
+with opened('resultado-pipeline.json') as f: b=f.read()
+need(hashlib.sha256(b).hexdigest()==pin); row=json.loads(b)
+need(row['resultado']=='recusa_pre_dump' and row['PIPESTATUS']==[78,79,0,0,0] and row['diretorio']==[s.st_dev,s.st_ino] and row['manifesto']==manifest and row['cid']==cid)
+need(absent('snapshot.sql.gz.age') and absent('descarte-confirmado.json'))
+with opened(name+'.id') as f: id_bytes=f.read(1025)
+need(0<len(id_bytes)<=1024 and hashlib.sha256(id_bytes).hexdigest()==row['id_parcial_sha256']); identity=json.loads(id_bytes)
+with opened(name) as f:
+    h=hashlib.sha256()
+    for block in iter(lambda:f.read(1<<20),b''): h.update(block)
+    st=os.fstat(f.fileno()); seen=os.stat(name,dir_fd=d,follow_symlinks=False)
+    need(identity==[st.st_dev,st.st_ino,st.st_ctime_ns,st.st_size,h.hexdigest()] and os.path.samestat(st,seen) and seen.st_ctime_ns==st.st_ctime_ns)
+    os.unlink(name,dir_fd=d)
+os.fsync(d); need(absent(name) and absent('snapshot.sql.gz.age'))
+fd=os.open('descarte-confirmado.json',os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600,dir_fd=d)
+with os.fdopen(fd,'w') as f:
+    json.dump(dict(recibo_sha256=pin,parcial_ausente=True,final_ausente=True,dba='confirmado'),f); f.flush(); os.fsync(f.fileno())
+os.fsync(d); os.close(d)
+PY
+```
+
+Só com o descarte e o fechamento comprovados, voltar a **8B (`discover`)** como em 7B.1, com novo aceite. Não refazer o dump do manifesto recusado. Se a retirada do parcial foi interrompida entre `unlink` e recibo, registrar a ausência observada e reconciliar em privado; não recriar o arquivo nem inventar confirmação.
 
 ### 7B.4 — Restaurar offline e conferir totais e cobertura por campanha
 
@@ -708,7 +811,7 @@ Conferir a entrega do relatório da **mesma invocação** no tópico e o journal
 **Preparar o recibo de retirada, antes do primeiro `unlink`.** Voltar ao **mesmo** host, boot, release e registro `R` de 8A; não escolher o diretório mais recente. Após perda de sessão, redefinir apenas as variáveis de caminho e a função `prop` de 8A; usar as guardas próprias de 8D e não repetir a instalação. Conferir `/root` e `R` reais não delegados, `R` de root `0700`, arquivos privados; revalidar o pin da release e os ancestrais protegidos de `W` e `P`. Conferir a tabela de montagens: nenhum objeto a retirar é ponto de montagem nem persiste um bind da selagem em namespace de processo. Não desmontar para fazer a guarda passar. Após reboot, não atribuir objetos novos a inodes do boot anterior; documentar a perda dos voláteis e reconciliar separadamente. Ausência após reboot não prova não despacho.
 
 1. No registro privado, arquivar para **cada start solicitado** UTC, boot, modo, `Result`, `ExecMainStatus`, IDs e fim da execução. Confrontar journal do controlador (`journalctl -b -u "$n" --since "$started" -o export`), worker literal derivado do ID e recibos do executor. Se o cliente foi interrompido, recolher os registros já existentes, sem novo start; ausência de linhas não prova ausência de DML. Arquivar os journals necessários, cópia privada do manifesto revisado quando existir e seu digest; verificar cópias contra os originais antes de retirar. Manter o manifesto original `M`, registros persistentes, backup e recibos, inclusive em retirada parcial.
-2. Para **cada tentativa** de retirada, criar uma vez `A=$(mktemp -d -- "$R/8D.XXXXXXXX")` na shell root privada, `umask 077`; `sync -f "$R"`. Registrar o caminho exato fora do host, nunca escolher o mais recente. Montar uma proposta privada com as linhas selecionadas. **Selar** a proposta no novo `"$A/remove.tsv"` pelo bloco abaixo (`O_EXCL`, `0600`, root, sem links), sem editor nem redireção para um inventário existente. Guardar também, em arquivo privado novo, as ausências justificadas e a referência a cada tentativa anterior. Nunca sobrescrever inventário ou log, nem continuar escrevendo no log de uma execução interrompida. Na retomada ler o `A` original **somente** para conferência. O inventário é a lista positiva da retirada. Copiar linhas `OWN8` de `R/objects.tsv` e mensagens `OWN8` do **processo do stage no controlador certo** (conferir campos confiáveis do journal: boot, unidade e `_SYSTEMD_INVOCATION_ID`, não aceitar uma linha homônima do worker). Cada linha tem cinco campos separados por tab: `OWN8`, caminho absoluto, `d`/`f`, `dev:ino:uid:gid:modo`, SHA-256 do arquivo ou `-` para diretório. Uma linha por **objeto presente**. Para `.used` exigir o mesmo inode/metadados e hash do recibo `.permit`, transição documentada e `.permit` ausente. Dois links, lacuna entre criação e recibo, selagem incompleta, recibo ou journal truncado/ambíguo: parar **sem retirar evidência**. Não reconstruir o recibo com `stat` ou hash pós-falha.
+2. Para **cada tentativa** de retirada, criar uma vez `A=$(mktemp -d -- "$R/8D.XXXXXXXX")` na shell root privada, `umask 077`; `sync -f "$R"`. Registrar o caminho exato fora do host, nunca escolher o mais recente. Montar uma proposta privada com as linhas selecionadas. **Selar** a proposta no novo `"$A/remove.tsv"` pelo bloco abaixo (`O_EXCL`, `0600`, root, sem links), sem editor nem redireção para um inventário existente. Guardar também, em arquivo privado novo, as ausências justificadas e a referência a cada tentativa anterior. Nunca sobrescrever inventário ou log, nem continuar escrevendo no log de uma execução interrompida. Na retomada ler o `A` original **somente** para conferência. O inventário é a lista positiva da retirada. Copiar linhas `OWN8` de `R/objects.tsv` e mensagens `OWN8` do **processo do stage no controlador certo** (conferir campos confiáveis do journal: boot, unidade e `_SYSTEMD_INVOCATION_ID`, não aceitar uma linha homônima do worker). Cada linha tem cinco campos separados por tab: `OWN8`, caminho absoluto, `d`/`f`, `dev:ino:uid:gid:modo`, SHA-256 do arquivo ou `-` para diretório. Uma linha por **objeto presente**. Para `.used` exigir o mesmo inode/metadados e hash do recibo `.permit`, transição documentada e `.permit` ausente. Dois links, lacuna entre criação e recibo, selagem incompleta, recibo de criação ou journal de despacho truncado/ambíguo: parar **sem retirar evidência**. Não reconstruir o recibo com `stat` ou hash pós-falha.
 3. Registrar à parte as ausências explicadas (não criado, `.permit` consumido ou retirada já comprovada por registro e releitura); falta inexplicada não conta como retirada. Fixar `DISCOVER_ID` e `APPLY_ID` pelo histórico do controlador, vazios somente para modos comprovadamente não invocados. Conferir os hashes `stage.py`/`P`/`controller.expected` contra os pins independentes de 8A, cada `.invocation` contra seu ID, cada `.expected` contra os bytes esperados de 8A para o modo e SHA, e cada `zz-wave.conf` contra o `.expected` daquela instância se criados. Para `sealed`, comparar com os bytes de revisão/descoberta e a aprovação se emitida. Submeter **inventário e ausências** a Felippe. Se houver queda durante a retirada, parar e refazer a conciliação da lista; nunca reaplicar às cegas.
 
 4. `W/apply.pins` e `W/coverage.json` podem existir **antes** do bilhete ou ID de `apply`, inclusive só um dos dois. Para cada presente exigir `OWN8` da criação, inode/tipo/dono/modo e bytes conferidos separadamente: pins contra o registro externo de 8C; recibo contra o digest aceito e a cópia 7B do Mac. Arquivar as cópias privadas conferidas em `R` e preservar evidências externas. Ausência precisa corresponder ao ponto documentado de interrupção; criação sem recibo ou arquivo parcialmente escrito não autoriza completar, recriar ou apagar por nome.
@@ -883,8 +986,9 @@ def check(q,remaining):
 for q in found: check(q,found)
 def parent_id(s): return f'{s.st_dev}:{s.st_ino}'
 if phase in ('reconcile','absent'):
-    # Somente leitura; aceite prefixo estrito, não descarte linha truncada ou transição fora de ordem.
-    private(log); data=log.read_bytes(); need(data.endswith(b'\n')); lines=data.decode('ascii').split('\n')[:-1]
+    # Não completar a cauda: só linhas terminadas em LF entram no histórico confirmado.
+    private(log); data=log.read_bytes(); parts=data.split(b'\n'); tail=parts.pop()
+    lines=[line.decode('ascii') for line in parts]
     need(lines and lines[0]==header); done=set(); pending=None
     for line in lines[1:]:
         verb,path,parent=line.split('\t'); need(len(done)<len(order)); q=order[len(done)]
@@ -893,8 +997,14 @@ if phase in ('reconcile','absent'):
         else: need(verb=='DONE' and pending==(q,parent)); done.add(q); pending=None
     need(not (found & done)); missing=set(rows)-found-done
     need(not missing or (pending and missing=={pending[0]}))
+    if tail:  # ENOSPC no último DONE: nunca autoriza absent/withdraw nem vira DONE.
+        need(phase=='reconcile' and pending is not None)
+        q,parent=pending; expected=f'DONE\t{q}\t{parent}\n'.encode('ascii')
+        need(0<len(tail)<len(expected) and expected.startswith(tail) and q not in found)
     if pending:
         q,parent=pending; need(q.parent.resolve(strict=True)==q.parent and parent==parent_id(q.parent.stat()))
+        need(not tail or not present(q))  # releitura do caminho, sem seguir symlink
+        if tail: print('DONE parcial compatível; original preservado, sem confirmação de autoria.')
         print(q, 'ainda presente e idêntico' if q in found else 'ausente agora; autoria do unlink NÃO comprovada')
     print('DONE ausentes:',len(done),'restantes conferidos:',len(found))
     if phase=='absent': need(not found and not pending and done==set(rows))
@@ -958,7 +1068,8 @@ idle8d || exit 1; leasecheck8 || exit 1  # inclusive PAUSE idêntico, se aprovad
 
 - `DONE` e ausência concordantes são retirada registrada; `WILL` terminal e mesmo objeto presente são intenção não confirmada.
 - `WILL` terminal e ausência com mesmo pai no mesmo boot só provam **intenção anterior e ausência atual**, não quem retirou o objeto. Arquivar essa lacuna sem inventar `DONE`.
-- Falta sem `WILL`, reaparição após `DONE`, substituição, log truncado, boot/dono/pin divergente ou histórico inexplicado: parar, sem remoção. Sem log, não presumir ação: exigir **todos** os objetos idênticos ao inventário e conciliação independente da interrupção anterior à mutação.
+- Somente `withdraw8 reconcile` admite uma cauda sem LF: depois de um `WILL` íntegro, os bytes devem ser um prefixo exato do `DONE` esperado (inclusive se faltar apenas o LF), com o mesmo pai e o objeto ausente. Essa linha não conta como `DONE`. Conservar o log original, não completar ou truncar; novo aceite antes de retirar qualquer objeto restante.
+- Falta sem `WILL`, reaparição após `DONE`, substituição, qualquer outra truncagem, boot/dono/pin divergente ou histórico inexplicado: parar, sem remoção. Sem log, não presumir ação: exigir **todos** os objetos idênticos ao inventário e conciliação independente da interrupção anterior à mutação.
 
 Preservar todos os registros. Só com a conclusão e **novo aceite explícito** do fato observado, da lacuna de autoria (se houver) e dos objetos ainda positivos, abrir outro `A`, outro inventário (pode ser vazio) e outro log exclusivo. A nova lista deve ser a projeção **literal** das linhas ainda presentes do plano original autenticado; comparar essas linhas e os recibos de criação com as cópias arquivadas, não substituí-los por `stat`/hash de agora. Recibo alterado, mesmo com pathname idêntico, bloqueia; nunca incluir um caminho ausente para tentar removê-lo de novo. Se já houve todos os `DONE`, não abrir outra tentativa só para repetir reload/provas: verificar `withdraw8 absent`, revalidar as guardas e retomar apenas a conferência faltante.
 
