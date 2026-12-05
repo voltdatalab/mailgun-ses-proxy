@@ -85,7 +85,9 @@ if pairs[0] != expected:
 PY
 
 timer_parado() {
-  local enabled active
+  local enabled active jobs
+  jobs=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --no-legend --no-pager --full && printf '.') || return 1
+  [[ $jobs == . ]] || return 1
   enabled=$(systemctl show nucleo-retention.timer -p UnitFileState --value) || return 1
   active=$(systemctl show nucleo-retention.timer -p ActiveState --value) || return 1
   [[ $enabled == disabled && $active == inactive ]]
@@ -157,9 +159,9 @@ Sem evidência identificável, total ou motivo divergente, parar **antes** do `s
 ## Ordem da onda manual: descoberta → backup único → exclusão → retirada
 
 1. **8A e 8B, após a fase 7:** [instalar a rota e descobrir](install-activation.md#fase-8--onda-manual-com-manifesto-aprovado), sem `nightly`, timer ou DML. `discover` grava o manifesto e **para**. Felippe revisa a lista, as três primeiras campanhas e aprova os bytes pelo SHA-256. Este sim não autoriza backup nem exclusão.
-2. **7B, só depois do SHA aprovado:** sob aprovação própria, [fazer o único backup e restaurá-lo no Mac](install-activation.md#fase-7b--backup-único-pré-ativação-e-prova-de-restauração-no-mac). Antes de descartar a VM, conferir as seis tabelas e B/M/E/N de **todas** as campanhas do manifesto contra o próprio fluxo do dump. Vincular as contagens, o SHA do manifesto e o digest da cifra no recibo privado. Não congelar a ingestão nem exigir identidade byte a byte das campanhas até o `apply`.
-3. **8C, só com novo sim e recibo 7B válido para aquele SHA:** aplicar o mesmo arquivo, no máximo **três tentativas**, uma campanha de cada vez; não redescobrir, repor pulos, iniciar `@nightly` nem habilitar o timer. Contar como limpo apenas o commit com recibo, releitura independente do proxy e `postVerify` do Ghost confirmados.
-4. **8D:** retirar a rota local e comprovar sua ausência. Sem retirada integral **e** três commits limpos, não abrir a fase 9.
+2. **7B, só depois do SHA aprovado:** sob aprovação própria, [fazer o único backup e restaurá-lo no Mac](install-activation.md#fase-7b--backup-único-pré-ativação-e-prova-de-restauração-no-mac). Antes de descartar a VM, conferir as seis tabelas e B/M/E/N de **todas** as campanhas do manifesto contra o próprio fluxo do dump. Vincular as contagens, o SHA do manifesto e o digest da cifra no recibo privado. Antes de abrir a janela DBA e logo antes do dump, conferir a validade restante com orçamento explícito até o despacho; sem margem, não fazer backup e retornar a 8B sob nova aprovação. Não congelar a ingestão nem exigir identidade byte a byte das campanhas até o `apply`.
+3. **8C, só com novo sim e recibo 7B válido para aquele SHA:** o `stage.py` exige que o bilhete e os pins independentes coincidam nos três digests (manifesto, recibo compacto, cifra) e verifica o recibo e o manifesto antes de preparar o worker. Aplicar o mesmo arquivo, no máximo **três tentativas**, uma campanha de cada vez; não redescobrir, repor pulos, iniciar `@nightly` nem habilitar o timer. Contar como limpo apenas o commit com recibo, releitura independente do proxy e `postVerify` do Ghost confirmados.
+4. **8D:** retirar a rota local e comprovar sua ausência. A retirada pode preservar um `PAUSE` identificado após reconciliação; isso não autoriza removê-lo. Sem retirada integral, sem três commits limpos ou com `PAUSE` presente, não abrir a fase 9.
 
 ### O que a política preserva — e o que a exclusão perde
 
@@ -185,9 +187,9 @@ state=/var/lib/nucleo-retention
 prop() { systemctl show "$1" --property="$2" --value; }
 quiet9() {
   local lista jobs
-  # Listagens completas; verificar o status do produtor ANTES de filtrar a coluna UNIT.
-  jobs=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --no-legend --no-pager --full) || return 1
-  awk '$2 ~ /^nucleo-retention/ {bad=1} END {exit bad+0}' <<< "$jobs" || return 1
+  # A sentinela preserva LF em $(...): zero bytes, status zero, nenhum filtro por unidade.
+  jobs=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --no-legend --no-pager --full && printf '.') || return 1
+  [[ $jobs == . ]] || return 1
   lista=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-units --all --plain --no-legend --no-pager --full) || return 1
   awk '$1 ~ /^nucleo-retention.*\.service$/ && $3!="inactive" {bad=1} END {exit bad+0}' <<< "$lista"
 }
@@ -387,7 +389,7 @@ printf 'apply/10; próximo disparo: %s; Persistent=false; sem disparo imediato.\
 
 **Conferência:** registrar o próximo instante UTC, `enabled/active (waiting)`, unidade alvo, ausência de execução imediata e `apply/10` relido. `Persistent=false` significa que um horário perdido com timer parado ou host desligado **não será reposto**: não executar `nightly` manualmente para compensar. Na primeira execução efetivamente agendada, conferir no journal e no tópico os pulos, recibos e pós-verificações; falha ou entrega incerta exige contenção e reconciliação, não novo despacho.
 
-**Pausa/reversão literal, com autorização de contenção:** repetir a preparação comum se necessário. Parar/desabilitar **só o timer**. `PAUSE` impede novos despachos; não desfaz um commit nem mata a transação em voo. Se for observado um job da retenção, serviço não inativo ou falha de inspeção, **não publicar `simulate/10`**, nem continuar a sequência de `stop`/`disable` se o job foi observado. Confirmar separadamente o latch e o estado do timer; não presumir que a contenção funcionou. Aguardar o dono sem matar serviço nem cancelar job, conferir o último escopo no proxy/Ghost e os recibos. Só após reconciliação repetir o bloco com novas provas. O trap da ativação segue sempre o ramo cautelar, sem escrita de pins.
+**Pausa/reversão literal, com autorização de contenção:** repetir a preparação comum se necessário. Parar/desabilitar **só o timer**. `PAUSE` impede novos despachos; não desfaz um commit nem mata a transação em voo. Se for observado qualquer job do systemd, mesmo sem relação com a retenção, serviço não inativo ou falha de inspeção, **não publicar `simulate/10`**, nem continuar a sequência de `stop`/`disable` se o job foi observado. Confirmar separadamente o latch e o estado do timer; não presumir que a contenção funcionou. Aguardar o dono sem matar serviço nem cancelar job, conferir o último escopo no proxy/Ghost e os recibos. Só após reconciliação repetir o bloco com novas provas. O trap da ativação segue sempre o ramo cautelar, sem escrita de pins.
 
 ```bash
 conter9

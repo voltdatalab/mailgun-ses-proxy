@@ -256,8 +256,9 @@ Do namespace real exige SSH autenticado ao N01 com host key já conhecida, seis 
    ```bash
    set -euo pipefail; O=/opt/nucleo-retention/release/ops/retention; U=/etc/systemd/system
    units=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-units --all --plain --no-pager --no-legend --full) || exit 1
-   jobs=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --no-legend --no-pager --full) || exit 1
-   awk '$2 ~ /^nucleo-retention/ {bad=1} END {exit bad+0}' <<< "$jobs" || exit 1
+   # Fila global vazia: não filtrar por nome; a sentinela preserva quebras de linha.
+   jobs=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --no-legend --no-pager --full && printf '.') || exit 1
+   [[ $jobs == . ]] || exit 1
    # Nome, carga, estado e subestado: não desmontar na presença de instância em voo ou falha não reconciliada.
    awk '$1 ~ /^nucleo-retention/ {print $1,$2,$3,$4; if ($3!="inactive") bad=1} END {exit bad+0}' <<< "$units" || exit 1
    [[ $(systemctl is-active nucleo-retention.timer || :) == inactive && $(systemctl is-enabled nucleo-retention.timer || :) == disabled ]]
@@ -297,8 +298,9 @@ Do namespace real exige SSH autenticado ao N01 com host key já conhecida, seis 
    [[ -d $B && ! -L $B && $(stat -c '%u:%g:%a' -- "$B") == 0:0:755 ]] || exit 1
    [[ $(systemctl is-active nucleo-retention.timer || :) == inactive && $(systemctl is-enabled nucleo-retention.timer || :) == disabled ]] || exit 1
    if [[ -e /run/netns/nucleo-retention-proxy || -L /run/netns/nucleo-retention-proxy ]]; then exit 1; fi
-   jobs=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --no-legend --no-pager --full) || exit 1
-   awk '$2 ~ /^nucleo-retention/ {bad=1} END {exit bad+0}' <<< "$jobs" || exit 1
+   # Fila global vazia: não filtrar por nome; a sentinela preserva quebras de linha.
+   jobs=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --no-legend --no-pager --full && printf '.') || exit 1
+   [[ $jobs == . ]] || exit 1
    units=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-units --all --plain --no-pager --no-legend --full) || exit 1
    awk '$1 ~ /^nucleo-retention/ && $3!="inactive" {bad=1} END {exit bad+0}' <<< "$units" || exit 1
    IFS= read -r -p 'Caminho do recibo privado desta tentativa: ' receipt </dev/tty

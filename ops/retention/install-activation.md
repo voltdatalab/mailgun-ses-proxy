@@ -8,7 +8,7 @@
 
 ### 8A — instalar a rota volátil (aprovação própria, sem despacho)
 
-Na release instalada o hook só reconhece três modos. Usamos **`check` apenas como etiqueta interna do lease**, não como comando de aplicação: um controlador local em `/run/systemd/system/nucleo-retention-wave@.service` chama os **mesmos** `prepare/run/clean` da release. Um `ExecStartPre` adicional monta a configuração **daquela invocação** antes de `run`: o único override `zz-wave.conf` é de um worker com ID exato, nunca do template ou do `@check` habitual. O helper original ainda confere a montagem e controla o ciclo de vida do worker. O DNS, `User`, `StateDirectory`, `LoadCredential`, namespace e hardening vêm do worker da fase 5. Um restart não reutiliza a autorização de execução. Nenhuma unidade tem `[Install]` novo e não se cria dependência de boot.
+Na release instalada o hook só reconhece três modos. Usamos **`check` apenas como etiqueta interna do lease**, não como comando de aplicação: um controlador local em `/run/systemd/system/nucleo-retention-wave@.service` chama os **mesmos** `prepare/run/clean` da release. A ordem no controlador é **autorizar e consumir o bilhete → `prepare check` da release → conferir de novo a autorização e o lease atual, montar a configuração → `run check`**. A primeira guarda não exige um lease ainda inexistente; a segunda não escreve overrides sem o `ready` do ID exato. A configuração vale só para **aquela invocação**: o único override `zz-wave.conf` é de um worker com ID exato, nunca do template ou do `@check` habitual. O helper original ainda confere a montagem e controla o ciclo de vida do worker. O DNS, `User`, `StateDirectory`, `LoadCredential`, namespace e hardening vêm do worker da fase 5. Um restart não reutiliza a autorização de execução. Nenhuma unidade tem `[Install]` novo e não se cria dependência de boot.
 
 **Bash root na janela de administração** (não é a shell de execução da CLI). `RELEASE_SHA` e `N02_HOST` são pins independentes, não valores descobertos no alvo. `W` é privado de root; `P` aponta para a unidade volátil; usar Bash sem xtrace. Registrar caminhos, identidades e hashes **fora de `/run`**, no registro privado da mudança, inclusive nos pontos intermediários. Em reboot ou troca da tarefa/release não retomar a onda por suposição.
 
@@ -23,8 +23,8 @@ quiet8() {
   local v j a
   v=$(prop nucleo-retention.timer UnitFileState) || return 1; [[ $v == disabled ]] || return 1
   v=$(prop nucleo-retention.timer ActiveState) || return 1; [[ $v == inactive ]] || return 1
-  j=$(systemctl list-jobs --full --no-legend --no-pager) || return 1
-  awk '$2 ~ /^nucleo-retention/ {bad=1} END{exit bad+0}' <<< "$j" || return 1
+  j=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --no-legend --no-pager --full && printf '.') || return 1
+  [[ $j == . ]] || return 1
   a=$(systemctl list-units --all --full --plain --no-legend --no-pager) || return 1
   awk '$1 ~ /^nucleo-retention.*\.service$/ && $3!="inactive" {bad=1} END{exit bad+0}' <<< "$a" || return 1
   for v in "$S/PAUSE" "$S/RUNNING" "$S/BATCH" /run/netns/nucleo-retention-proxy; do
@@ -61,7 +61,8 @@ mkdir -m 0700 -- "$W"; log8 "$W"
 set -C
 cat >"$W/stage.py" <<'PY'
 # Executado por python3 -I, só no ExecStartPre root do controlador manual.
-import hashlib, os, re, stat, subprocess, sys
+import hashlib, json, os, pwd, re, stat, subprocess, sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 w=Path('/run/nucleo-retention-wave'); u=Path('/run/systemd/system'); e=Path('/etc/systemd/system'); o=Path('/opt/nucleo-retention/release/ops/retention')
 state=Path('/var/lib/nucleo-retention'); file=state/'manifests/onda-manual.json'
@@ -78,34 +79,72 @@ def record(p):
     st=p.lstat(); d=stat.S_ISDIR(st.st_mode); need(d or (stat.S_ISREG(st.st_mode) and st.st_nlink==1))
     meta=f'{st.st_dev}:{st.st_ino}:{st.st_uid}:{st.st_gid}:{stat.S_IMODE(st.st_mode):o}'
     print('OWN8',p,'d' if d else 'f',meta,'-' if d else hashlib.sha256(p.read_bytes()).hexdigest(),sep='\t',flush=True)
-mode,=sys.argv[1:]; iid=os.environ['INVOCATION_ID']; need(os.geteuid()==0 and mode in ('discover','apply') and re.fullmatch('[a-f0-9]{32}',iid))
-need(w.resolve(strict=True)==w and w.stat().st_uid==0 and stat.S_IMODE(w.stat().st_mode)==0o700)
+def private_bytes(p,uid=0,gid=0):
+    with os.fdopen(os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
+        s=os.fstat(f.fileno()); need(stat.S_ISREG(s.st_mode) and s.st_nlink==1 and (s.st_uid,s.st_gid)==(uid,gid))
+        need(stat.S_IMODE(s.st_mode)==0o600 and 0<s.st_size<=1048576)
+        b=f.read(s.st_size+1); end=p.lstat()
+        need(len(b)==s.st_size and os.path.samestat(s,end) and s.st_ctime_ns==end.st_ctime_ns)
+        return b
+def directory8(p,uid,gid):
+    s=p.lstat(); need(p.resolve(strict=True)==p and stat.S_ISDIR(s.st_mode) and
+                      (s.st_uid,s.st_gid,stat.S_IMODE(s.st_mode))==(uid,gid,0o700))
+def unique(pairs):
+    obj=dict(pairs); need(len(obj)==len(pairs)); return obj
+def apply_evidence(ticket,pins,raw,manifest):
+    # Formato fechado: manifesto SP recibo SP cifra LF; nem o formato antigo nem campos extras.
+    h='[0-9a-f]{64}'; match=re.fullmatch(fr'({h}) ({h}) ({h})\n',ticket.decode('ascii'))
+    need(match and ticket==pins); approved,receipt,cipher=match.groups()
+    need(hashlib.sha256(manifest).hexdigest()==approved and hashlib.sha256(raw).hexdigest()==receipt)
+    need(raw.endswith(b'\n') and raw.count(b'\n')==1 and b'\r' not in raw)
+    r=json.loads(raw.decode('utf-8'),object_pairs_hook=unique); m=json.loads(manifest.decode('utf-8'),object_pairs_hook=unique)
+    need(type(r) is dict and set(r)=={'fase','restaurado','manifesto','cifrado','utc','campanhas'})
+    need(r['fase']=='7B' and r['restaurado'] is True and r['manifesto']==approved and r['cifrado']==cipher)
+    need(re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z',r['utc']))
+    restored=datetime.strptime(r['utc'],'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+    created=datetime.strptime(m['createdAtUtc'],'%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc)
+    now=datetime.now(timezone.utc); need(created.replace(microsecond=0)<=restored<=now and created<=now<created+timedelta(days=1))
+    need(type(m['campaigns']) is list and type(r['campanhas']) is list and len(r['campanhas'])==len(m['campaigns'])>=3)
+    ids=[c['campaignSha256'] for c in m['campaigns']]; need(all(re.fullmatch(h,x) for x in ids) and len(ids)==len(set(ids)))
+    for row,expected in zip(r['campanhas'],ids):
+        need(type(row) is dict and set(row)=={'sha','bmen'} and row['sha']==expected)
+        counts=row['bmen']; need(type(counts) is list and len(counts)==4 and all(type(n) is int and n>=0 for n in counts) and counts[0]>0)
+    return approved
+step,mode=sys.argv[1:]; iid=os.environ['INVOCATION_ID']; need(os.geteuid()==0 and step in ('authorize','stage') and mode in ('discover','apply') and re.fullmatch('[a-f0-9]{32}',iid))
+directory8(w,0,0)
 need(val('nucleo-retention.timer','UnitFileState')=='disabled' and val('nucleo-retention.timer','ActiveState')=='inactive')
 need(all(not os.path.lexists(state/k) for k in ('PAUSE','RUNNING','BATCH')))
 worker='nucleo-retention-worker@'+iid+'-check.service'; template='nucleo-retention-worker@.service'
-lease=Path('/run/netns/.nucleo-retention-state')/(iid+'-check'); need((lease/'ready').is_file())
+ticket=w/(mode+'.permit'); consumed=w/(mode+'.used'); invocation=w/(mode+'.invocation'); identity=(iid+'\n').encode()
+if step=='authorize':
+    # Tomar uma vez, antes de prepare; nem um erro reemite o bilhete. Conservá-lo para 8D.
+    original=private_bytes(ticket); os.link(ticket,consumed,follow_symlinks=False); ticket.unlink()
+    need(private_bytes(consumed)==original); record(consumed)
+else:
+    need(not os.path.lexists(ticket) and private_bytes(invocation)==identity)
+    lease=Path('/run/netns/.nucleo-retention-state')/(iid+'-check'); need((lease/'ready').is_file())
+permit=private_bytes(consumed); extra=''; guard=''
+if mode=='discover':
+    need(permit==b'discover\n' and not os.path.lexists(file))
+else:
+    owner=pwd.getpwnam('nuclia'); sealed=w/'sealed'; directory8(sealed,owner.pw_uid,owner.pw_gid)
+    try:
+        approved=apply_evidence(permit,private_bytes(w/'apply.pins'),private_bytes(w/'coverage.json'),
+                                private_bytes(sealed/file.name,owner.pw_uid,owner.pw_gid))
+    except (ValueError,TypeError,KeyError,OverflowError): need(False)
+    extra='BindReadOnlyPaths='+str(sealed)+':'+str(file.parent)+'\n'
+    guard='test "$$(/usr/bin/findmnt -rn -M '+str(file.parent)+' -o VFS-OPTIONS | /usr/bin/cut -d, -f1)" = ro; test "$$(/usr/bin/sha256sum '+str(file)+')" = "'+approved+'  '+str(file)+'"; '
+if step=='authorize':
+    create(invocation,identity,0o600); record(invocation); sys.exit(0)
 base=e/template; dns=e/(template+'.d')/'dns.conf'
 need(base.read_bytes()==(o/template).read_bytes() and headers(worker)==[str(base),str(dns)])
 need(dns.read_text()=='[Unit]\nAssertFileNotEmpty=/etc/resolv.conf\n\n[Service]\nBindReadOnlyPaths=/etc/nucleo-retention/resolv.conf:/etc/resolv.conf\n')
 need(Path('/etc/nucleo-retention/resolv.conf').read_bytes()==b'nameserver 127.0.0.11\n')
-# Consumir um bilhete root exclusivo; mesmo outro start com outro ID não pode reutilizá-lo.
-ticket=w/(mode+'.permit'); consumed=w/(mode+'.used'); need(not os.path.lexists(consumed))
-os.link(ticket,consumed,follow_symlinks=False); ticket.unlink(); st=consumed.lstat()
-need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1)
-record(consumed)
-permit=consumed.read_text('ascii').strip(); extra=''; guard=''
-if mode=='discover':
-    need(permit=='discover' and not os.path.lexists(file))
-else:
-    need(re.fullmatch('[0-9a-f]{64}',permit) and hashlib.sha256((w/'sealed'/file.name).read_bytes()).hexdigest()==permit)
-    # Laudo de Felippe prende bytes, não um pathname gravável pelo usuário do serviço.
-    extra='BindReadOnlyPaths='+str(w/'sealed')+':'+str(file.parent)+'\n'
-    guard='test "$$(/usr/bin/findmnt -rn -M '+str(file.parent)+' -o VFS-OPTIONS | /usr/bin/cut -d, -f1)" = ro; test "$$(/usr/bin/sha256sum '+str(file)+')" = "'+permit+'  '+str(file)+'"; '
+
 frag=('[Service]\n'+extra+'ExecStart=\nExecStart=/bin/sh -euc \'test /proc/self/ns/net -ef /run/netns/nucleo-retention-proxy; '
       +'export AWS_SHARED_CREDENTIALS_FILE="$${CREDENTIALS_DIRECTORY:?}/aws-credentials" RETENTION_LIMIT=3; '
       +guard+'exec /opt/nucleo-retention/bin/node /opt/nucleo-retention/release/scripts/retention-routine.mjs '+mode+' '+str(file)+"'\n").encode()
-folder=u/(worker+'.d'); f=folder/'zz-wave.conf'; create(w/(mode+'.invocation'),(iid+'\n').encode(),0o600)
-record(w/(mode+'.invocation')); create(w/(mode+'.expected'),frag,0o600); record(w/(mode+'.expected'))
+folder=u/(worker+'.d'); f=folder/'zz-wave.conf'; create(w/(mode+'.expected'),frag,0o600); record(w/(mode+'.expected'))
 folder.mkdir(mode=0o755); folder.chmod(0o755); record(folder)
 create(f,frag,0o644); record(f)
 subprocess.run(['/usr/bin/systemd-analyze','verify',worker],check=True)
@@ -121,8 +160,9 @@ p,out=map(pathlib.Path,sys.argv[1:]); t=p.read_bytes()
 for action in (b'prepare',b'run',b'clean'):
     old=b'nucleo-retention-netns.py '+action+b' %i'; assert t.count(old)==1
     t=t.replace(old,b'nucleo-retention-netns.py '+action+b' check')
-mark=b'ExecStart=+'; assert t.count(mark)==1
-t=t.replace(mark,b'ExecStartPre=+/usr/bin/python3 -I /run/nucleo-retention-wave/stage.py %i\n'+mark)
+hook=b'ExecStartPre=+/usr/bin/python3 -I /run/nucleo-retention-wave/stage.py '
+for mark,step in ((b'ExecStartPre=+',b'authorize'),(b'ExecStart=+',b'stage')):
+    assert t.count(mark)==1; t=t.replace(mark,hook+step+b' %i\n'+mark)
 with out.open('xb') as f: f.write(t)
 PY
 log8 "$W/controller.expected"
@@ -211,9 +251,7 @@ Felippe revisa o arquivo completo, os pins, a validade de 24 h e as três primei
 
 ### 7B.1 — Autorizar a rota e preparar o destino
 
-- **DBA no N02:** obter os pins independentes de [DBA §§1–3](install-database.md), incluindo versão/fornecedor exatos, serviço, tarefa, imagem e digest. Manter rollout, DDL das seis tabelas e rota estáveis **só durante o dump**; a ingestão e o DML normal continuam. Não manter janela DBA nem congelamento até o `apply`. Confirmar saúde, orçamento de leitura/undo, janela máxima e critério de interrupção com o DBA. Não instalar nada. Não usar a conta limitada de retenção nem a credencial do proxy.
-- **Autorização nova da rota da fase 3:** `ROUTE=option_file`, `ADMIN_SOURCE=temporary`, socket da tarefa fixada, principal `root@localhost`. Repetir **somente** os pins, ensaio, `open_window`, transmissão única pelo FIFO, `load_once`, conferências de opção/cliente e a guarda de identidade de §§1–3; **não** executar `require_absent`, provisionamento, DDL, testes de login da conta nova ou rollback da fase 3. No pedido incluir o hash de `cleanup.sh`, ensaio vazio, unidade transitória **apenas de limpeza**, prazos UTC, margem, controle exclusivo e risco residual do tmpfs/swap da credencial. Sem novo sim, sem ensaio bem-sucedido ou sem tempo para terminar antes do corte: parar. Nada de reaproveitar arquivo, FIFO, caminho de janela ou autorização antigos.
-- **Felippe, no Mac:** usar o comando privado aprovado da fase 3: exportador do cofre → stdin de SSH pinado `-T` → `sudo -n` → FIFO **já existente** (sem criação no destino). Não copiar o option file para o Mac/N02 em disco nem revelar senha root em argv, ambiente, clipboard, prompt, histórico, transcript ou log. A única cópia operacional é `admin.cnf` da janela no tmpfs verificado. O DBA mantém aberta a sessão dona do trap e transmite **somente metadados não secretos** da janela para os blocos abaixo. A transmissão do cofre não é o canal do dump.
+**Primeiro o Mac; DBA ainda fechado.** Não executar `open_window`, carregar credencial nem armar a limpeza DBA durante os preparativos abaixo. A liberação de abertura depende da primeira prova de prazo ao final de 7B.1.
 - **Mac de Felippe e UTM:** fixar, por canal independente, a chave de host SSH do N02, a identidade SSH designada e o destinatário público **age X25519** (`age1…`). Reservar custódia da identidade correspondente fora do diretório do backup e meio privado de desbloqueio para a VM. Verificar a chave na VM antes de acessar o N02 (bloco abaixo). Preparar VM UTM Linux descartável no Mac, sem placa de rede, VPN, Docker remoto, integração de clipboard, snapshot/suspensão, sincronização ou backup do hipervisor. Imagem Oracle MySQL da **mesma versão completa e distribuição**, cliente e ferramentas aprovados já disponíveis offline. Só um compartilhamento **somente leitura**, limitado ao diretório novo desta tentativa, e a identidade por meio separado protegido e somente leitura. Nunca expor o HOME/cofre nem entregar a chave ao N02.
 - **Sem spool:** código de shell e contadores não são o payload. Nos dois hosts, confirmar pipes em memória, sem core dump, swap de buffers de payload em disco, gravação de sessão, sudo I/O logging, tracers, captura de stdout/stderr pelo SSH/Docker/API ou logs com linhas/valores. `2>/dev/null` não desativa coletores externos. Na VM, datadir, tmpdir, redo/undo e todos os temporários da restauração em RAM sem swap, sem binlog, logs de consultas, auditoria, captura de console, core ou gravação de memória da VM. O único arquivo persistente que recebe o conteúdo é o **já cifrado** no Mac. Sem como garantir, **parar**, não mudar a produção para fazer passar.
 
@@ -252,6 +290,44 @@ set +x; set -euo pipefail; set +o history; unset HISTFILE; umask 077; ulimit -c 
 : "${IDENTITY:?meio protegido fora do compartilhamento}" "${RECIPIENT:?pin independente}"
 [[ $(age-keygen -y "$IDENTITY" 2>/dev/null) == "$RECIPIENT" ]]
 ```
+
+**Mac — margem de validade do manifesto.** Trabalhar com relógios UTC sincronizados e conferir a referência de tempo independente da janela; sem confiança na hora, parar. Registrar em segundos limites superiores realistas para: `PREP7_SEC` (liberação da janela, ensaio, estimativa e preparativos), `DUMP7_SEC` (extração, compressão, cifra e fechamento DBA), `RESTORE7_SEC` (importação, conferências e baixa da VM), `ACEITE7_SEC` (revisão e aceite de Felippe) e `DESPACHO7_SEC` (aprovação 8C, bilhete e entrada do worker em `apply`). Incluir a disponibilidade dos operadores. Além desses limites reservar **no mínimo 900 s de folga** (`FOLGA7_SEC`; aumentar se necessário). Sem orçamento confiável ou se a soma não couber estritamente nas 24 h, não iniciar o backup. Não reduzir os valores para fazer a guarda passar.
+
+```bash
+: "${PREP7_SEC:?}" "${DUMP7_SEC:?}" "${RESTORE7_SEC:?}" "${ACEITE7_SEC:?}" "${DESPACHO7_SEC:?}"
+FOLGA7_SEC=${FOLGA7_SEC:-900}
+readonly PREP7_SEC DUMP7_SEC RESTORE7_SEC ACEITE7_SEC DESPACHO7_SEC FOLGA7_SEC MANIFEST_SHA
+prazo7b() {
+  python3 -I - "$RUN/manifesto.json" "$MANIFEST_SHA" "$1" "$PREP7_SEC" "$DUMP7_SEC" "$RESTORE7_SEC" "$ACEITE7_SEC" "$DESPACHO7_SEC" "$FOLGA7_SEC" <<'PY'
+import hashlib,json,re,sys
+from datetime import datetime,timedelta,timezone
+from pathlib import Path
+path,pin,etapa,*orcamentos=sys.argv[1:]
+def exigir(ok):
+    if not ok: raise SystemExit('7B bloqueada: SHA, horário ou margem insuficiente; não abrir/iniciar dump.')
+b=Path(path).read_bytes(); exigir(re.fullmatch('[0-9a-f]{64}',pin) and hashlib.sha256(b).hexdigest()==pin)
+t=json.loads(b)['createdAtUtc']; exigir(isinstance(t,str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z',t))
+criado=datetime.strptime(t,'%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc)
+exigir(etapa in ('abrir','dump') and len(orcamentos)==6 and all(re.fullmatch('[1-9][0-9]{0,4}',v) for v in orcamentos))
+prep,dump,restauro,aceite,despacho,folga=map(int,orcamentos); exigir(folga>=900)
+reserva=sum((prep if etapa=='abrir' else 0,dump,restauro,aceite,despacho,folga))
+agora=datetime.now(timezone.utc); vence=criado+timedelta(days=1)
+exigir(criado<=agora and agora+timedelta(seconds=reserva)<vence)
+print(f'7B {etapa}: UTC={agora.isoformat()} vence={vence.isoformat()} reserva_s={reserva}',file=sys.stderr)
+if etapa=='dump': print(int((vence-timedelta(seconds=reserva)).timestamp()))  # limite exclusivo UTC, arredondado para baixo
+PY
+}
+# Ponto de decisão 1, imediatamente antes de liberar o DBA para abrir a janela.
+prazo7b abrir || exit 1
+```
+
+**Só após esse OK, abrir a janela com aprovação própria.** Registrar em privado os orçamentos, a saída e o SHA conferido. Se a abertura não for imediata, repetir `prazo7b abrir` antes de `open_window`. Na segunda guarda (`prazo7b dump`), só a preparação já concluída sai do orçamento; preservar a mesma folga, o tempo do dump, da restauração, do aceite e do despacho.
+
+- **DBA no N02:** obter os pins independentes de [DBA §§1–3](install-database.md), incluindo versão/fornecedor exatos, serviço, tarefa, imagem e digest. Manter rollout, DDL das seis tabelas e rota estáveis **só durante o dump**; a ingestão e o DML normal continuam. Não manter janela DBA nem congelamento até o `apply`. Confirmar saúde, orçamento de leitura/undo, janela máxima e critério de interrupção com o DBA. Não instalar nada. Não usar a conta limitada de retenção nem a credencial do proxy.
+- **Autorização nova da rota da fase 3:** `ROUTE=option_file`, `ADMIN_SOURCE=temporary`, socket da tarefa fixada, principal `root@localhost`. Repetir **somente** os pins, ensaio, `open_window`, transmissão única pelo FIFO, `load_once`, conferências de opção/cliente e a guarda de identidade de §§1–3; **não** executar `require_absent`, provisionamento, DDL, testes de login da conta nova ou rollback da fase 3. No pedido incluir o hash de `cleanup.sh`, ensaio vazio, unidade transitória **apenas de limpeza**, prazos UTC, margem, controle exclusivo e risco residual do tmpfs/swap da credencial. Sem novo sim, sem ensaio bem-sucedido ou sem tempo para terminar antes do corte: parar. Nada de reaproveitar arquivo, FIFO, caminho de janela ou autorização antigos.
+- **Felippe, no Mac:** usar o comando privado aprovado da fase 3: exportador do cofre → stdin de SSH pinado `-T` → `sudo -n` → FIFO **já existente** (sem criação no destino). Não copiar o option file para o Mac/N02 em disco nem revelar senha root em argv, ambiente, clipboard, prompt, histórico, transcript ou log. A única cópia operacional é `admin.cnf` da janela no tmpfs verificado. O DBA mantém aberta a sessão dona do trap e transmite **somente metadados não secretos** da janela para os blocos abaixo. A transmissão do cofre não é o canal do dump.
+
+**Sem margem em qualquer uma das guardas:** não invocar `remote dump`. O corte UTC calculado pelo Mac também é conferido imediatamente antes de `mysqldump`, para que a negociação SSH não consuma a margem em silêncio. Se o lado remoto recusar por prazo, a cifra parcial do pipeline não é backup: não promover; confirmar que o cliente não foi executado e conciliar a tentativa. Se já abriu a janela, o DBA encerra por `admin_finish` e confere a limpeza de §2. Voltar à descoberta (8B), não atualizar `createdAtUtc`, não usar o SHA antigo nem aproveitar bilhete ou recibo. A rota usa nome fixo: encerrar a tentativa por 8D e preservar o manifesto antigo e seu registro; antes de nova 8A/8B, exigir que Felippe aprove o arquivamento privado do original com SHA conferido, sem sobrescrita, e a liberação do nome. Não apagar nem renomear por conta própria. Novo `discover`, nova revisão e aprovação do novo SHA; só então reconsiderar **o único** dump. Se um dump já começou, esta regra não autoriza repetir a cópia: reconciliar a tentativa e parar.
 
 ### 7B.2 — Vincular as leituras à janela e dimensionar
 
@@ -303,7 +379,10 @@ expected=$(printf '%s\n' "${t[@]}" | sort); actual=$(printf '%s\n' "$rows" | cut
 case $mode in
   estimate) printf '%s\n' "$rows" ;;
   dump) # Cliente distinto de q: mesmos pins, socket, option_file e CID; guardas antes e depois.
-    left=$(( CORTE - $(date -u +%s) - 5 )); (( left > 0 ))
+    # O trânsito SSH e as guardas remotas também gastam prazo. Conferir antes de lançar o cliente.
+    [[ $DUMP_BEFORE =~ ^[1-9][0-9]{0,9}$ && $DUMP7_SEC =~ ^[1-9][0-9]{0,4}$ ]]
+    t0=$(date -u +%s); (( t0 < DUMP_BEFORE )) || exit 78
+    left=$(( CORTE - t0 - 5 )); (( left > 0 )); if (( left > DUMP7_SEC )); then left=$DUMP7_SEC; fi
     /usr/bin/timeout --kill-after=2s "${left}s" "${X[@]}" "$DUMP_BIN" "${opts[@]}" \
       --single-transaction --quick --skip-lock-tables --no-tablespaces --set-gtid-purged=OFF \
       --column-statistics=0 --hex-blob --default-character-set=utf8mb4 --quote-names \
@@ -320,6 +399,7 @@ remote() {
     for k in NODE SID SERVICE TASK IMAGE IMAGE_ID REPO_DIGEST CID W CORTE FILE_ID MYSQL_BIN DUMP_BIN SOCK SCHEMA UUID MYSQL_VERSION MYSQL_VENDOR ADMIN_PLUGIN; do
       printf '%s=%q\n' "$k" "${!k}"
     done
+    if [[ $1 == dump ]]; then printf 'DUMP_BEFORE=%q\nDUMP7_SEC=%q\n' "${DUMP_BEFORE:?}" "${DUMP7_SEC:?}"; fi
     printf '%s\n' "$REMOTE"
   } | "${SSH[@]}" "$N02" 'sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/bash --noprofile --norc -s' 2>/dev/null
 }
@@ -449,6 +529,8 @@ with open(p,"xb") as f:
  f.flush(); os.fsync(f.fileno())'
 START=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 set -C
+# Ponto de decisão 2: nenhuma leitura de payload, criação de .partial ou pipeline antes deste OK.
+DUMP_BEFORE=$(prazo7b dump) || { printf 'Sem dump: pedir fechamento DBA, confirmar limpeza e voltar a 8B.\n' >&2; exit 1; }
 set +e
 remote dump | python3 -I -c "$COUNT_FILTER" "$RUN/manifesto.json" "$MANIFEST_SHA" "${TABLES[@]}" 5>"$RUN/campanhas-dump.tsv" 3>"$RUN/snapshot-counts.tsv" 4>"$RUN/progresso.tsv" 2>/dev/null |
   gzip -c 2>/dev/null | age -r "$RECIPIENT" 2>/dev/null | python3 -I -c "$CIPHER_SINK" "$PART" "$CIPHER_MAX" 2>/dev/null
@@ -554,15 +636,36 @@ printf 'SHA-256 do recibo compacto 7B: %s\n' "$rec"
 
 ### 8C — aplicar só os bytes aprovados e conferir três resultados
 
-**Novo sim de Felippe** especificando o SHA que ele revisou, o aceite 7B, três tentativas e uma única execução. Receber do Mac por canal privado a linha JSON exata do recibo (somente metadados); `RECEIPT_SHA` e `CIPHER_SHA` vêm do registro independente aceito por Felippe. Se faltar uma evidência ou a validade de 24 h tiver expirado, não criar o bilhete. Ler o SHA do registro independente, não de uma substituição de comando no arquivo local. `pins.env` permanece `simulate/10`; o override fixa `RETENTION_LIMIT=3` **no processo**, depois de carregar `EnvironmentFile`. Somente a ação posicional `apply` dessa unidade autoriza DML; nenhum `nightly` (nem em modo simulate) despacha a onda.
+**Novo sim privado de Felippe para três tentativas, uma execução.** O bilhete desse sim contém, nesta ordem, **SHA-256 do manifesto aprovado, SHA-256 dos bytes do recibo compacto 7B, digest SHA-256 da cifra**. A referência `apply.pins` vem do registro de aceite **separado, privado e autenticado** de Felippe (8B/7B); nunca do bilhete, do JSON ou de hashes calculados localmente. Do Mac vem apenas a linha JSON exata de 7B, incluindo o LF, para `coverage.json`: não reserializar; não transferir cifra, chave, credenciais nem dump. Ambos ficam fora do bind do worker. Sem essas três fontes ou fora da validade de 24 h, não criar o bilhete. `pins.env` permanece `simulate/10`; o override fixa `RETENTION_LIMIT=3` **no processo**, depois de carregar `EnvironmentFile`. Somente a ação posicional `apply` dessa unidade autoriza DML; nenhum `nightly` despacha a onda.
 
 ```bash
 quiet8 || exit 1
-IFS= read -rp 'SHA-256 do manifesto aprovado por Felippe: ' approved </dev/tty
-[[ $approved =~ ^[0-9a-f]{64}$ ]] || exit 1
+[[ $W == /run/nucleo-retention-wave && $sealed == "$W/sealed/onda-manual.json" ]] || exit 1
+# Fixar o dev:ino de W pelo OWN8 original, não adotar outro diretório com o mesmo nome.
+wmeta=$(awk -F '\t' -v p="$W" '$1=="OWN8" && $2==p && $3=="d" {print $4}' "$R/objects.tsv")
+[[ $wmeta =~ ^[0-9]+:[0-9]+:0:0:700$ && $wmeta == "$(stat -c '%d:%i:%u:%g:%a' -- "$W")" ]] || exit 1
+put8() {
+  python3 -I -c '
+import os,stat,sys
+w,name,meta=sys.argv[1:]; assert os.geteuid()==0 and name in ("apply.pins","coverage.json","apply.permit")
+d=os.open(w,os.O_DIRECTORY|os.O_NOFOLLOW); s=os.fstat(d)
+assert os.path.realpath(w)==w and f"{s.st_dev}:{s.st_ino}:{s.st_uid}:{s.st_gid}:{stat.S_IMODE(s.st_mode):o}"==meta
+b=sys.stdin.buffer.read(1048577); assert 0<len(b)<=1048576
+with os.fdopen(os.open(name,os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_WRONLY,0o600,dir_fd=d),"wb") as f:
+    f.write(b); f.flush(); os.fsync(f.fileno()); s=os.fstat(f.fileno())
+    assert stat.S_ISREG(s.st_mode) and (s.st_uid,s.st_gid,stat.S_IMODE(s.st_mode),s.st_nlink,s.st_size)==(0,0,0o600,1,len(b))
+    assert os.path.samestat(s,os.stat(name,dir_fd=d,follow_symlinks=False))
+os.fsync(d); os.close(d)' "$W" "$1" "$wmeta"
+}
+triple='^([0-9a-f]{64}) ([0-9a-f]{64}) ([0-9a-f]{64})$'
+IFS= read -rs -p 'Do registro de aceite 8B/7B: manifesto recibo cifra: ' pins </dev/tty
+[[ $pins =~ $triple ]] || exit 1
+approved=${BASH_REMATCH[1]}; RECEIPT_SHA=${BASH_REMATCH[2]}; CIPHER_SHA=${BASH_REMATCH[3]}
+IFS= read -rs -p 'Do novo sim 8C: manifesto recibo cifra: ' ticket </dev/tty
+[[ $ticket == "$pins" ]] || exit 1
 sum=$(sha256sum -- "$sealed"); [[ ${sum%% *} == "$approved" ]] || exit 1
 sum=$(runuser -u nuclia -- sha256sum -- "$M"); [[ ${sum%% *} == "$approved" ]] || exit 1
-[[ ${RECEIPT_SHA:?} =~ ^[0-9a-f]{64}$ && ${CIPHER_SHA:?} =~ ^[0-9a-f]{64}$ ]] || exit 1
+
 IFS= read -rs -p 'Recibo compacto privado 7B (uma linha): ' proof </dev/tty
 sum=$(printf '%s\n' "$proof" | sha256sum); [[ ${sum%% *} == "$RECEIPT_SHA" ]] || exit 1
 printf '%s\n' "$proof" | jq -se --slurpfile m "$sealed" --arg h "$approved" --arg c "$CIPHER_SHA" '
@@ -573,9 +676,12 @@ printf '%s\n' "$proof" | jq -se --slurpfile m "$sealed" --arg h "$approved" --ar
 # Validade: a release também a verifica; não despachar manifesto vencido nem atualizar createdAtUtc.
 created=$(jq -er '.createdAtUtc' "$sealed"); start=$(date -u -d "$created" +%s); now=$(date -u +%s)
 (( start <= now && now-start < 86400 )) || exit 1
-unset proof
-( umask 077; set -C; printf '%s\n' "$approved" >"$W/apply.permit" )
+printf '%s\n' "$pins" | put8 apply.pins; log8 "$W/apply.pins"
+printf '%s\n' "$proof" | put8 coverage.json; log8 "$W/coverage.json"
+# Publicar o bilhete por último, sem substituição. Em parcial ou erro, parar para 8D.
+printf '%s\n' "$ticket" | put8 apply.permit
 log8 "$W/apply.permit"
+unset proof pins ticket
 wave_start apply || { printf 'PARAR e reconciliar; não reenviar nem rearmar.\n' >&2; exit 1; }
 jq -Rsec --slurpfile m "$sealed" '
   split("\n")|map(fromjson?|objects|select(.mode=="apply"))|select(length==1)|.[0] as $s |
@@ -583,6 +689,8 @@ jq -Rsec --slurpfile m "$sealed" '
   [range(3) as $i | $s.receipts[$i] as $r | $m[0].campaigns[$i] as $c |
      ($r.state=="committed_proxy_verified_ghost_pending" and $r.ghostVerified==true and $r.campaignSha256==$c.campaignSha256 and $r.counts==$c.counts)] | all' "$W/apply.journal" >/dev/null
 ```
+
+**Critério de recusa antes de qualquer override:** bilhete antigo de um SHA, pin ausente/divergente, bytes do manifesto ou recibo alterados, fase/restauração/digest da cifra incorretos, campanha omitida, repetida ou fora de ordem (inclusive além das três), B/M/E/N sem quatro inteiros não negativos ou B zero. Os números são os da cópia restaurada, não uma promessa de igualdade com a descoberta anterior. Mesmo com um bilhete cujos hashes foram recalculados, prevalece o registro independente. Nada disso depende de o operador ter executado as checagens de shell; `stage.py` relê as evidências antes de `prepare` e antes de criar a configuração do worker.
 
 Conferir a entrega do relatório da **mesma invocação** no tópico e o journal privado; confrontar os três resultados com o manifesto e o recibo do backup. O nome do recibo `...ghost_pending` sozinho não fecha: a mesma entrada deve trazer `ghostVerified=true`. Um pulo consome tentativa; não completar três com uma quarta campanha. Em `halted`, `locked`, `PAUSE`, commit incerto, leitura do proxy inconclusiva, `ghost_readback_failed`, relatório faltante ou limpeza incerta: manter o timer parado; identificar dono/escopo via recibos e releitura independente de proxy e Ghost; **não rearmar**, não apagar `RUNNING/BATCH`, não repetir `apply`. Não usar o nome do manifesto ou `Result=success` sozinho como prova de commit.
 
@@ -597,11 +705,26 @@ Conferir a entrega do relatório da **mesma invocação** no tópico e o journal
 | Manifesto/aprovação de `apply` expirou ou `apply` foi interrompido | Expiração não distingue “nunca despachado” de “despachado”. Conferir solicitação, consumo e journal pelos IDs; preservar o laudo de backup. Bilhete não consumido: revogar como acima. Consumido não prova execução da CLI nem commit. Se houve despacho, reconciliar **cada tentativa** com os recibos e releituras independentes proxy/Ghost antes de autorizar retirada. Se o estado de uma tentativa ou o fim do processo é incerto: preservar a cena, não renovar bilhete, não completar a onda. |
 | Onda concluída | Arquivar prova das duas invocações, do manifesto aprovado, do backup e dos resultados/entrega de 8C; retirar ambos os conjuntos individuais, sem tocar no template nem no DNS da fase 5. |
 
-**Preparar o recibo de retirada, antes do primeiro `unlink`.** Voltar ao **mesmo** host, boot, release e registro `R` de 8A; não escolher o diretório mais recente. Após perda de sessão, redefinir apenas as variáveis de caminho e as funções `prop`/`quiet8` de 8A; não repetir a instalação. Conferir `/root` e `R` reais não delegados, `R` de root `0700`, arquivos privados; revalidar o pin da release e os ancestrais protegidos de `W` e `P`. Conferir a tabela de montagens: nenhum objeto a retirar é ponto de montagem nem persiste um bind da selagem em namespace de processo. Não desmontar para fazer a guarda passar. Após reboot, não atribuir objetos novos a inodes do boot anterior; documentar a perda dos voláteis e reconciliar separadamente. Ausência após reboot não prova não despacho.
+**Preparar o recibo de retirada, antes do primeiro `unlink`.** Voltar ao **mesmo** host, boot, release e registro `R` de 8A; não escolher o diretório mais recente. Após perda de sessão, redefinir apenas as variáveis de caminho e a função `prop` de 8A; usar as guardas próprias de 8D e não repetir a instalação. Conferir `/root` e `R` reais não delegados, `R` de root `0700`, arquivos privados; revalidar o pin da release e os ancestrais protegidos de `W` e `P`. Conferir a tabela de montagens: nenhum objeto a retirar é ponto de montagem nem persiste um bind da selagem em namespace de processo. Não desmontar para fazer a guarda passar. Após reboot, não atribuir objetos novos a inodes do boot anterior; documentar a perda dos voláteis e reconciliar separadamente. Ausência após reboot não prova não despacho.
 
 1. No registro privado, arquivar para **cada start solicitado** UTC, boot, modo, `Result`, `ExecMainStatus`, IDs e fim da execução. Confrontar journal do controlador (`journalctl -b -u "$n" --since "$started" -o export`), worker literal derivado do ID e recibos do executor. Se o cliente foi interrompido, recolher os registros já existentes, sem novo start; ausência de linhas não prova ausência de DML. Arquivar os journals necessários, cópia privada do manifesto revisado quando existir e seu digest; verificar cópias contra os originais antes de retirar. Manter o manifesto original `M`, registros persistentes, backup e recibos, inclusive em retirada parcial.
-2. Montar em arquivo **novo** `R/remove.tsv` privado (`0600`, root, sem links) a lista positiva da retirada. Copiar linhas `OWN8` de `R/objects.tsv` e mensagens `OWN8` do **processo do stage no controlador certo** (conferir campos confiáveis do journal: boot, unidade e `_SYSTEMD_INVOCATION_ID`, não aceitar uma linha homônima do worker). Cada linha tem cinco campos separados por tab: `OWN8`, caminho absoluto, `d`/`f`, `dev:ino:uid:gid:modo`, SHA-256 do arquivo ou `-` para diretório. Uma linha por **objeto presente**. Para `.used` exigir o mesmo inode/metadados e hash do recibo `.permit`, transição documentada e `.permit` ausente. Dois links, lacuna entre criação e recibo, selagem incompleta, recibo ou journal truncado/ambíguo: parar **sem retirar evidência**. Não reconstruir o recibo com `stat` ou hash pós-falha.
+2. Para **cada tentativa** de retirada, criar uma vez `A=$(mktemp -d -- "$R/8D.XXXXXXXX")` na shell root privada, `umask 077`; `sync -f "$R"`. Registrar o caminho exato fora do host, nunca escolher o mais recente. Montar uma proposta privada com as linhas selecionadas. **Selar** a proposta no novo `"$A/remove.tsv"` pelo bloco abaixo (`O_EXCL`, `0600`, root, sem links), sem editor nem redireção para um inventário existente. Guardar também, em arquivo privado novo, as ausências justificadas e a referência a cada tentativa anterior. Nunca sobrescrever inventário ou log, nem continuar escrevendo no log de uma execução interrompida. Na retomada ler o `A` original **somente** para conferência. O inventário é a lista positiva da retirada. Copiar linhas `OWN8` de `R/objects.tsv` e mensagens `OWN8` do **processo do stage no controlador certo** (conferir campos confiáveis do journal: boot, unidade e `_SYSTEMD_INVOCATION_ID`, não aceitar uma linha homônima do worker). Cada linha tem cinco campos separados por tab: `OWN8`, caminho absoluto, `d`/`f`, `dev:ino:uid:gid:modo`, SHA-256 do arquivo ou `-` para diretório. Uma linha por **objeto presente**. Para `.used` exigir o mesmo inode/metadados e hash do recibo `.permit`, transição documentada e `.permit` ausente. Dois links, lacuna entre criação e recibo, selagem incompleta, recibo ou journal truncado/ambíguo: parar **sem retirar evidência**. Não reconstruir o recibo com `stat` ou hash pós-falha.
 3. Registrar à parte as ausências explicadas (não criado, `.permit` consumido ou retirada já comprovada por registro e releitura); falta inexplicada não conta como retirada. Fixar `DISCOVER_ID` e `APPLY_ID` pelo histórico do controlador, vazios somente para modos comprovadamente não invocados. Conferir os hashes `stage.py`/`P`/`controller.expected` contra os pins independentes de 8A, cada `.invocation` contra seu ID, cada `.expected` contra os bytes esperados de 8A para o modo e SHA, e cada `zz-wave.conf` contra o `.expected` daquela instância se criados. Para `sealed`, comparar com os bytes de revisão/descoberta e a aprovação se emitida. Submeter **inventário e ausências** a Felippe. Se houver queda durante a retirada, parar e refazer a conciliação da lista; nunca reaplicar às cegas.
+
+4. `W/apply.pins` e `W/coverage.json` podem existir **antes** do bilhete ou ID de `apply`, inclusive só um dos dois. Para cada presente exigir `OWN8` da criação, inode/tipo/dono/modo e bytes conferidos separadamente: pins contra o registro externo de 8C; recibo contra o digest aceito e a cópia 7B do Mac. Arquivar as cópias privadas conferidas em `R` e preservar evidências externas. Ausência precisa corresponder ao ponto documentado de interrupção; criação sem recibo ou arquivo parcialmente escrito não autoriza completar, recriar ou apagar por nome.
+5. Por padrão `PAUSE8=absent`. **Única exceção:** `postVerify` terminou com `ghost_readback_failed` e `ghostVerified=false` no recibo preservado de `apply`. Vincular boot, ID do controlador **e ID próprio do worker**, manifesto, campanha parada, resumo e cada tentativa (incluindo não despachadas). Reconciliar independentemente proxy por chaves e Ghost por estado; arquivar resultados, relatório ou sua falha e a prova de encerramento. Um recibo de commit não satisfaz o pós-check. Com janela sem outros escritores, provar ausência prévia de PAUSE e identificar o marcador observado nessa execução, seu dono e a razão; não deduzir autoria de um arquivo vazio. Só com aceite explícito para retirar a rota **mantendo esse mesmo PAUSE** registrar fora do host `PAUSE8=dev:ino:uid:gid:ctime_ns` (campos decimais de `lstat`); não recalcular o pin para passar a guarda. Falta, troca ou dúvida bloqueia. `PAUSE` nunca entra na lista positiva. Não alterar, mover, consumir nem apagar esse marcador; `RUNNING`, `RUNNING/BATCH`, `BATCH`, mounts ou leases não têm exceção.
+6. Fixar fora do host o diretório `A`, host/boot/release, IDs, `PAUSE8`, o digest **aprovado** `PLAN_SHA` de `remove.tsv` e as identidades `PLAN_ID=dev:ino:ctime_ns` do próprio arquivo. Sincronizar o inventário e `A` antes de pedir o aceite; conservar o documento e os originais independentes mesmo se a retirada falhar. Uma mudança do recibo não é um novo pin.
+
+Em `A` **recém-criado**, salvar as linhas positivas revisadas no arquivo privado novo `"$A/proposta.tsv"`. Selar uma vez; numa retomada **não** executar este bloco:
+
+```bash
+( set -eu; umask 077
+  [[ $(realpath -e -- "$A") == "$A" && $(stat -c '%u:%g:%a' -- "$A") == 0:0:700 ]]
+  [[ -f $A/proposta.tsv && ! -L $A/proposta.tsv && $(stat -c '%u:%g:%a:%h' -- "$A/proposta.tsv") == 0:0:600:1 ]]
+  dd if="$A/proposta.tsv" of="$A/remove.tsv" conv=excl,fsync status=none
+  sync -f "$A"; cmp -- "$A/proposta.tsv" "$A/remove.tsv"
+)
+```
 
 **Conferir e retirar o plano inteiro.** Em Bash root privada, definir `R`, `BOOT8`, `N02_HOST`, `RELEASE_SHA`, `DISCOVER_ID` e `APPLY_ID` conforme os registros acima. A varredura de `UnitPath` serve para detectar sobras, **não** para fornecer nomes para exclusão. Incluir instâncias sem ID conhecido, templates e árvores de drop-ins de qualquer precedência. Examinar também aliases/dependências nas listagens completas e os links (inclusive indiretos) como em [unidades §3](install-units.md); referência imprevista à rota impede a retirada. Não executar o teste de acesso daquele anexo.
 
@@ -612,10 +735,36 @@ set +x; set -euo pipefail; umask 077; export LC_ALL=C SYSTEMD_COLORS=0
 [[ $(cat /opt/nucleo-retention/release/SOURCE_COMMIT) == "$RELEASE_SHA" ]]
 [[ $R =~ ^/root/retention-wave\.[A-Za-z0-9]{8}$ && $(realpath -e -- "$R") == "$R" && $(stat -c '%u:%g:%a' -- "$R") == 0:0:700 ]]
 : "${DISCOVER_ID?usar registro}" "${APPLY_ID?usar registro}"
-# Normalmente basta quiet8. Exceção apenas para failed terminal de uma invocação DESTA
-# onda já reconciliada, com journal/resultado arquivados e retirada aprovada. Não resetar a falha.
+[[ $S == /var/lib/nucleo-retention && $W == /run/nucleo-retention-wave && $P == /run/systemd/system/nucleo-retention-wave@.service ]]
+[[ $E == /etc/systemd/system && $O == /opt/nucleo-retention/release/ops/retention ]]
+[[ ${A%/*} == "$R" && ${A##*/} =~ ^8D\.[A-Za-z0-9]{8}$ && $(realpath -e -- "$A") == "$A" && $(stat -c '%u:%g:%a' -- "$A") == 0:0:700 ]]
+[[ ${PLAN_SHA:?} =~ ^[0-9a-f]{64}$ && ${PLAN_ID:?} =~ ^[0-9]+:[0-9]+:[0-9]+$ ]]
+: "${PAUSE8:?registro independente: absent ou identidade reconciliada}"
+pause8d() {
+  python3 -I - "$S" "$PAUSE8" "$APPLY_ID" "${APPLY_WORKER_ID-}" <<'PY'
+import os,pwd,re,stat,sys
+from pathlib import Path
+s,pin,iid,wid=sys.argv[1:]; p=Path(s)/'PAUSE'; uid=pwd.getpwnam('nuclia').pw_uid
+if p.parent.resolve(strict=False)!=p.parent: sys.exit(1)
+try: parent=p.parent.lstat()
+except FileNotFoundError: sys.exit(0 if pin=='absent' else 1)  # 8A sem despacho pode não ter StateDirectory
+if not stat.S_ISDIR(parent.st_mode) or parent.st_uid!=uid or stat.S_IMODE(parent.st_mode)!=0o700: sys.exit(1)
+try: st=p.lstat()
+except FileNotFoundError: sys.exit(0 if pin=='absent' else 1)
+sys.exit(0 if all((re.fullmatch('[a-f0-9]{32}',iid),re.fullmatch('[a-f0-9]{32}',wid),
+    stat.S_ISREG(st.st_mode),stat.S_IMODE(st.st_mode)==0o600,st.st_uid==uid,st.st_size==0,st.st_nlink==1,
+    pin==f'{st.st_dev}:{st.st_ino}:{st.st_uid}:{st.st_gid}:{st.st_ctime_ns}')) else 1)
+PY
+}
+# show pode devolver 4 para not-found: só aceitar com a propriedade nomeada e explícita.
+show8d() {
+  local unit=$1 out rc=0; shift
+  out=$(systemctl show --all -p LoadState "$@" -- "$unit") || rc=$?
+  (( rc==0 )) || { (( rc==4 )) && grep -Fxq 'LoadState=not-found' <<< "$out"; } || return 1
+  printf '%s\n' "$out"
+}
 idle8d() {
-  local jobs units n state id x group workerid; local -A ours=()
+  local jobs units n state id x group workerid details; local -A ours=()
   for x in discover apply; do
     # Para worker failed, obter seu PRÓPRIO InvocationID da exportação reconciliada, não do seu nome.
     if [[ $x == discover ]]; then id=$DISCOVER_ID; workerid=${DISCOVER_WORKER_ID-}; else id=$APPLY_ID; workerid=${APPLY_WORKER_ID-}; fi
@@ -625,20 +774,38 @@ idle8d() {
     fi
   done
   [[ $(prop nucleo-retention.timer UnitFileState) == disabled && $(prop nucleo-retention.timer ActiveState) == inactive ]] || return 1
-  for x in "$S/PAUSE" "$S/RUNNING" "$S/BATCH" /run/netns/nucleo-retention-proxy; do [[ ! -e $x && ! -L $x ]] || return 1; done
-  jobs=$(systemctl list-jobs --full --no-legend --no-pager) || return 1
-  awk '$2 ~ /^nucleo-retention/ {bad=1} END{exit bad+0}' <<< "$jobs" || return 1
+  pause8d || return 1
+  for x in "$S/RUNNING" "$S/BATCH" /run/netns/nucleo-retention-proxy; do [[ ! -e $x && ! -L $x ]] || return 1; done
+  # Sentinela preserva inclusive LF em $(...); só zero bytes e status zero. Nenhum filtro por nome/estado.
+  jobs=$(SYSTEMD_COLORS=0 LC_ALL=C systemctl list-jobs --full --no-legend --no-pager && printf '.') || return 1
+  [[ $jobs == . ]] || return 1
   units=$(systemctl list-units --all --full --plain --no-legend --no-pager) || return 1
   while read -r n _ state _; do
-    [[ $n == nucleo-retention*.service && $state != inactive ]] || continue
-    [[ $state == failed && -n ${ours[$n]-} && $(prop "$n" InvocationID) == "${ours[$n]}" ]] || return 1
-    [[ $(prop "$n" MainPID) == 0 && $(prop "$n" ControlPID) == 0 ]] || return 1
-    group=$(prop "$n" ControlGroup) || return 1
+    [[ $n == nucleo-retention*.service ]] || continue
+    details=$(show8d "$n" -p InvocationID -p ActiveState -p MainPID -p ControlPID -p ControlGroup) || return 1
+    grep -Fxq "ActiveState=$state" <<< "$details" || return 1
+    if [[ $state != inactive ]]; then
+      [[ $state == failed && -n ${ours[$n]-} ]] && grep -Fxq "InvocationID=${ours[$n]}" <<< "$details" || return 1
+    fi
+    grep -Fxq MainPID=0 <<< "$details" && grep -Fxq ControlPID=0 <<< "$details" || return 1
+    group=$(grep '^ControlGroup=' <<< "$details") || return 1; group=${group#ControlGroup=}
     if [[ -n $group ]]; then
       [[ $group == /* && $group != *..* && -e /sys/fs/cgroup/cgroup.controllers ]] || return 1
       if [[ -e /sys/fs/cgroup$group ]]; then grep -Fxq 'populated 0' "/sys/fs/cgroup$group/cgroup.events" || return 1; fi
     fi
   done <<< "$units"
+  # Também fora das unidades listadas: não imprimir argv (pode conter dados privados).
+  python3 -I - <<'PY'
+import os
+from pathlib import Path
+names={b'nucleo-retention-netns.py',b'run-unit.sh',b'retention-routine.mjs',b'newsletter-retention-single-campaign.ts',b'newsletter-retention-ghost-snapshot.mjs'}
+for p in Path('/proc').iterdir():
+    if not p.name.isdigit(): continue
+    try: args=(p/'cmdline').read_bytes().split(b'\0'); cg=(p/'cgroup').read_bytes()
+    except (FileNotFoundError,ProcessLookupError): continue  # processo extinto
+    if b'nucleo-retention' in cg or b'/run/nucleo-retention-wave/stage.py' in args or any(os.path.basename(a) in names for a in args):
+        raise SystemExit('PARAR: processo da rota ou identidade por esclarecer')
+PY
 }
 idle8d || exit 1
 leases=/run/netns/.nucleo-retention-state
@@ -659,14 +826,25 @@ base8() {
 base8 || exit 1
 withdraw8() {
   local paths; paths=$(systemctl show -p UnitPath --value) || return 1
-  python3 -I - "$1" "$R/remove.tsv" "$paths" "$DISCOVER_ID" "$APPLY_ID" <<'PY'
+  python3 -I - "$1" "$A" "$paths" "$PLAN_ID" "$PLAN_SHA" "$N02_HOST" "$BOOT8" "$RELEASE_SHA" "$PAUSE8" \
+    "${DISCOVER_WORKER_ID-}" "${APPLY_WORKER_ID-}" "$DISCOVER_ID" "$APPLY_ID" <<'PY'
 import hashlib, os, re, stat, sys
 from pathlib import Path
-phase,receipt,paths,*ids=sys.argv[1:]; w=Path('/run/nucleo-retention-wave'); u=Path('/run/systemd/system'); p=u/'nucleo-retention-wave@.service'
+phase,a,paths,pid,sha,host,boot,release,pause,dwid,awid,*ids=sys.argv[1:]; a=Path(a); receipt=a/'remove.tsv'; log=a/'retirada.log'
+w=Path('/run/nucleo-retention-wave'); u=Path('/run/systemd/system'); p=u/'nucleo-retention-wave@.service'
 def need(ok):
-    if not ok: raise SystemExit('PARAR: inventário, identidade ou UnitPath divergente')
-need(phase in ('inspect','withdraw','absent')); present=os.path.lexists
-allowed={p,w,w/'stage.py',w/'controller.expected',w/'sealed',w/'sealed/onda-manual.json'}; drops=set()
+    if not ok: raise SystemExit('PARAR: inventário, log, identidade ou UnitPath divergente')
+def present(q):
+    try: q.lstat(); return True
+    except FileNotFoundError: return False
+def private(q):
+    s=q.lstat(); need(q.resolve(strict=True)==q and stat.S_ISREG(s.st_mode) and s.st_uid==s.st_gid==0 and s.st_nlink==1 and stat.S_IMODE(s.st_mode)==0o600); return s
+def plan():
+    s=private(receipt); need(pid==f'{s.st_dev}:{s.st_ino}:{s.st_ctime_ns}'); data=receipt.read_bytes()
+    need(hashlib.sha256(data).hexdigest()==sha and (not data or data.endswith(b'\n'))); return data
+need(phase in ('inspect','withdraw','reconcile','absent') and Path('/proc/sys/kernel/random/boot_id').read_text().strip()==boot)
+raw=plan(); header='\t'.join(('BEGIN',str(a),host,boot,release,pid,sha,pause,dwid,awid,*ids))
+allowed={p,w,w/'stage.py',w/'controller.expected',w/'apply.pins',w/'coverage.json',w/'sealed',w/'sealed/onda-manual.json'}; drops=set()
 need(len({i for i in ids if i})==sum(bool(i) for i in ids))
 for mode,i in zip(('discover','apply'),ids):
     allowed.add(w/(mode+'.permit'))
@@ -690,27 +868,54 @@ for base in map(Path,paths.split()):
                 if f.name=='zz-wave.conf': need(entry in drops and phase!='absent')
         if entry.name.startswith('nucleo-retention-worker@') and entry.name.endswith('.service.d'):
             need(entry==Path('/etc/systemd/system/nucleo-retention-worker@.service.d') or (entry in drops and phase!='absent'))
-if phase=='absent':
-    need(not any(present(q) for q in allowed)); sys.exit(0)
-st=os.lstat(receipt); need(stat.S_ISREG(st.st_mode) and st.st_uid==st.st_gid==0 and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o600)
 rows={}
-for line in Path(receipt).read_text('ascii').splitlines():
+for line in raw.decode('ascii').splitlines():
     tag,path,k,meta,h=line.split('\t'); q=Path(path)
     need(tag=='OWN8' and str(q)==path and q in allowed and q not in rows); rows[q]=(k,meta,h)
-need(set(rows)=={q for q in allowed if present(q)})
+found={q for q in allowed if present(q)}; order=sorted(rows,key=lambda x:(not x.name.endswith('.permit'),-len(x.parts),str(x)))
+need(found<=rows.keys())
 def check(q,remaining):
     k,meta,h=rows[q]; s=q.lstat(); need(q.resolve(strict=True)==q and meta==f'{s.st_dev}:{s.st_ino}:{s.st_uid}:{s.st_gid}:{stat.S_IMODE(s.st_mode):o}')
     if q in ({w,w/'sealed'}|drops):
         need(k=='d' and h=='-' and stat.S_ISDIR(s.st_mode) and set(q.iterdir())=={x for x in remaining if x.parent==q})
     else:
         need(k=='f' and stat.S_ISREG(s.st_mode) and s.st_nlink==1 and hashlib.sha256(q.read_bytes()).hexdigest()==h)
-remaining=set(rows)
-for q in remaining: check(q,remaining)
+for q in found: check(q,found)
+def parent_id(s): return f'{s.st_dev}:{s.st_ino}'
+if phase in ('reconcile','absent'):
+    # Somente leitura; aceite prefixo estrito, não descarte linha truncada ou transição fora de ordem.
+    private(log); data=log.read_bytes(); need(data.endswith(b'\n')); lines=data.decode('ascii').split('\n')[:-1]
+    need(lines and lines[0]==header); done=set(); pending=None
+    for line in lines[1:]:
+        verb,path,parent=line.split('\t'); need(len(done)<len(order)); q=order[len(done)]
+        need(path==str(q) and re.fullmatch('[0-9]+:[0-9]+',parent))
+        if pending is None: need(verb=='WILL'); pending=(q,parent)
+        else: need(verb=='DONE' and pending==(q,parent)); done.add(q); pending=None
+    need(not (found & done)); missing=set(rows)-found-done
+    need(not missing or (pending and missing=={pending[0]}))
+    if pending:
+        q,parent=pending; need(q.parent.resolve(strict=True)==q.parent and parent==parent_id(q.parent.stat()))
+        print(q, 'ainda presente e idêntico' if q in found else 'ausente agora; autoria do unlink NÃO comprovada')
+    print('DONE ausentes:',len(done),'restantes conferidos:',len(found))
+    if phase=='absent': need(not found and not pending and done==set(rows))
+    sys.exit(0)
+need(found==set(rows) and not present(log))  # tentativa nova, nunca retomar um log
 if phase=='withdraw':
-    # Bilhetes primeiro; filhos antes dos pais. Nunca rm -r, glob ou caminho vindo só do journal.
-    for q in sorted(rows,key=lambda x:(not x.name.endswith('.permit'),-len(x.parts),str(x))):
-        check(q,remaining); q.rmdir() if rows[q][0]=='d' else q.unlink(); need(not present(q)); remaining.remove(q)
-        print('retirado',q,flush=True)
+    dflags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+    with log.open('xb') as f:  # criação exclusiva, umask 077; sem append/reabertura
+        def record(line): f.write((line+'\n').encode('ascii')); f.flush(); os.fsync(f.fileno())
+        private(log); record(header); afd=os.open(a,dflags)
+        try: os.fsync(afd)  # persistir nome do log antes de qualquer mutação da rota
+        finally: os.close(afd)
+        for q in order:
+            need(raw==plan()); check(q,found); fd=os.open(q.parent,dflags)
+            try:
+                parent=parent_id(os.fstat(fd)); need(parent==parent_id(q.parent.stat()))
+                suffix=f'\t{q}\t{parent}'; record('WILL'+suffix)
+                check(q,found); need(os.path.samestat(q.lstat(),os.stat(q.name,dir_fd=fd,follow_symlinks=False)))
+                (os.rmdir if rows[q][0]=='d' else os.unlink)(q.name,dir_fd=fd)
+                os.fsync(fd); need(not present(q)); record('DONE'+suffix); found.remove(q)
+            finally: os.close(fd)
 PY
 }
 withdraw8 inspect  # somente leitura: confrontar com a lista e o sim específico, antes de prosseguir
@@ -718,15 +923,24 @@ withdraw8 inspect  # somente leitura: confrontar com a lista e o sim específico
 
 ```bash
 idle8d || exit 1; leasecheck8 || exit 1
-# Usar saída nova, privada; preservar a lista de cada remoção confirmada, inclusive se a próxima falhar.
-( set -C; withdraw8 withdraw >"$R/retirada.log" ) || exit 1
-systemctl daemon-reload
-withdraw8 absent  # W, stage.py, P, pastas por ID e TODOS os zz-wave.conf no UnitPath ausentes no disco
-files=$(systemctl list-unit-files --full --no-legend --no-pager)
-units=$(systemctl list-units --all --full --plain --no-legend --no-pager)
-awk '$1 ~ /^nucleo-retention-wave/ {bad=1} END{exit bad+0}' <<< "$files"$'\n'"$units"
+# Só em A novo e com aprovação para este PLAN_ID/PLAN_SHA. Erro: parar, não reexecutar.
+withdraw8 withdraw || exit 1
+idle8d || exit 1; leasecheck8 || exit 1
+systemctl daemon-reload || exit 1
+withdraw8 absent || exit 1  # journal completo E ausência física, inclusive todos os zz-wave.conf no UnitPath
+files=$(systemctl list-unit-files --full --no-legend --no-pager) || exit 1
+units=$(systemctl list-units --all --full --plain --no-legend --no-pager) || exit 1
+awk '$1 ~ /^nucleo-retention-wave/ {bad=1} END{exit bad+0}' <<< "$files" || exit 1
+# O manager pode reter o objeto failed para diagnóstico. Isso não é uma definição carregável.
+awk '$1 ~ /^nucleo-retention-wave/ && $1 !~ /^nucleo-retention-wave@(discover|apply)\.service$/ {bad=1} END{exit bad+0}' <<< "$units" || exit 1
 for mode in discover apply; do
-  n=nucleo-retention-wave@$mode.service; load=$(prop "$n" LoadState) || [[ $load == not-found ]]; [[ $load == not-found ]]
+  n=nucleo-retention-wave@$mode.service
+  details=$(show8d "$n" -p FragmentPath -p DropInPaths -p NeedDaemonReload -p ExecStartPre -p ExecStart -p ExecStopPost) || exit 1
+  for field in LoadState=not-found FragmentPath= DropInPaths= NeedDaemonReload=no; do
+    grep -Fxq "$field" <<< "$details" || exit 1
+  done
+  # systemctl pode omitir arrays Exec* vazios; nenhum comando efetivo pode restar.
+  awk '/^Exec(StartPre|Start|StopPost)=./ {bad=1} END{exit bad+0}' <<< "$details" || exit 1
 done
 base8 || exit 1
 instances=(nucleo-retention-worker@8d-check.service)  # consulta sem start, mesmo sem despacho
@@ -734,11 +948,23 @@ for id in "$DISCOVER_ID" "$APPLY_ID"; do if [[ -n $id ]]; then instances+=("nucl
 for n in "${instances[@]}"; do
   headers=$(systemctl cat "$n" | grep '^# /'); [[ $headers == "# $base"$'\n'"# $dns" ]]
   [[ $(prop "$n" FragmentPath) == "$base" && $(prop "$n" DropInPaths) == "$dns" && $(prop "$n" NeedDaemonReload) == no ]]
+  cmd=$(prop "$n" ExecStart) || exit 1; binds=$(prop "$n" BindReadOnlyPaths) || exit 1
+  [[ $cmd == *'/opt/nucleo-retention/release/ops/retention/run-unit.sh'* && $cmd != *retention-routine.mjs* && $binds != *"$W"* ]] || exit 1
 done
-quiet8 || exit 1; leasecheck8 || exit 1
+idle8d || exit 1; leasecheck8 || exit 1  # inclusive PAUSE idêntico, se aprovado; não usar quiet8
 ```
 
-Registrar em privado o inventário antes/depois, resultado do reload, definições efetivas e ausências verificadas. **Fase 9 bloqueada até a retirada integral comprovada no filesystem e no systemd**, além dos três commits limpos, demais gates e nova aprovação. Se o manager ainda retiver uma unidade `failed` mesmo depois de retirados os arquivos, registrar a pendência: ausência no disco não é baixa no systemd. Retirada parcial, prova ausente ou ambiguidade não autorizam ativação; não “corrigir” o estado com start, kill, `reset-failed` ou limpeza de evidência.
+**Interrupção entre intenção e confirmação.** Não repetir o bloco. No mesmo boot e janela novamente exclusiva, revalidar os pins, a ausência de jobs, processos e leases e o marcador. Com as funções acima e o `A` **da tentativa interrompida**, pular `inspect`/`withdraw`: rodar **somente** `withdraw8 reconcile` e arquivar sua saída fora do log original. Conferir ordem, inventário aprovado, metadados de criação, hash e releitura independente de todas as folhas e pais, inclusive de entradas ocultas.
+
+- `DONE` e ausência concordantes são retirada registrada; `WILL` terminal e mesmo objeto presente são intenção não confirmada.
+- `WILL` terminal e ausência com mesmo pai no mesmo boot só provam **intenção anterior e ausência atual**, não quem retirou o objeto. Arquivar essa lacuna sem inventar `DONE`.
+- Falta sem `WILL`, reaparição após `DONE`, substituição, log truncado, boot/dono/pin divergente ou histórico inexplicado: parar, sem remoção. Sem log, não presumir ação: exigir **todos** os objetos idênticos ao inventário e conciliação independente da interrupção anterior à mutação.
+
+Preservar todos os registros. Só com a conclusão e **novo aceite explícito** do fato observado, da lacuna de autoria (se houver) e dos objetos ainda positivos, abrir outro `A`, outro inventário (pode ser vazio) e outro log exclusivo. A nova lista deve ser a projeção **literal** das linhas ainda presentes do plano original autenticado; comparar essas linhas e os recibos de criação com as cópias arquivadas, não substituí-los por `stat`/hash de agora. Recibo alterado, mesmo com pathname idêntico, bloqueia; nunca incluir um caminho ausente para tentar removê-lo de novo. Se já houve todos os `DONE`, não abrir outra tentativa só para repetir reload/provas: verificar `withdraw8 absent`, revalidar as guardas e retomar apenas a conferência faltante.
+
+**Fecho:** registrar em privado inventário, logs, resultado do reload, definições efetivas por ID, estado terminal do manager e ausências verificadas. Uma entrada `failed` **identificada** sem job/PID/cgroup populado e sem definição manual efetiva não é uma rota: conservar a falha e seu journal. Se ainda houver definição efetiva ou o manager retiver dados que impeçam prová-la ausente, **8D pendente**. Não dar `reset-failed` como passo normal. Se for necessária baixa do estado retido, somente em janela e com autorização específica adicional de Felippe para **aquele nome literal e InvocationID**, após arquivar journal/resultado e comprovar ausência física, `idle8d`, `leasecheck8`, identidade e estado ainda `failed`. Nesse caso apenas `systemctl reset-failed -- "$n"` para a instância identificada (worker: seu próprio InvocationID, não o do controlador); nunca global, por padrão/glob, nem com start/stop/kill. Revalidar guardas, reload e **todas** as provas finais no disco e no manager; não reexecutar a retirada. Sem essa autorização ou se a falha não for identificável, preservar e parar.
+
+**8D pode encerrar só a retirada da rota com `PAUSE` identificado e preservado. Fase 9 continua bloqueada** no caso `postVerify` falho, ainda que proxy/Ghost estejam agora conciliados: a pausa continua ativa e a onda não obteve os três commits com pós-verificação limpa. Retirada parcial, prova ausente ou ambiguidade também não liberam ativação. Nenhum passo desta retirada autoriza desfazer a pausa, recuperar dados, iniciar outra onda ou habilitar o timer.
 
 **Recuperação de DADOS — por campanha, sem replay.** Não confundir a retirada de 8D com recuperação de dados. Manter a pausa e o timer parado. Se houve rollback antes do commit, não reinserir nada. Em commit incerto, primeiro reconciliar recibos e leituras independentes do proxy/Ghost; nem zero pais nem totais iguais provam quais linhas foram excluídas. Sem prova das linhas e de seus vínculos, registrar o limite e parar antes de DML.
 
