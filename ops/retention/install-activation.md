@@ -315,12 +315,46 @@ ram_path "$DATA_DIR"; ram_path "$TEMP_DIR"  # rota única de tmpdir; listas com 
 for var in innodb_temp_tablespaces_dir innodb_undo_directory; do
   p=$(vmq "SELECT @@global.$var"); [[ -n $p ]]; [[ $p == /* ]] || p=$DATA_DIR/$p; ram_path "$p"
 done
-# Escopo suportado: um único tablespace temporário global, já existente. Resolver só o caminho, não o sufixo de tamanho.
-spec=$(vmq 'SELECT @@innodb_temp_data_file_path'); [[ $spec != *';'* && $spec == *:* ]]; p=${spec%%:*}; [[ $p == /* ]] || p=$DATA_DIR/$p; ram_path "$p"
+# Escopo suportado: um único arquivo temporário global, já aberto pelo mysqld desta VM.
+temp_global7(){
+  local spec p base dir fd num mid server pf live found=0
+  server=$(vmq 'SELECT @@server_uuid') || return 1; [[ $server == "$RESTORE_UUID" ]] || return 1
+  pf=$(vmq 'SELECT @@pid_file') || return 1; live=$(cat -- "$pf") || return 1
+  [[ $live == "$MYSQLD_PID" ]] || return 1
+  [[ / -ef /proc/$MYSQLD_PID/root && -r /proc/$MYSQLD_PID/fd && -x /proc/$MYSQLD_PID/fd ]] || return 1
+  spec=$(vmq 'SELECT @@global.innodb_temp_data_file_path') || return 1
+  [[ $spec != *';'* && $spec == ?*:* ]] || return 1; p=${spec%%:*}
+  if [[ $p != /* ]]; then
+    # O padrão NULL/vazio de innodb_data_home_dir significa datadir; erro de consulta NÃO é fallback.
+    base=$(vmq "SELECT COALESCE(NULLIF(@@global.innodb_data_home_dir,''),@@global.datadir)") || return 1
+    [[ -n $base ]] || return 1
+    if [[ $base != /* ]]; then
+      dir=$(realpath -e -- "/proc/$MYSQLD_PID/cwd") || return 1
+      [[ $dir == "$DATA_DIR" ]] || return 1; base=$dir/$base
+    fi
+    p=$base/$p
+  fi
+  GLOBAL_TEMP7=$(realpath -e -- "$p") || return 1
+  [[ -f $GLOBAL_TEMP7 ]] && ram_path "$GLOBAL_TEMP7" || return 1
+  for fd in /proc/"$MYSQLD_PID"/fd/[0-9]*; do
+    [[ $fd -ef $GLOBAL_TEMP7 ]] || continue  # stat do descritor aberto: mesmo dispositivo e inode
+    num=${fd##*/}; mid=$(awk '$1=="mnt_id:"{print $2}' "/proc/$MYSQLD_PID/fdinfo/$num") || return 1
+    [[ $mid == "$mount_id" && $fd -ef $GLOBAL_TEMP7 ]] || return 1
+    found=1; break
+  done
+  [[ $found == 1 ]]  # nome ou arquivo existente, sem descritor correspondente, não é prova
+}
+temp_global7 || { printf 'Sem prova do tablespace temporário global; parar.\n' >&2; exit 1; }
 files=$(vmq "SELECT PATH FROM information_schema.innodb_datafiles UNION ALL SELECT PATH FROM information_schema.innodb_session_temp_tablespaces;"); [[ -n $files ]]
 while IFS= read -r p; do [[ -n $p ]]; [[ $p == /* ]] || p=$DATA_DIR/$p; ram_path "$p"; done <<< "$files"
 VM_FREE=$(df -B1 --output=avail "$DATA_DIR" | awk 'NR==2{print $1}'); VM_AVAIL_RAM=$(awk '$1=="MemAvailable:"{printf "%.0f\n",$2*1024}' /proc/meminfo)
+inodes_livres7(){
+  ram_path "$DATA_DIR" || return 1
+  df --output=iavail -- "$DATA_DIR" | awk 'NR==2 && NF==1 && $1~/^[0-9]+$/ {v=$1;ok=1} END{if(NR!=2 || !ok) exit 1; print v}'
+}
+VM_IFREE=$(inodes_livres7) || exit 1
 printf 'UUID=%s pacote=%s pagina=%s mount_id=%s tmpfs_livre=%s RAM_disponivel=%s\n' "$RESTORE_UUID" "$VM_SERVER_PACKET" "$VM_PAGE" "$mount_id" "$VM_FREE" "$VM_AVAIL_RAM"
+printf 'tmp_global=%s inodes_livres=%s\n' "$GLOBAL_TEMP7" "$VM_IFREE"  # medidas privadas do inventário, não do recibo
 ```
 
 Confrontar também **os arquivos efetivos** de sistema, redo, doublewrite e de **cada** undo (inclusive tablespaces adicionais), temporários de sessão e globais com configuração/`INFORMATION_SCHEMA.FILES`, inventário de arquivos abertos do PID e `ram_path` para cada caminho. Incluir diretórios configurados para arquivos ainda não criados e qualquer `innodb_tmpdir` alternativo (vazio herda `tmpdir`). Não aceitar arquivo de dados/temporário apagado mas ainda aberto fora da montagem, symlink para disco, configuração desconhecida ou listagem sem privilégios. Nada de reconfigurar o servidor para passar. Registrar versão, DDL, página e opções pertinentes ao cálculo abaixo; `/proc/swaps` vazio exceto cabeçalho continua obrigatório.
@@ -599,6 +633,21 @@ Para cada parcela, guardar os fatores, unidades e a origem do teto (layout/limit
 ```bash
 : "${VM_PARENT:?}" "${CIPHER_MAX:?}" "${VM_DATA:?}" "${VM_RAM:?}" "${VM_DISK:?}" "${HOST_KEEP:?}" "${RAM_KEEP:?}"
 : "${VM_PAGE:?}" "${VM_FREE:?}" "${VM_AVAIL_RAM:?}" "${VM_PROCESS_RAM:?}"
+# Inodes, não páginas: anexar à memória de cálculo os tetos de NOVOS objetos simultâneos,
+# além do baseline limpo da VM exclusiva. Os já abertos/ocupados não fazem parte de VM_IFREE.
+# 6 .ibd (um por tabela, inclusive S vazia) + 1 diretório do schema. Nas parcelas abaixo:
+# undo e redo: adicionais, rotação e coexistência do novo com o antigo; temporários: globais,
+# de sessão e de DDL; trabalho: sort/spill da cobertura, mmap, arquivos de controle e subdiretórios.
+# Justificar cada teto pela configuração e plano aprovados, inclusive arquivos apagados ainda
+# abertos e qualquer zero. Sem teto demonstrado, parar; não trocar bytes por uma média de inodes.
+VM_INODE_NEED=$(python3 -I -c 'import re,sys
+v=sys.argv[1:]
+if len(v)!=5 or not all(re.fullmatch(r"0|[1-9][0-9]{0,14}",x) for x in v): sys.exit("Orçamento de inodes inválido")
+free,undo,redo,temp,work=map(int,v); base=6+1+undo+redo+temp+work
+need=base+max(16,(base+3)//4)  # margem adicional: pelo menos 16 inodes e 25%, arredondados para cima
+if free<need: sys.exit("Inodes insuficientes na montagem da VM; sem dump")
+print(need)' "${VM_IFREE:?medição da VM em 7B.1}" "${I_UNDO:?}" "${I_REDO:?}" "${I_TEMP:?}" "${I_TRABALHO:?}") || exit 1
+readonly VM_INODE_NEED  # entregar este mínimo e o caminho GLOBAL_TEMP7 por registro privado independente à VM
 ROW_MAX=$(awk -F '\t' '{n+=$2} END{printf "%.0f\n",n}' "$RUN/alocacao.tsv"); readonly ROW_MAX
 SCOPE_MAX=$(python3 -I - "$RUN" "$VM_PARENT" "$CIPHER_MAX" "$VM_DATA" "$VM_RAM" "$VM_DISK" "$HOST_KEEP" "$RAM_KEEP" "$VM_PAGE" "$VM_FREE" "$VM_AVAIL_RAM" "$VM_PROCESS_RAM" "$ROW_MAX" "${TABLES[@]}" <<'PY'
 import os,re,subprocess,sys
@@ -794,6 +843,8 @@ Só com o descarte e o fechamento comprovados, voltar a **8B (`discover`)** como
 
 ### 7B.4 — Restaurar offline e conferir totais e cobertura por campanha
 
+No console da VM limpa, repetir **na mesma sessão Bash do import** o bloco de inventário de 7B.1, com o PID atual. Se o tmpfs foi recriado, usar os descritores e a montagem atuais, não o número de inode do boot anterior. Receber `EXPECTED_GLOBAL_TEMP7` (caminho canônico conferido antes do dump) e `VM_INODE_NEED` (mínimo calculado em 7B.2) do registro privado do Mac. Não derivar esses pins da nova medição. O gate abaixo precede a criação do schema e a importação: prova ausente, caminho divergente ou inodes insuficientes impedem ambos.
+
 **Somente VM descartável UTM do Mac de Felippe.** Prepará-la com MySQL local limpo da versão/distribuição pinadas, schema de ensaio novo **apenas na VM**, socket local independente com autenticação administrativa local **sem senha de produção**. Confirmar no console do hipervisor o UUID da VM, rede fisicamente desanexada, diretórios/montagens, memória configurada e ausência de snapshot/gravação. Não usar túnel SSH, socket Docker do host, nenhuma rota a N02/Ghost e nenhum executor. Antes da cópia e novamente antes do import, verificar o orçamento de tmpfs e a memória; abaixo pressupõe Linux com datadir e tmpdir no **mesmo tmpfs exclusivo**, sem outros consumidores. Um limite grande de tmpfs não cria RAM. Se o desenho difere, parar. `RESTORE_UUID` vem do inventário da VM limpa, distinto do `UUID` de produção. `DATA_DIR`, `TEMP_DIR` são os caminhos canônicos esperados do guest, sem barra final; `LAB` é diretório do único compartilhamento read-only. Receber `HASH`, `BYTES`, pins de versão e `VM_DATA` por registro privado independente da montagem, não calculá-los a partir dela.
 
 ```bash
@@ -820,6 +871,11 @@ actual=$(query 'SELECT @@server_uuid,VERSION(),@@version_comment,CURRENT_USER(),
 expected=$(printf '%s\t%s\t%s\troot@localhost\t0\t0\t0\t%s\t%s/' "$RESTORE_UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$TEMP_DIR" "$DATA_DIR")
 [[ $actual == "$expected" ]]
 [[ $(query "SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name='retention_7b_test';") == 0 ]]
+temp_global7 || exit 1
+[[ $GLOBAL_TEMP7 == "${EXPECTED_GLOBAL_TEMP7:?pin de 7B.1}" ]] || exit 1
+ifree=$(inodes_livres7) || exit 1
+[[ ${VM_INODE_NEED:?pin de 7B.2} =~ ^[1-9][0-9]{0,14}$ && $ifree =~ ^(0|[1-9][0-9]{0,14})$ ]] || exit 1
+(( ifree >= VM_INODE_NEED )) || { printf 'Inodes insuficientes; não importar.\n' >&2; exit 1; }
 query 'CREATE DATABASE `retention_7b_test`;'
 # binary-mode, sem --force; nada do SQL ou de erros contendo valores vai ao console/log.
 age -d -i "$IDENTITY" "$file" 2>/dev/null | gzip -dc 2>/dev/null |
