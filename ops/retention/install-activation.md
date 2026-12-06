@@ -247,13 +247,13 @@ Felippe revisa o arquivo completo, os pins, a validade de 24 h e as três primei
 
 ## Fase 7B — backup único pré-ativação e prova de restauração no Mac
 
-**Ordem: 7 → 8A/8B (descoberta e aprovação do SHA por Felippe) → 7B (esta seção) → 8C → 8D.** Sem o manifesto aprovado, não abrir a janela DBA nem fazer backup. Felippe autoriza uma única fotografia lógica **das linhas vinculadas às campanhas do manifesto aprovado**, nas seis tabelas do proxy (não do Ghost): `NewsletterBatch`, `NewsletterMessages`, `NewsletterErrors`, `NewsletterNotifications`, `NewsletterNotificationOrphan`, `SystemMails`. Incluir órfãos e transacionais só quando ligados inequivocamente por `messageId` da campanha, como contexto da cópia, nunca para exclusão. Sem vínculo, a contagem é zero. Não copiar outros schemas, tabelas, contas, grants, filas ou configurações. Não é uma política recorrente nem um backup por campanha. Um arquivo cifrado sem restauração conferida não libera o `apply` da 8C.
+**Ordem: 7 → 8A/8B (descoberta e aprovação do SHA por Felippe) → 7B (esta seção) → 8C → 8D.** A autorização cobre uma fotografia das campanhas do manifesto, não tabelas inteiras. B/M/E/N são as quatro tabelas de newsletter. O (`NewsletterNotificationOrphan`) só entra como contexto quando o `messageId` coincide em bytes com o ID SES de M (`NewsletterMessages`), nunca pelo UUID local de E (`NewsletterErrors`). S (`SystemMails`) conserva DDL e contagem zero: qualquer colisão com chave de M **ou** E bloqueia a seleção inteira, não autoriza copiar o transacional. Sem manifesto aprovado, não abrir a janela; sem restauração conferida, não liberar 8C.
 
 ### 7B.1 — Autorizar a rota e preparar o destino
 
 **Primeiro o Mac; DBA ainda fechado.** Não executar `open_window`, carregar credencial nem armar a limpeza DBA durante os preparativos abaixo. A liberação de abertura depende da primeira prova de prazo ao final de 7B.1.
 - **Mac de Felippe e UTM:** fixar, por canal independente, a chave de host SSH do N02, a identidade SSH designada e o destinatário público **age X25519** (`age1…`). Reservar custódia da identidade correspondente fora do diretório do backup e meio privado de desbloqueio para a VM. Verificar a chave na VM antes de acessar o N02 (bloco abaixo). Preparar VM UTM Linux descartável no Mac, sem placa de rede, VPN, Docker remoto, integração de clipboard, snapshot/suspensão, sincronização ou backup do hipervisor. Imagem Oracle MySQL da **mesma versão completa e distribuição**, cliente e ferramentas aprovados já disponíveis offline. Só um compartilhamento **somente leitura**, limitado ao diretório novo desta tentativa, e a identidade por meio separado protegido e somente leitura. Nunca expor o HOME/cofre nem entregar a chave ao N02.
-- **Sem spool:** código de shell e contadores não são o payload. Nos dois hosts, confirmar pipes em memória, sem core dump, swap de buffers de payload em disco, gravação de sessão, sudo I/O logging, tracers, captura de stdout/stderr pelo SSH/Docker/API ou logs com linhas/valores. `2>/dev/null` não desativa coletores externos. Na VM, datadir, tmpdir, redo/undo e todos os temporários da restauração em RAM sem swap, sem binlog, logs de consultas, auditoria, captura de console, core ou gravação de memória da VM. O único arquivo persistente que recebe o conteúdo é o **já cifrado** no Mac. Sem como garantir, **parar**, não mudar a produção para fazer passar.
+- **Sem spool:** não gravar arquivo de dump no N02. Felippe aceita, especificamente durante o dump, que trechos do payload selecionado possam ir ao **swap do N02**, pelo mesmo motivo já registrado para a senha de root na fase 3. Não desligar nem reconfigurar o swap. Essa exceção não autoriza spool, core, gravação de sessão, sudo I/O logging, tracers, captura SSH/Docker/API ou logs de conteúdo. No Mac não admitir paginação do payload para disco; na VM, restauração e temporários somente em RAM, sem swap, binlog, log de consultas, snapshot ou estado salvo. Só a cifra pode ser gravada intencionalmente com o conteúdo. Se qualquer outra condição falhar, parar.
 
 **Mac — Bash dedicado** (não zsh; blocos Mac na mesma sessão, sem `tee`, `set -x` nem transcript). Preencher as variáveis exigidas com valores aprovados, não com o resultado de uma sondagem. `PRIVATE_PARENT` é um diretório real, local em volume privado cifrado, sem ACL delegada, indexação, sync, Time Machine ou snapshots; usar caminho absoluto canônico sem quebra de linha. `KH` é arquivo confiável com **apenas** o pin independente para `N02_ALIAS` (não `ssh-keyscan` em tempo de uso). `N02` é o destino SSH literal aprovado `usuario@host`; `SSH_ID` é a identidade privada já provisionada. Usar ferramentas locais de procedência conferida.
 
@@ -283,7 +283,7 @@ PART=$RUN/snapshot.sql.gz.age.partial; FINAL=$RUN/snapshot.sql.gz.age
 TABLES=(NewsletterBatch NewsletterMessages NewsletterErrors NewsletterNotifications NewsletterNotificationOrphan SystemMails)
 ```
 
-**VM desligada da rede — conferir a chave antes da cópia** e anotar o resultado privadamente; usar identidade age nativa dedicada legível só pelo operador, nunca uma chave colocada no compartilhamento. Só o destinatário público é comparado. Verificar também a VM e os recursos de 7B.4 antes de autorizar o dump; desligar a VM (sem salvar estado) para medir a folga do Mac.
+**VM desligada da rede — conferir a chave antes da cópia** e anotar o resultado privadamente; usar identidade age nativa dedicada legível só pelo operador, nunca uma chave colocada no compartilhamento. Só o destinatário público é comparado. Antes de desligar a VM, colher o inventário de tmpfs e pacote abaixo; transferir somente as medidas privadas para o Mac. Medir a folga do Mac com a VM desligada, sem salvar estado. Se usar uma VM de calibração, não confundir suas medidas com as da VM limpa de destino.
 
 ```bash
 set +x; set -euo pipefail; set +o history; unset HISTFILE; umask 077; ulimit -c 0
@@ -292,6 +292,38 @@ set +x; set -euo pipefail; set +o history; unset HISTFILE; umask 077; ulimit -c 
 ```
 
 **Mac — margem de validade do manifesto.** Trabalhar com relógios UTC sincronizados e conferir a referência de tempo independente da janela; sem confiança na hora, parar. Registrar em segundos limites superiores realistas para: `PREP7_SEC` (liberação da janela, ensaio, estimativa e preparativos), `DUMP7_SEC` (extração, compressão, cifra e fechamento DBA), `RESTORE7_SEC` (importação, conferências e baixa da VM), `ACEITE7_SEC` (revisão e aceite de Felippe) e `DESPACHO7_SEC` (aprovação 8C, bilhete e entrada do worker em `apply`). Incluir a disponibilidade dos operadores. Além desses limites reservar **no mínimo 900 s de folga** (`FOLGA7_SEC`; aumentar se necessário). Sem orçamento confiável ou se a soma não couber estritamente nas 24 h, não iniciar o backup. Não reduzir os valores para fazer a guarda passar.
+
+**VM limpa — inventário obrigatório antes do dump.** Rodar o bloco abaixo na VM descartável sem rede, no mesmo namespace de montagem do mysqld (conferir `/proc/<pid-do-mysqld>/ns/mnt` contra `/proc/self/ns/mnt`). Não o executar no N02. Fixar UUID, versão, caminhos canônicos esperados e identidade da montagem pelo inventário da VM. Guardar os resultados privadamente no Mac. Repetir na VM antes da importação; se ela reiniciar, revalidar configuração, caminhos e capacidade. O compartilhamento read-only da cifra **não** é um destino de escrita do MySQL.
+
+```bash
+set +x; set -euo pipefail; umask 077; export LC_ALL=C
+: "${RESTORE_UUID:?}" "${LAB_SOCK:?}" "${DATA_DIR:?}" "${TEMP_DIR:?}" "${MYSQLD_PID:?}"
+[[ $MYSQLD_PID =~ ^[1-9][0-9]*$ && -S $LAB_SOCK && $(wc -l < /proc/swaps) -eq 1 ]]
+self_mnt=$(readlink /proc/self/ns/mnt); db_mnt=$(readlink "/proc/$MYSQLD_PID/ns/mnt"); [[ -n $self_mnt && $self_mnt == "$db_mnt" ]]
+L=(/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C HOME=/nonexistent MYSQL_TEST_LOGIN_FILE=/nonexistent/.mylogin.cnf /usr/bin/mysql --no-defaults --protocol=SOCKET "--socket=$LAB_SOCK" --user=root --batch --raw --skip-column-names --skip-reconnect --max-allowed-packet=16777216)
+vmq(){ "${L[@]}" -e "$1"; }
+[[ $(vmq 'SELECT @@server_uuid') == "$RESTORE_UUID" && $(vmq 'SELECT @@global.innodb_file_per_table') == 1 ]]
+pidfile=$(vmq 'SELECT @@pid_file'); [[ $(cat -- "$pidfile") == "$MYSQLD_PID" ]]
+VM_SERVER_PACKET=$(vmq 'SELECT @@session.max_allowed_packet'); VM_PAGE=$(vmq 'SELECT @@innodb_page_size')
+mount_id=$(findmnt -rn -T "$DATA_DIR" -o ID); [[ -n $mount_id ]]
+ram_path(){
+  local p; p=$(realpath -e -- "$1") || return 1
+  [[ $(findmnt -rn -T "$p" -o FSTYPE) == tmpfs && $(findmnt -rn -T "$p" -o ID) == "$mount_id" ]]
+}
+[[ $(realpath -e -- "$(vmq 'SELECT @@datadir')") == "$DATA_DIR" && $(vmq 'SELECT @@tmpdir') == "$TEMP_DIR" ]]
+ram_path "$DATA_DIR"; ram_path "$TEMP_DIR"  # rota única de tmpdir; listas com vários destinos não passam
+for var in innodb_temp_tablespaces_dir innodb_undo_directory; do
+  p=$(vmq "SELECT @@global.$var"); [[ -n $p ]]; [[ $p == /* ]] || p=$DATA_DIR/$p; ram_path "$p"
+done
+# Escopo suportado: um único tablespace temporário global, já existente. Resolver só o caminho, não o sufixo de tamanho.
+spec=$(vmq 'SELECT @@innodb_temp_data_file_path'); [[ $spec != *';'* && $spec == *:* ]]; p=${spec%%:*}; [[ $p == /* ]] || p=$DATA_DIR/$p; ram_path "$p"
+files=$(vmq "SELECT PATH FROM information_schema.innodb_datafiles UNION ALL SELECT PATH FROM information_schema.innodb_session_temp_tablespaces;"); [[ -n $files ]]
+while IFS= read -r p; do [[ -n $p ]]; [[ $p == /* ]] || p=$DATA_DIR/$p; ram_path "$p"; done <<< "$files"
+VM_FREE=$(df -B1 --output=avail "$DATA_DIR" | awk 'NR==2{print $1}'); VM_AVAIL_RAM=$(awk '$1=="MemAvailable:"{printf "%.0f\n",$2*1024}' /proc/meminfo)
+printf 'UUID=%s pacote=%s pagina=%s mount_id=%s tmpfs_livre=%s RAM_disponivel=%s\n' "$RESTORE_UUID" "$VM_SERVER_PACKET" "$VM_PAGE" "$mount_id" "$VM_FREE" "$VM_AVAIL_RAM"
+```
+
+Confrontar também **os arquivos efetivos** de sistema, redo, doublewrite e de **cada** undo (inclusive tablespaces adicionais), temporários de sessão e globais com configuração/`INFORMATION_SCHEMA.FILES`, inventário de arquivos abertos do PID e `ram_path` para cada caminho. Incluir diretórios configurados para arquivos ainda não criados e qualquer `innodb_tmpdir` alternativo (vazio herda `tmpdir`). Não aceitar arquivo de dados/temporário apagado mas ainda aberto fora da montagem, symlink para disco, configuração desconhecida ou listagem sem privilégios. Nada de reconfigurar o servidor para passar. Registrar versão, DDL, página e opções pertinentes ao cálculo abaixo; `/proc/swaps` vazio exceto cabeçalho continua obrigatório.
 
 ```bash
 : "${PREP7_SEC:?}" "${DUMP7_SEC:?}" "${RESTORE7_SEC:?}" "${ACEITE7_SEC:?}" "${DESPACHO7_SEC:?}"
@@ -317,6 +349,12 @@ print(f'7B {etapa}: UTC={agora.isoformat()} vence={vence.isoformat()} reserva_s=
 if etapa=='dump': print(int((vence-timedelta(seconds=reserva)).timestamp()))  # limite exclusivo UTC, arredondado para baixo
 PY
 }
+# No próprio Mac, antes de abrir a janela: MAC_7B contém os blocos Bash do Mac completos
+# desta revisão (inclusive SQL7, REMOTE, COUNT_FILTER e o pipeline), sem Markdown nem segredos.
+# Conferir sua correspondência com o texto aprovado. Usar o /bin/bash nativo 3.2 do Mac,
+# não o Bash do Linux/Homebrew. Qualquer erro bloqueia open_window. -n não executa o roteiro.
+/bin/bash --version
+/bin/bash --noprofile --norc -n "${MAC_7B:?arquivo local revisado}" || exit 1
 # Ponto de decisão 1, imediatamente antes de liberar o DBA para abrir a janela.
 prazo7b abrir || exit 1
 ```
@@ -331,13 +369,13 @@ prazo7b abrir || exit 1
 
 ### 7B.2 — Vincular as leituras à janela e dimensionar
 
-**Mac — gerar SQL somente em memória.** Em **cada** chamada, ler novamente os bytes de `RUN/manifesto.json`, verificar o SHA independente e vincular site, schema, UUID e toda a lista **na ordem**, sem `[:3]`. O SQL nunca vai em `argv`, arquivo ou here-doc no N02. `plan` explica os mesmos caminhos sem executar o SELECT de conteúdo; `estimate` só devolve nomes, contagens e bytes. `dump` repete os limites e a guarda de ambiguidade **no snapshot que emitirá as linhas**, antes da primeira DDL/linha no fluxo. B inclui todos os pais do site com o compromisso; M/E exigem FK exata, N segue só M, O/S seguem M ou E só como contexto. Chave de mensagem compartilhada entre M/E, inclusive fora do site/campanha, ou vínculo equivalente pela collation mas não em bytes: parar, não escolher um dono. Não consultar as outras tabelas transacionais.
+**Mac — gerar SQL somente em memória.** Em cada chamada, vincular os bytes e a ordem do manifesto ao SHA, site e banco aprovados. `plan` explica os caminhos; `estimate` mede a seleção e recusa colisões; `dump` repete as guardas no snapshot antes do DDL ou de qualquer linha de conteúdo. N e O seguem só o ID SES de M, com igualdade binária. O UUID local de E não estabelece vínculo SES. Se qualquer chave de M/E casar com S pela collation do índice, parar: nunca exportar linhas de S. O grupo S permanece no fluxo com zero para não mudar os formatos. Colisão entre M/E ou vínculo de N/O com M apenas pela collation, sem igualdade em bytes, também impede o dump.
 
 ```bash
-SQL7=$(cat <<'PY'
+SQL7=''; IFS= read -r -d '' SQL7 <<'PY' || [[ $? == 1 && -n $SQL7 ]]
 import hashlib,json,re,sys
 from pathlib import Path
-mode,path,pin,site,db,uuid,ver,vendor,plugin,cap=sys.argv[1:]
+mode,path,pin,site,db,uuid,ver,vendor,plugin,cap,pkt,rowcap=sys.argv[1:]
 def need(ok):
     if not ok: raise SystemExit(1)
 def valid(p,s): return re.fullmatch(p,s,re.ASCII) is not None
@@ -346,7 +384,8 @@ m=json.loads(raw); need(m['version']==1 and (m['siteId'],m['databaseName'],m['se
 hs=[c['campaignSha256'] for c in m['campaigns']]; need(3<=len(hs)<=100 and len(hs)==len(set(hs)) and all(valid('[0-9a-f]{64}',h) for h in hs))
 need(valid('[A-Za-z0-9._-]{1,191}',site) and valid('[A-Za-z0-9_-]{1,64}',db) and valid('[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}',uuid))
 need(valid(r'8\.(0|4)\.[0-9]+([-+][A-Za-z0-9._+-]+)?',ver) and valid('MySQL [A-Za-z0-9 .()+_-]+',vendor) and valid('[a-z0-9_]+',plugin))
-need(mode in ('plan','estimate','dump') and valid('[0-9]{1,15}',cap) and (mode!='dump' or int(cap)>0))
+need(mode in ('packet','plan','estimate','dump') and valid('[0-9]{1,15}',cap) and (mode!='dump' or int(cap)>0))
+need(valid('[0-9]{4,8}',pkt) and 4096<=int(pkt)<=16777216 and int(pkt)%1024==0 and valid('[0-9]{1,7}',rowcap))
 T='NewsletterBatch NewsletterMessages NewsletterErrors NewsletterNotifications NewsletterNotificationOrphan SystemMails'.split()
 F=[v.split() for v in ('id siteId fromEmail contents batchId created','id messageId toEmail newsletterBatchId created formatedContents recipientData','id toEmail error created newsletterBatchId messageId formatedContents recipientData','id type notificationId messageId rawEvent timestamp created','id notificationId messageId type timestamp rawEvent reason created reconciledAt','id messageId fromEmail toEmail subject contents created updated status')]
 ix=['NewsletterBatch_siteId_idx','NewsletterMessages_newsletterBatchId_fkey','NewsletterErrors_newsletterBatchId_fkey','NewsletterNotifications_messageId_fkey','idx_newsletter_notification_orphans_message_reconciled_created','SystemMails_messageId_key']
@@ -372,6 +411,9 @@ sql("SET SESSION optimizer_switch='block_nested_loop=off,batched_key_access=off,
 sql('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ'); sql('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
 identity=f"BINARY VERSION()=BINARY '{ver}' AND BINARY @@version_comment=BINARY '{vendor}' AND BINARY DATABASE()=BINARY '{db}' AND LOWER(@@server_uuid)=LOWER('{uuid}') AND @@port=3306 AND BINARY CURRENT_USER()=BINARY 'root@localhost' AND @@global.log_raw=0 AND @@global.mandatory_roles='' AND @@lower_case_table_names=0 AND @@session.sql_quote_show_create=1 AND FIND_IN_SET('ANSI_QUOTES',@@session.sql_mode)=0 AND (SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost')='{plugin}'"
 guard(identity)
+if mode=='packet':
+    sql('SELECT @@session.max_allowed_packet'); sql('COMMIT'); sys.exit(0)
+guard(f'@@session.max_allowed_packet>={pkt}')
 sql("SET @msg_coll=(SELECT COLLATION_NAME FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='NewsletterMessages' AND COLUMN_NAME='messageId'), @fk_coll=(SELECT COLLATION_NAME FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='NewsletterBatch' AND COLUMN_NAME='id')")
 for i,t in enumerate(T):
     schema=f"TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{t}' AND BINARY TABLE_SCHEMA=BINARY DATABASE() AND BINARY TABLE_NAME=BINARY '{t}'"
@@ -398,7 +440,9 @@ for h in hs:
         # Índice UNIQUE por messageId nos dois lados: uma chave na outra classe já é ambígua, seja qual for o pai.
         other=3-i; cross=join(other,'z','z.messageId','x.messageId',T[other]+'_messageId_key')
         check_empty(b+x+cross,pred)
-        for j in ((3,4,5) if i==1 else (4,5)):
+        # A igualdade pela collation do índice já é uma colisão, inclusive para E.
+        check_empty(b+x+join(5,'z','z.messageId','x.messageId'),pred)
+        for j in ((3,4) if i==1 else ()):
             y=join(j,'y','y.messageId','x.messageId'); same='BINARY y.messageId=BINARY x.messageId'
             check_empty(b+x+y,pred+' AND NOT ('+same+')'); paths[h][j].append((b+x+y,pred+' AND '+same,'y'))
     for i,branches in enumerate(paths[h]):
@@ -407,14 +451,14 @@ for h in hs:
             weight='512+'+'+'.join(f'COALESCE(OCTET_LENGTH(CAST({c} AS BINARY)),0)+4' for c in cols)
             probe(f'COUNT(*),COALESCE(SUM({weight}),0),COALESCE(MAX({weight}),0)',src,p,'@n,@w,@peak')
             if mode!='plan':
-                sql(f'SET @n{i}=@n{i}+@n, @w{i}=@w{i}+@w'); guard('2*@peak+1024<LEAST(@@max_allowed_packet,67108864)')
+                sql(f'SET @n{i}=@n{i}+@n, @w{i}=@w{i}+@w'); guard(f'2*@peak+1024<{pkt}')  # inclui hex, prefixos, nomes e framing
                 if i==0: guard('@n>0')
     if mode!='plan': guard('+'.join(f'@n{i}' for i in range(6))+'<=1000000')
 total='+'.join(f'@w{i}' for i in range(6))
 if mode=='estimate':
     for i,t in enumerate(T): sql(f"SELECT '{t}',@n{i},@w{i}")
 elif mode=='dump':
-    guard(total+'<='+cap); sql("SELECT 'BEGIN7B'")
+    guard(total+'<='+cap); guard('+'.join(f'@n{i}' for i in range(6))+'<='+rowcap); sql("SELECT 'BEGIN7B'")
     for t in T: sql(f'SHOW CREATE TABLE `{t}`')
 if mode in ('plan','dump'):
     for h in hs:
@@ -422,16 +466,15 @@ if mode in ('plan','dump'):
             tag=f"'{h}','{T[i]}'"; counts=[stmt('COUNT(*)',s,p) for s,p,_ in branches]
             if mode=='plan':
                 for q in counts: sql('EXPLAIN FORMAT=TRADITIONAL '+q)
-            elif len(counts)==1: sql(counts[0].replace('SELECT ',"SELECT 'C',"+tag+',',1))
-            else: sql("SELECT 'C',"+tag+','+'+'.join('('+q+')' for q in counts))
-            for s,p,a in branches:  # Dois ramos disjuntos em O/S, um único C; sem UNION, DISTINCT ou spool.
+            elif i==5: sql("SELECT 'C',"+tag+',0')  # sem consulta de conteúdo a SystemMails
+            else: sql(counts[0].replace('SELECT ',"SELECT 'C',"+tag+',',1))
+            for s,p,a in branches:
                 vals=','.join(f"IFNULL(HEX(CAST({a}.`{c}` AS BINARY)),'-')" for c in F[i]); q=stmt("'R',"+tag+','+vals,s,p)
                 sql(('EXPLAIN FORMAT=TRADITIONAL ' if mode=='plan' else '')+q)
 guard(identity); sql('COMMIT')
 if mode=='dump': sql("SELECT 'END7B'")
 if mode=='plan': sql(f"SELECT 'PLAN7B',{nplan}")
 PY
-)
 ```
 
 **Rota fixa.** Transcrever `CID`, `W`, `CORTE` (epoch UTC) e `FILE_ID` (`dev:ino:uid:gid:modo:nlink` de `af_stat`) do recibo novo do DBA, não de uma busca por container. Confirmar `admin_state=owned`, `timed_step load_once`, `check_task`, opções e `q` de §3 nessa janela, sem disparo do watchdog. Os demais pins vêm do inventário independente. O stdin SSH só leva SQL gerado no Mac, direto à tarefa; stderr separado, sem captura. Não instalar script no N02.
@@ -440,10 +483,10 @@ PY
 for k in NODE SID SERVICE TASK IMAGE IMAGE_ID REPO_DIGEST CID W CORTE FILE_ID MYSQL_BIN SOCK SCHEMA UUID MYSQL_VERSION MYSQL_VENDOR ADMIN_PLUGIN; do
   [[ -n ${!k} ]]
 done
-REMOTE=$(cat <<'N02_BASH'
+REMOTE=''; IFS= read -r -d '' REMOTE <<'N02_BASH' || [[ $? == 1 && -n $REMOTE ]]
 set +x; set -euo pipefail; umask 077; ulimit -c 0
 unset HISTFILE; export LC_ALL=C
-[[ $# == 21 ]]; mode=$1; before=$2; budget=$3; shift 3
+[[ $# == 22 ]]; mode=$1; before=$2; budget=$3; pkt=$4; shift 4
 for k in NODE SID SERVICE TASK IMAGE IMAGE_ID REPO_DIGEST CID W CORTE FILE_ID MYSQL_BIN SOCK SCHEMA UUID MYSQL_VERSION MYSQL_VENDOR ADMIN_PLUGIN; do printf -v "$k" %s "$1"; shift; done
 [[ $(id -u) == 0 && $SERVICE =~ ^[a-zA-Z0-9._-]+$ && -n $SID ]]  # par SERVICE/SID do inventário independente
 [[ $CID =~ ^[0-9a-f]{64}$ && $W =~ ^/run/nucleo-dba\.([[:alnum:]]{8})$ ]]; suffix=${W##*.}
@@ -451,6 +494,17 @@ for k in NODE SID SERVICE TASK IMAGE IMAGE_ID REPO_DIGEST CID W CORTE FILE_ID MY
 [[ $SCHEMA =~ ^[A-Za-z0-9_-]{1,64}$ && $UUID =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]
 vendor_re='^MySQL [A-Za-z0-9 .()+_-]+$'
 [[ $MYSQL_VERSION =~ ^8\.(0|4)\.[0-9]+([-+][A-Za-z0-9._+-]+)?$ && $MYSQL_VENDOR =~ $vendor_re && $ADMIN_PLUGIN =~ ^[a-z0-9_]+$ ]]
+[[ $before =~ ^[1-9][0-9]{0,9}$ && $budget =~ ^[1-9][0-9]{0,4}$ && $mode =~ ^(packet|plan|estimate|dump)$ ]]
+[[ $pkt =~ ^[1-9][0-9]{3,7}$ ]] && (( pkt >= 4096 && pkt <= 16777216 && pkt%1024 == 0 )) || exit 1
+# Host SSH pinado, argumentos válidos, nenhum cliente iniciado. Conferir antes de tocar W:
+# o watchdog pode ter fechado a janela enquanto o SSH conectava.
+pre_time() {
+  local now; now=$(/usr/bin/date -u +%s) || exit 1; [[ $now =~ ^[1-9][0-9]{0,9}$ ]] || exit 1
+  if (( now >= before || now+5 >= CORTE )); then
+    if [[ $mode == dump ]]; then printf '7B/1 REFUSED\n'; exit 78; fi; exit 1
+  fi
+}
+pre_time
 [[ $SOCK == /* && $MYSQL_BIN == /* && -d $W && ! -L $W ]]
 exec 7<"$W/lock"; flock -n -x 7
 [[ /proc/self/fd/7 -ef $W/lock ]]; mapfile -t pin <"$W/CID"
@@ -459,7 +513,7 @@ D=(/usr/bin/docker --host=unix:///var/run/docker.sock)
 X=("${D[@]}" exec --user=0:0 "$CID" /usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin HOME=/nonexistent MYSQL_HISTFILE=/dev/null MYSQL_TEST_LOGIN_FILE=/nonexistent/.mylogin.cnf /bin/sh -c 'ulimit -c 0 && exec "$@"' sh)
 cnf=/dev/shm/retention-admin.$suffix/admin.cnf
 check() {
-  [[ $(date -u +%s) -lt $CORTE && -d $W && /proc/self/fd/7 -ef $W/lock ]]
+  [[ -d $W && /proc/self/fd/7 -ef $W/lock ]]
   systemctl is-active --quiet "nucleo-dba-clean-$suffix.timer"
   [[ $("${D[@]}" info -f '{{.Swarm.NodeID}} {{.Swarm.ControlAvailable}}') == "$NODE true" ]]
   [[ $("${D[@]}" service inspect -f '{{.ID}} {{.Spec.TaskTemplate.ContainerSpec.Image}}' "$SERVICE") == "$SID $IMAGE" ]]
@@ -476,8 +530,8 @@ check
 v=$("${X[@]}" /usr/bin/timeout --version); [[ $v == 'timeout (GNU coreutils)'* ]]
 # Só este exec herda stdin SSH. Os checks sem -i não consomem SQL. Não usar --raw, -e, --force nem reconexão.
 XI=("${D[@]}" exec -i --user=0:0 "$CID" /usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin HOME=/nonexistent MYSQL_HISTFILE=/dev/null MYSQL_TEST_LOGIN_FILE=/nonexistent/.mylogin.cnf)
-opts=("--defaults-file=$cnf" --protocol=SOCKET "--socket=$SOCK" --user=root "--database=$SCHEMA" --default-character-set=utf8mb4 --batch --quick --skip-column-names --skip-reconnect --skip-force --max-allowed-packet=64M)
-[[ $before =~ ^[1-9][0-9]{0,9}$ && $budget =~ ^[1-9][0-9]{0,4}$ && $mode =~ ^(plan|estimate|dump)$ ]]
+opts=("--defaults-file=$cnf" --protocol=SOCKET "--socket=$SOCK" --user=root "--database=$SCHEMA" --default-character-set=utf8mb4 --batch --quick --skip-column-names --skip-reconnect --skip-force "--max-allowed-packet=$pkt")
+pre_time
 # Código estático; sem substituição de comando/here-doc no host N02 para construir/transportar SQL.
 supervise='ulimit -c 0; before=$1; cut=$2; budget=$3; final=$4; mode=$5; shift 5
 now=$(/usr/bin/date -u +%s); case $now in ""|*[!0-9]*) exit 70;; esac
@@ -496,22 +550,29 @@ host_now=$(date -u +%s); wait_s=$(( CORTE-host_now ))
 if (( wait_s<=0 )); then if [[ $mode == dump ]]; then printf '7B/1 REFUSED\n'; exit 78; fi; exit 1; fi
 /usr/bin/timeout --kill-after=2s "${wait_s}s" "${XI[@]}" /bin/sh -eu -c "$supervise" sh \
   "$before" "$CORTE" "$budget" "$final" "$mode" "$MYSQL_BIN" "${opts[@]}"
-check  # se falhar mesmo depois de END7B, o SSH não confirma sucesso
+[[ $(date -u +%s) -lt $CORTE ]]; check  # pós-cliente nunca emite REFUSED, nem após END7B
 N02_BASH
-)
 remote() (
   set +e; set -o pipefail; local mode=$1 before=$CORTE budget=$PREP7_SEC cap=0 sql cmd; local -a rc
   if [[ $mode == dump ]]; then before=${DUMP_BEFORE:?}; budget=$DUMP7_SEC; cap=${SCOPE_MAX:?}; fi
   # Validar e finalizar a geração no Mac ANTES de invocar SSH; builtin printf, sem exec/ARG_MAX do SQL.
-  sql=$(python3 -I -c "$SQL7" "$mode" "$RUN/manifesto.json" "$MANIFEST_SHA" "$NUCLEO_SITE_ID" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN" "$cap" 2>/dev/null) || return 1
+  sql=$(python3 -I -c "$SQL7" "$mode" "$RUN/manifesto.json" "$MANIFEST_SHA" "$NUCLEO_SITE_ID" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN" "$cap" "${PACKET7:?}" "${ROW_MAX:-0}" 2>/dev/null) || return 1
   # argv remoto só com programa fixo e metadados não secretos; shlex.quote para o shell de login SSH.
   cmd=$(python3 -I -c 'import shlex,sys; print("sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/bash --noprofile --norc -c "+" ".join(map(shlex.quote,sys.argv[1:])))' \
-    "$REMOTE" bash "$mode" "$before" "$budget" "$NODE" "$SID" "$SERVICE" "$TASK" "$IMAGE" "$IMAGE_ID" "$REPO_DIGEST" "$CID" "$W" "$CORTE" "$FILE_ID" "$MYSQL_BIN" "$SOCK" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN") || return 1
+    "$REMOTE" bash "$mode" "$before" "$budget" "$PACKET7" "$NODE" "$SID" "$SERVICE" "$TASK" "$IMAGE" "$IMAGE_ID" "$REPO_DIGEST" "$CID" "$W" "$CORTE" "$FILE_ID" "$MYSQL_BIN" "$SOCK" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN") || return 1
   builtin printf '%s\n' "$sql" | "${SSH[@]}" "$N02" "$cmd" 2>/dev/null
   rc=("${PIPESTATUS[@]}"); (( rc[1]==0 )) || return "${rc[1]}"  # 78 do SSH prevalece sobre SIGPIPE; filtro exige REFUSED + EOF.
   (( rc[0]==0 )) || return 1
 )
 # EXPLAIN tradicional (12 campos); não persistir planos/refs/constantes. Sem scan, spool, hash join ou filesort.
+# Ambos os clientes têm limite explícito de 16 MiB para a leitura escalar inicial; sem depender do default.
+# VM_SERVER_PACKET vem do inventário da VM limpa em 7B.1. Usar o menor dos quatro limites em bytes.
+PACKET7=16777216; SOURCE_SERVER_PACKET=$(remote packet) || exit 1
+for lim in "$SOURCE_SERVER_PACKET" "${VM_SERVER_PACKET:?}"; do
+  [[ $lim =~ ^[1-9][0-9]{3,9}$ ]] && (( lim >= 4096 && lim%1024 == 0 )) || exit 1
+  if (( lim < PACKET7 )); then PACKET7=$lim; fi
+done
+readonly PACKET7  # registrar no Mac e entregar à VM por registro privado independente
 remote plan | python3 -I -c 'import sys
 n=0; done=False
 for line in sys.stdin.buffer:
@@ -524,20 +585,35 @@ if not done: sys.exit(1)' || exit 1
 (set -C; remote estimate > "$RUN/alocacao.tsv") || exit 1
 ```
 
-**Gate de espaço, antes de `remote dump`.** Não usar `TABLE_ROWS`, `DATA_LENGTH`, tamanho de exportação de toda a instância ou uma taxa esperada de compressão. A estimativa escopada mede `OCTET_LENGTH(CAST(col AS BINARY))` de **cada** campo da projeção; reserva mais 512 bytes por linha e quatro por campo inclusive NULL. O snapshot do dump não pode superar o peso total aceito na estimativa, os tetos de linhas, nem a maior linha permitida pelo protocolo. Dimensionar ainda dicionários, índices, InnoDB, temporários e sistema da VM; aumentar os pisos conforme avaliação independente. Confirmar estabilidade de DDL/índices, charset utf8mb4 dos campos textuais, planos de loops indexados, ausência de log/spool/swap e orçamento de undo/tempo com o DBA. Os limites técnicos (100 campanhas, 1 milhão de visitas ao índice do site por passagem, 1 milhão de linhas selecionadas, orçamento do otimizador de 10 milhões por join) não substituem o orçamento operacional. Em recusa, não aumentar limites nem criar índice/tabela temporária na janela.
+**Gate de espaço, antes de `remote dump`.** O peso é a soma dos comprimentos em bytes dos campos da seleção, mais 512 bytes por linha e quatro por campo; não usar a alocação total do banco. `3×peso+1 GiB` é **piso**, não prova de capacidade. A seleção do dump deve respeitar tanto o peso quanto a quantidade de linhas dimensionados. DDL, índices e configuração ficam estáveis durante a janela. Mantêm-se o orçamento DBA de tempo/undo e as proibições de spool/log; a exceção de swap é só a da 7B.1.
+
+**Memória de cálculo privada (Mac/VM, antes do dump).** A partir de `alocacao.tsv`, usar `N` total de linhas e `W` peso total como envelope: o snapshot pode redistribuir linhas entre tabelas, portanto usar o pior DDL/índice das seis, ou provar limites equivalentes por tabela. Guardar DDL e índices revisados, `@@innodb_page_size`, formato de linha, unidade de extensão/crescimento, versão, configuração e plano da consulta exata de 7B.4. Preparar `plano-paginas.tsv` com uma linha `rubrica<TAB>páginas` para cada rubrica abaixo, em páginas físicas da VM, **crescimento adicional máximo** além do baseline limpo. Não contar espaço livre de um arquivo como se fosse livre no tmpfs.
+
+- `dados`: para o clustered index, orçar folhas, níveis internos, páginas de overflow de TEXT/LONGTEXT, diretórios e arredondamento por extensão/arquivo. Começar com até uma folha por registro, mais páginas internas e arredondamento; para cada campo externalizável, incluir `ceil(bytes/carga_útil_por_página)` (se usar só W, somar uma página de arredondamento por campo por linha). Não usar `W/page_size` como número de páginas físicas.
+- `indices`: para **cada** índice secundário/UNIQUE da definição efetiva, incluir entrada da chave mais a PK, splits, folhas e níveis internos. Um envelope pessimista é uma folha por entrada e até uma página interna por folha, além das raízes, extensões reservadas e alocação mínima das seis tabelas. Registrar contagem de índices e páginas separadamente; não orçar só os índices de junção.
+- `undo_redo`: dimensionar para **um único COMMIT de N inserts**, não um commit por linha. Somar teto de undo por inserção/chave no DDL e versão fixados, cabeçalhos, crescimento por extensão, redo/doublewrite e dicionário. `innodb_max_undo_log_size` é gatilho de truncamento, não limite rígido. `temporarios`: somar temporários globais e de sessão, DDL, arquivos de sort e mmap; `tmp_table_size` isolado não limita o conjunto.
+- `cobertura`: no plano revisado da VM, enumerar cada CTE materializada, join, agrupamento por PK, DISTINCT e ordenação. Para cada intermediário anotar cardinalidade máxima, largura máxima (PK binária, SHA, posições, contadores e overhead reais), índices e cópias/sort runs simultâneos. Arredondar em páginas/extensões e somar; incluir spill mesmo com a VM sem swap. `reserva`: arquivos de controle e demais crescimentos simultâneos; RAM de processo/cache **fora** do tmpfs entra separadamente em `VM_PROCESS_RAM`.
+
+Para cada parcela, guardar os fatores, unidades e a origem do teto (layout/limite efetivo da versão), e confrontar com a ocupação máxima em ensaio sintético **na VM isolada do Mac**, mesmo DDL, índices, parâmetros, transação e consulta de cobertura. Uma medição média, um valor escolhido pelo operador ou só um ensaio menor não demonstram teto. A reserva deve cobrir o pior caso no envelope aceito, inclusive espaço já usado por outros arquivos do tmpfs exclusivo. Se não for possível justificar qualquer parcela ou caminho, **não autorizar o dump**. Estes cálculos e seu aceite não mudam o recibo da 8C.
 
 ```bash
 : "${VM_PARENT:?}" "${CIPHER_MAX:?}" "${VM_DATA:?}" "${VM_RAM:?}" "${VM_DISK:?}" "${HOST_KEEP:?}" "${RAM_KEEP:?}"
-SCOPE_MAX=$(python3 -I - "$RUN" "$VM_PARENT" "$CIPHER_MAX" "$VM_DATA" "$VM_RAM" "$VM_DISK" "$HOST_KEEP" "$RAM_KEEP" "${TABLES[@]}" <<'PY'
+: "${VM_PAGE:?}" "${VM_FREE:?}" "${VM_AVAIL_RAM:?}" "${VM_PROCESS_RAM:?}"
+ROW_MAX=$(awk -F '\t' '{n+=$2} END{printf "%.0f\n",n}' "$RUN/alocacao.tsv"); readonly ROW_MAX
+SCOPE_MAX=$(python3 -I - "$RUN" "$VM_PARENT" "$CIPHER_MAX" "$VM_DATA" "$VM_RAM" "$VM_DISK" "$HOST_KEEP" "$RAM_KEEP" "$VM_PAGE" "$VM_FREE" "$VM_AVAIL_RAM" "$VM_PROCESS_RAM" "$ROW_MAX" "${TABLES[@]}" <<'PY'
 import os,re,subprocess,sys
 from pathlib import Path
-run,vm=sys.argv[1:3]; budgets=sys.argv[3:9]; tables=sys.argv[9:]
+run,vm=sys.argv[1:3]; budgets=sys.argv[3:14]; tables=sys.argv[14:]
 if not all(re.fullmatch(r'[1-9][0-9]*',x) for x in budgets): sys.exit('Orçamento inválido')
-cipher,data,ram,disk,keep,rkeep=map(int,budgets)
+cipher,data,ram,disk,keep,rkeep,page,vmfree,available,process,n=map(int,budgets)
 rows=[x.split('\t') for x in (Path(run)/'alocacao.tsv').read_text('ascii').splitlines()]
 if [r[0] for r in rows]!=tables or not all(len(r)==3 and all(re.fullmatch(r'[0-9]+',s) for s in r[1:]) for r in rows): sys.exit('Estimativa incompleta')
 weight=sum(int(r[2]) for r in rows); gib=1<<30
-if not 0<weight<10**15 or cipher<4*weight+gib or data<3*weight+gib or ram<data+2*gib: sys.exit('Orçamento insuficiente')
+items=[x.split('\t') for x in (Path(run)/'plano-paginas.tsv').read_text('ascii').splitlines()]
+if [x[0] for x in items]!=['dados','indices','undo_redo','temporarios','cobertura','reserva'] or not all(len(x)==2 and re.fullmatch('[1-9][0-9]*',x[1]) for x in items): sys.exit('Falta teto por rubrica')
+if page not in (4096,8192,16384,32768,65536) or n!=sum(int(x[1]) for x in rows) or not 0<n<=1000000: sys.exit('Envelope divergente')
+bound=page*sum(int(x[1]) for x in items); need=max(3*weight+gib,bound)
+if not 0<weight<10**15 or cipher<4*weight+gib or data<need or vmfree<data or available<data+process or ram<data+max(2*gib,process): sys.exit('Não cabe no tmpfs/RAM da VM; sem dump')
 def free(path):
     fs=os.statvfs(path); return fs.f_frsize*fs.f_bavail
 if min(free(run),free(vm))<cipher+disk+keep: sys.exit('Espaço insuficiente no Mac/UTM')
@@ -555,14 +631,15 @@ readonly SCOPE_MAX
 O dump lógico usa o cliente `mysql` em uma conexão: `mysqldump --where` não fornece seis predicados distintos na mesma transação. Não fazer seis dumps, não criar views/tabelas no proxy e não exportar tabelas inteiras para depois filtrar no Mac. Só a projeção escopada da 7B.2 cruza o SSH. `C` é a contagem de origem na mesma transação das linhas `R`; o Mac exige ordem, quantidade, vínculos e rodapé após `COMMIT`. Uma quebra do fluxo não vira backup. O DDL é das seis tabelas, **os dados não**. O filtro só emite SQL para o pipe de gzip → age, nunca em disco, console ou relatório. Os TSV privados contêm contagens e compromissos, não chaves de linha ou conteúdo. O recibo compacto da 8C permanece no formato aprovado.
 
 ```bash
-COUNT_FILTER=$(cat <<'PY'
+COUNT_FILTER=''; IFS= read -r -d '' COUNT_FILTER <<'PY' || [[ $? == 1 && -n $COUNT_FILTER ]]
 import hashlib,json,os,re,sys
 from pathlib import Path
-T=[t.encode('ascii') for t in sys.argv[3:]]
+pkt=int(sys.argv[3]); T=[t.encode('ascii') for t in sys.argv[4:]]
 F=[v.encode().split() for v in ('id siteId fromEmail contents batchId created','id messageId toEmail newsletterBatchId created formatedContents recipientData','id toEmail error created newsletterBatchId messageId formatedContents recipientData','id type notificationId messageId rawEvent timestamp created','id notificationId messageId type timestamp rawEvent reason created reconciledAt','id messageId fromEmail toEmail subject contents created updated status')]
 def need(ok):
     if not ok: raise ValueError()
-def line(cap=64<<20):
+def line(cap=None):
+    cap=min(pkt-1,cap if cap is not None else pkt-1)
     b=sys.stdin.buffer.readline(cap+1); need(0<len(b)<=cap and b.endswith(b'\n')); return b[:-1]
 out=sys.stdout.buffer.write
 try:
@@ -580,13 +657,13 @@ try:
         ddl=enc.replace(b'\\n',b'\n'); need(ddl.startswith(b'CREATE TABLE `'+t+b'` (\n') and not re.search(rb"[^A-Za-z0-9_` (),='\n]|\b(?:SELECT|DATA DIRECTORY|INDEX DIRECTORY|TABLESPACE|PARTITION|CONNECTION|COMMENT|AS)\b",ddl,re.I))
         need(re.fullmatch(rb'\) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4(?: COLLATE=utf8mb4_[a-z0-9_]+)?',ddl.splitlines()[-1]))
         decl=re.findall(rb'^  `([a-zA-Z0-9_]+)` ',ddl,re.M); need(len(decl)==len(cols) and set(decl)==set(cols))
-        out(ddl+b';\n')
+        need(len(ddl)+16<pkt); out(ddl+b';\n')
     counts=[0]*6; matrix=[]; out(b'START TRANSACTION;\n')
     for h in hs:
         v=[]; parents=set(); mids=set(); eids=set()
         for k,(t,cols) in enumerate(zip(T,F)):
             tag=[h,t]; c=line(512).split(b'\t'); need(c[:3]==[b'C',*tag] and len(c)==4 and re.fullmatch(b'0|[1-9][0-9]{0,6}',c[3]))
-            n=int(c[3]); need((k!=0 or n>0) and sum(counts)+n<=1000000); counts[k]+=n; v.append(n)
+            n=int(c[3]); need((k!=0 or n>0) and (k!=5 or n==0) and sum(counts)+n<=1000000); counts[k]+=n; v.append(n)
             prefix=b'INSERT INTO `'+t+b'` (`'+b'`,`'.join(cols)+b'`) VALUES ('
             for _ in range(n):
                 parts=line().split(b'\t'); need(parts[:3]==[b'R',*tag] and len(parts)==3+len(cols)); vals=parts[3:]; d=dict(zip(cols,vals))
@@ -596,9 +673,9 @@ try:
                     need(d[b'id'] not in parents); parents.add(d[b'id'])
                 elif k in (1,2):
                     mid=d[b'messageId']; need(d[b'newsletterBatchId'] in parents and mid not in mids and mid not in eids); (mids if k==1 else eids).add(mid)
-                else: need(d[b'messageId'] in mids or (k in (4,5) and d[b'messageId'] in eids))
+                else: need(k in (3,4) and d[b'messageId'] in mids)
                 # Hex preserva valores, inclusive aspas, bytes de controle, vazio e NULL distinto; não interpretar dados como SQL.
-                out(prefix+b','.join(b'NULL' if x==b'-' else b"X'"+x+b"'" for x in vals)+b');\n')
+                ins=prefix+b','.join(b'NULL' if x==b'-' else b"X'"+x+b"'" for x in vals)+b');\n'; need(len(ins)+16<pkt); out(ins)
         matrix.append((h,v))
     need(line(64)==b'END7B' and sys.stdin.buffer.read(1)==b''); out(b'COMMIT;\n'); sys.stdout.buffer.flush()
     with os.fdopen(3,'wb') as totals, os.fdopen(5,'wb') as compact, os.fdopen(6,'wb') as six:
@@ -607,7 +684,6 @@ try:
             fields=[h,*[str(n).encode() for n in v]]; six.write(b'\t'.join(fields)+b'\n'); compact.write(b'\t'.join(fields[:5])+b'\n')
 except Exception: sys.exit(1)  # sem amostras/diagnóstico bruto; falha impede promoção da cifra
 PY
-)
 # Só bytes já cifrados chegam a este gravador; criação exclusiva, teto e fsync.
 CIPHER_SINK='import hashlib,json,os,sys
 p,n=sys.argv[1:]; left=int(n); h=hashlib.sha256()
@@ -626,7 +702,7 @@ set -C
 # Ponto de decisão 2: nenhuma leitura de payload, criação de .partial ou pipeline antes deste OK.
 DUMP_BEFORE=$(prazo7b dump) || { printf 'Sem dump: pedir fechamento DBA, confirmar limpeza e voltar a 8B.\n' >&2; exit 1; }
 set +e
-remote dump | python3 -I -c "$COUNT_FILTER" "$RUN/manifesto.json" "$MANIFEST_SHA" "${TABLES[@]}" 5>"$RUN/campanhas-dump.tsv" 3>"$RUN/snapshot-counts.tsv" 6>"$RUN/cobertura-seis.tsv" 2>/dev/null |
+remote dump | python3 -I -c "$COUNT_FILTER" "$RUN/manifesto.json" "$MANIFEST_SHA" "$PACKET7" "${TABLES[@]}" 5>"$RUN/campanhas-dump.tsv" 3>"$RUN/snapshot-counts.tsv" 6>"$RUN/cobertura-seis.tsv" 2>/dev/null |
   gzip -c 2>/dev/null | age -r "$RECIPIENT" 2>/dev/null | python3 -I -c "$CIPHER_SINK" "$PART" "$CIPHER_MAX" 2>/dev/null
 rc=("${PIPESTATUS[@]}"); set -e  # primeira instrução: SSH/remoto, filtro, gzip, age, gravador
 [[ ${#rc[@]} == 5 ]] || exit 1
@@ -730,13 +806,16 @@ set +x; set -euo pipefail; set +o history; unset HISTFILE; umask 077; ulimit -c 
 [[ ,$(findmnt -T "$LAB" -n -o OPTIONS), == *,ro,* ]]
 [[ $VM_DATA =~ ^[1-9][0-9]*$ ]]; mem=$(awk '$1=="MemAvailable:" {print $2}' /proc/meminfo)
 space=$(df -B1 --output=avail "$DATA_DIR" | awk 'NR==2 {print $1}')
-(( mem*1024 >= VM_DATA && space >= VM_DATA ))
+[[ ${VM_PROCESS_RAM:?do plano da VM} =~ ^[1-9][0-9]*$ ]]
+(( mem*1024 >= VM_DATA+VM_PROCESS_RAM && space >= VM_DATA ))
 [[ $(age-keygen -y "$IDENTITY" 2>/dev/null) == "$RECIPIENT" ]]
 file=$LAB/snapshot.sql.gz.age
 [[ -f $file && ! -L $file && $(stat -c '%s' "$file") == "$BYTES" ]]
 sum=$(sha256sum < "$file"); [[ ${sum%% *} == "$HASH" ]]
-M=(/usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin HOME=/nonexistent MYSQL_HISTFILE=/dev/null MYSQL_TEST_LOGIN_FILE=/nonexistent/.mylogin.cnf /usr/bin/mysql --no-defaults --protocol=SOCKET "--socket=$LAB_SOCK" --user=root --batch --raw --skip-column-names --skip-reconnect --local-infile=0)
+[[ ${PACKET7:?pin do Mac} =~ ^[1-9][0-9]{3,7}$ ]] && (( PACKET7>=4096 && PACKET7<=16777216 && PACKET7%1024==0 )) || exit 1
+M=(/usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin HOME=/nonexistent MYSQL_HISTFILE=/dev/null MYSQL_TEST_LOGIN_FILE=/nonexistent/.mylogin.cnf /usr/bin/mysql --no-defaults --protocol=SOCKET "--socket=$LAB_SOCK" --user=root --batch --raw --skip-column-names --skip-reconnect --local-infile=0 "--max-allowed-packet=$PACKET7")
 query() { "${M[@]}" -e "$1" 2>/dev/null; }
+v=$(query 'SELECT @@session.max_allowed_packet'); [[ $v =~ ^[1-9][0-9]+$ ]] && (( v>=PACKET7 )) || exit 1
 actual=$(query 'SELECT @@server_uuid,VERSION(),@@version_comment,CURRENT_USER(),@@global.log_bin,@@global.general_log,@@global.slow_query_log,@@global.tmpdir,@@global.datadir;')
 expected=$(printf '%s\t%s\t%s\troot@localhost\t0\t0\t0\t%s\t%s/' "$RESTORE_UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$TEMP_DIR" "$DATA_DIR")
 [[ $actual == "$expected" ]]
@@ -768,7 +847,7 @@ while IFS= read -r h; do
 done <<< "$ids"
 [[ $(printf '%s\n' "$ids" | sort -u | wc -l) -eq $pos ]]
 # Cada ramo começa na tabela física inteira; LEFT JOIN conserva inclusive a PK sem dono.
-# UNION em ctx deduplica M/E *do mesmo dono*; não escolher um dono arbitrário em colisão.
+# S não pode conter linhas; O tem o mesmo vínculo SES de N, nunca por E.
 seis=$(query "USE retention_7b_test; WITH a(pos,h) AS ($approved),
 b AS (SELECT CAST(b0.id AS BINARY) pk,a.h FROM NewsletterBatch b0 LEFT JOIN a
       ON BINARY b0.siteId=BINARY '$site' AND BINARY SHA2(b0.batchId,256)=BINARY a.h),
@@ -776,17 +855,16 @@ m AS (SELECT CAST(m0.id AS BINARY) pk,CAST(m0.messageId AS BINARY) mid,b.h FROM 
       LEFT JOIN b ON CAST(m0.newsletterBatchId AS BINARY)=b.pk),
 e AS (SELECT CAST(e0.id AS BINARY) pk,CAST(e0.messageId AS BINARY) mid,b.h FROM NewsletterErrors e0
       LEFT JOIN b ON CAST(e0.newsletterBatchId AS BINARY)=b.pk),
-ctx AS (SELECT mid,h FROM m UNION SELECT mid,h FROM e),
 physical7(t,pk,h) AS (
   SELECT 1,pk,h FROM b UNION ALL SELECT 2,pk,h FROM m UNION ALL SELECT 3,pk,h FROM e
   UNION ALL SELECT 4,CAST(n.id AS BINARY),m.h FROM NewsletterNotifications n LEFT JOIN m ON CAST(n.messageId AS BINARY)=m.mid
-  UNION ALL SELECT 5,CAST(o.id AS BINARY),ctx.h FROM NewsletterNotificationOrphan o LEFT JOIN ctx ON CAST(o.messageId AS BINARY)=ctx.mid
-  UNION ALL SELECT 6,CAST(s.id AS BINARY),ctx.h FROM SystemMails s LEFT JOIN ctx ON CAST(s.messageId AS BINARY)=ctx.mid),
+  UNION ALL SELECT 5,CAST(o.id AS BINARY),m.h FROM NewsletterNotificationOrphan o LEFT JOIN m ON CAST(o.messageId AS BINARY)=m.mid
+  UNION ALL SELECT 6,CAST(s.id AS BINARY),NULL FROM SystemMails s),
 own7 AS (SELECT t,pk,COUNT(DISTINCT h) donos,MIN(h) h FROM physical7 GROUP BY t,pk)
 SELECT a.h,COUNT(CASE WHEN t=1 THEN 1 END),COUNT(CASE WHEN t=2 THEN 1 END),COUNT(CASE WHEN t=3 THEN 1 END),
        COUNT(CASE WHEN t=4 THEN 1 END),COUNT(CASE WHEN t=5 THEN 1 END),COUNT(CASE WHEN t=6 THEN 1 END)
 FROM a LEFT JOIN own7 ON own7.h=a.h WHERE NOT EXISTS (SELECT 1 FROM own7 WHERE donos<>1)
-  AND NOT EXISTS (SELECT 1 FROM ctx GROUP BY mid HAVING COUNT(DISTINCT h)>1)
+  AND NOT EXISTS (SELECT 1 FROM NewsletterMessages m0 JOIN NewsletterErrors e0 ON e0.messageId=m0.messageId)
 GROUP BY a.pos,a.h HAVING COUNT(CASE WHEN t=1 THEN 1 END)>0 ORDER BY a.pos;")
 [[ -n $seis && $(printf '%s\n' "$seis" | cut -f1) == "$ids" ]]
 printf '%s\n' "$seis" | cmp -s - "$LAB/cobertura-seis.tsv"
@@ -1175,7 +1253,7 @@ Preservar todos os registros. Só com a conclusão e **novo aceite explícito** 
 
 **Recuperação de DADOS — por campanha, sem replay.** Não confundir a retirada de 8D com recuperação de dados. Manter a pausa e o timer parado. Se houve rollback antes do commit, não reinserir nada. Em commit incerto, primeiro reconciliar recibos e leituras independentes do proxy/Ghost; nem zero pais nem totais iguais provam quais linhas foram excluídas. Sem prova das linhas e de seus vínculos, registrar o limite e parar antes de DML.
 
-1. Partir do recibo **daquela onda**. Conferir os quatro SHA-256 pelos pins do aceite privado: bytes do manifesto, cifra (também tamanho/custódia), compacto e `cobertura-seis.tsv`. Restaurar o único cifrado **offline** em nova VM isolada. Repetir 7B.4: exatamente um dono por PK de cada tabela, seis totais iguais aos do recibo privado e B/M/E/N/O/S de **todas** as campanhas iguais aos do TSV pinado no mesmo aceite; B/M/E/N também iguais aos do compacto. O e S são contexto de colisão/vínculo de `messageId` (via M **ou** E), não linhas excluídas pela rotina. Selecionar dentre as campanhas da onda somente a da recuperação aprovada, pelo tenant e compromisso, não por nome. Na VM usar parâmetros vinculados pelo cliente e o mesmo prefixo `WITH` em cada consulta:
+1. Partir do recibo **daquela onda**. Conferir os quatro SHA-256 pelos pins do aceite privado: bytes do manifesto, cifra (também tamanho/custódia), compacto e `cobertura-seis.tsv`. Restaurar o único cifrado **offline** em nova VM isolada. Repetir 7B.4: exatamente um dono por PK de cada tabela, seis totais iguais aos do recibo privado e B/M/E/N/O/S de **todas** as campanhas iguais aos do TSV pinado no mesmo aceite; B/M/E/N também iguais aos do compacto. O só pode ter vínculo SES comprovado por M; S precisa estar vazia. Nenhuma das duas é fonte de linhas a reinserir na recuperação. Selecionar dentre as campanhas da onda somente a da recuperação aprovada, pelo tenant e compromisso, não por nome. Na VM usar parâmetros vinculados pelo cliente e o mesmo prefixo `WITH` em cada consulta:
 
    ```sql
    WITH pais AS (SELECT id FROM NewsletterBatch WHERE BINARY siteId=BINARY ? AND BINARY SHA2(batchId,256)=BINARY ?)
