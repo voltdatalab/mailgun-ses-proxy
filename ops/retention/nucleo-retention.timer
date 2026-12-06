@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Núcleo newsletter retention (no missed-run replay)
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 UTC
+AccuracySec=1s
+Persistent=false
+Unit=nucleo-retention@nightly.service
+
+[Install]
+WantedBy=timers.target

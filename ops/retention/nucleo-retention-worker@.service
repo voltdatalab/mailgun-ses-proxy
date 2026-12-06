@@ -1,0 +1,36 @@
+[Unit]
+Description=Núcleo newsletter retention worker (%i)
+# Instance is the controller's invocation ID and fixed mode. Never start directly.
+AssertPathExists=/run/netns/.nucleo-retention-state/%i/ready
+
+[Service]
+Type=oneshot
+User=nuclia
+WorkingDirectory=/opt/nucleo-retention/release
+StateDirectory=nucleo-retention
+StateDirectoryMode=0700
+Environment=RETENTION_MODE=simulate RETENTION_LIMIT=10
+EnvironmentFile=/etc/nucleo-retention/pins.env
+Environment=AWS_PROFILE=nucleo-retention
+LoadCredential=aws-credentials:/etc/nucleo-retention/secrets/aws-credentials
+LoadCredential=proxy-password:/etc/nucleo-retention/secrets/proxy-password
+LoadCredential=telegram-token:/etc/nucleo-retention/secrets/telegram-token
+NetworkNamespacePath=/run/netns/nucleo-retention-proxy
+# Fail closed even if the OS did not apply network namespacing. Pass mode as data.
+ExecStart=/bin/sh -ec 'test /proc/self/ns/net -ef /run/netns/nucleo-retention-proxy; exec /bin/sh /opt/nucleo-retention/release/ops/retention/run-unit.sh "$${1#*-}"' retention-worker %i
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+InaccessiblePaths=-/run/docker.sock -/run/containerd
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+MemoryMax=512M
+MemorySwapMax=0
+Restart=no
+TimeoutStartSec=50min
