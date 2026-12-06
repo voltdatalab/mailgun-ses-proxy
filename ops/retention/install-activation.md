@@ -247,7 +247,7 @@ Felippe revisa o arquivo completo, os pins, a validade de 24 h e as três primei
 
 ## Fase 7B — backup único pré-ativação e prova de restauração no Mac
 
-**Ordem: 7 → 8A/8B (descoberta e aprovação do SHA por Felippe) → 7B (esta seção) → 8C → 8D.** Sem o manifesto aprovado, não abrir a janela DBA nem fazer backup. Felippe autoriza uma única fotografia lógica das seis tabelas inteiras do **proxy**, não do Ghost: `NewsletterBatch`, `NewsletterMessages`, `NewsletterErrors`, `NewsletterNotifications`, `NewsletterNotificationOrphan`, `SystemMails`. Incluir a transacional e os órfãos na **cópia**, nunca por isso na seleção de exclusão. Não copiar outros schemas, tabelas, contas, grants, filas ou configurações. Não é uma política recorrente nem um backup por campanha. Um arquivo cifrado sem restauração conferida não libera o `apply` da 8C.
+**Ordem: 7 → 8A/8B (descoberta e aprovação do SHA por Felippe) → 7B (esta seção) → 8C → 8D.** Sem o manifesto aprovado, não abrir a janela DBA nem fazer backup. Felippe autoriza uma única fotografia lógica **das linhas vinculadas às campanhas do manifesto aprovado**, nas seis tabelas do proxy (não do Ghost): `NewsletterBatch`, `NewsletterMessages`, `NewsletterErrors`, `NewsletterNotifications`, `NewsletterNotificationOrphan`, `SystemMails`. Incluir órfãos e transacionais só quando ligados inequivocamente por `messageId` da campanha, como contexto da cópia, nunca para exclusão. Sem vínculo, a contagem é zero. Não copiar outros schemas, tabelas, contas, grants, filas ou configurações. Não é uma política recorrente nem um backup por campanha. Um arquivo cifrado sem restauração conferida não libera o `apply` da 8C.
 
 ### 7B.1 — Autorizar a rota e preparar o destino
 
@@ -327,26 +327,131 @@ prazo7b abrir || exit 1
 - **Autorização nova da rota da fase 3:** `ROUTE=option_file`, `ADMIN_SOURCE=temporary`, socket da tarefa fixada, principal `root@localhost`. Repetir **somente** os pins, ensaio, `open_window`, transmissão única pelo FIFO, `load_once`, conferências de opção/cliente e a guarda de identidade de §§1–3; **não** executar `require_absent`, provisionamento, DDL, testes de login da conta nova ou rollback da fase 3. No pedido incluir o hash de `cleanup.sh`, ensaio vazio, unidade transitória **apenas de limpeza**, prazos UTC, margem, controle exclusivo e risco residual do tmpfs/swap da credencial. Sem novo sim, sem ensaio bem-sucedido ou sem tempo para terminar antes do corte: parar. Nada de reaproveitar arquivo, FIFO, caminho de janela ou autorização antigos.
 - **Felippe, no Mac:** usar o comando privado aprovado da fase 3: exportador do cofre → stdin de SSH pinado `-T` → `sudo -n` → FIFO **já existente** (sem criação no destino). Não copiar o option file para o Mac/N02 em disco nem revelar senha root em argv, ambiente, clipboard, prompt, histórico, transcript ou log. A única cópia operacional é `admin.cnf` da janela no tmpfs verificado. O DBA mantém aberta a sessão dona do trap e transmite **somente metadados não secretos** da janela para os blocos abaixo. A transmissão do cofre não é o canal do dump.
 
-**Sem margem em qualquer uma das guardas:** não invocar `remote dump`. O corte UTC calculado pelo Mac também é conferido imediatamente antes de `mysqldump`, para que a negociação SSH não consuma a margem em silêncio. Se o lado remoto recusar por prazo, a cifra parcial do pipeline não é backup: não promover; confirmar que o cliente não foi executado e conciliar a tentativa. Se já abriu a janela, o DBA encerra por `admin_finish` e confere a limpeza de §2. Voltar à descoberta (8B), não atualizar `createdAtUtc`, não usar o SHA antigo nem aproveitar bilhete ou recibo. A rota usa nome fixo: encerrar a tentativa por 8D e preservar o manifesto antigo e seu registro; antes de nova 8A/8B, exigir que Felippe aprove o arquivamento privado do original com SHA conferido, sem sobrescrita, e a liberação do nome. Não apagar nem renomear por conta própria. Novo `discover`, nova revisão e aprovação do novo SHA; só então reconsiderar **o único** dump. Se um dump já começou, esta regra não autoriza repetir a cópia: reconciliar a tentativa e parar.
+**Sem margem em qualquer uma das guardas:** não invocar `remote dump`. O corte UTC calculado pelo Mac também é conferido dentro do CID, imediatamente antes do cliente que exporta o snapshot, para que a negociação SSH não consuma a margem em silêncio. Se o lado remoto recusar por prazo, a cifra parcial do pipeline não é backup: não promover; confirmar que o cliente não foi executado e conciliar a tentativa. Se já abriu a janela, o DBA encerra por `admin_finish` e confere a limpeza de §2. Voltar à descoberta (8B), não atualizar `createdAtUtc`, não usar o SHA antigo nem aproveitar bilhete ou recibo. A rota usa nome fixo: encerrar a tentativa por 8D e preservar o manifesto antigo e seu registro; antes de nova 8A/8B, exigir que Felippe aprove o arquivamento privado do original com SHA conferido, sem sobrescrita, e a liberação do nome. Não apagar nem renomear por conta própria. Novo `discover`, nova revisão e aprovação do novo SHA; só então reconsiderar **o único** dump. Se um dump já começou, esta regra não autoriza repetir a cópia: reconciliar a tentativa e parar.
 
 ### 7B.2 — Vincular as leituras à janela e dimensionar
 
-**Mac.** Transcrever do inventário privado os pins e caminhos literais. Do **recibo novo conferido** do DBA obter `CID` original, `W`, `CORTE` (epoch UTC), `FILE_ID` (prefixo `dev:ino:uid:gid:modo:nlink` de `af_stat`, sem tipo/tamanho). O DBA confirma ancestral, inode, `admin_state=owned`, `timed_step load_once`, `check_task`, opções e `q` de §3 nessa janela, e que o watchdog não disparou. `DUMP_BIN` é o caminho absoluto do `mysqldump` Oracle da **mesma imagem**, revisado e sem mount substituindo binários. Não buscar outro container se o CID sumir. Não há script instalado no N02: o stdin SSH leva só o texto público do comando e seus pins, nunca dados MySQL. Stdout remoto leva somente a estimativa ou, no modo dump, um cabeçalho de controle fixo seguido do fluxo. O filtro no Mac consome o cabeçalho antes da compressão. Nunca mesclar stderr; o protocolo não depende de diagnóstico do SSH/Docker/MySQL.
+**Mac — gerar SQL somente em memória.** Em **cada** chamada, ler novamente os bytes de `RUN/manifesto.json`, verificar o SHA independente e vincular site, schema, UUID e toda a lista **na ordem**, sem `[:3]`. O SQL nunca vai em `argv`, arquivo ou here-doc no N02. `plan` explica os mesmos caminhos sem executar o SELECT de conteúdo; `estimate` só devolve nomes, contagens e bytes. `dump` repete os limites e a guarda de ambiguidade **no snapshot que emitirá as linhas**, antes da primeira DDL/linha no fluxo. B inclui todos os pais do site com o compromisso; M/E exigem FK exata, N segue só M, O/S seguem M ou E só como contexto. Chave de mensagem compartilhada entre M/E, inclusive fora do site/campanha, ou vínculo equivalente pela collation mas não em bytes: parar, não escolher um dono. Não consultar as outras tabelas transacionais.
 
 ```bash
-for k in NODE SID SERVICE TASK IMAGE IMAGE_ID REPO_DIGEST CID W CORTE FILE_ID MYSQL_BIN DUMP_BIN SOCK SCHEMA UUID MYSQL_VERSION MYSQL_VENDOR ADMIN_PLUGIN; do
+SQL7=$(cat <<'PY'
+import hashlib,json,re,sys
+from pathlib import Path
+mode,path,pin,site,db,uuid,ver,vendor,plugin,cap=sys.argv[1:]
+def need(ok):
+    if not ok: raise SystemExit(1)
+def valid(p,s): return re.fullmatch(p,s,re.ASCII) is not None
+raw=Path(path).read_bytes(); need(0<len(raw)<=1048576 and valid('[0-9a-f]{64}',pin) and hashlib.sha256(raw).hexdigest()==pin)
+m=json.loads(raw); need(m['version']==1 and (m['siteId'],m['databaseName'],m['serverUuid'])==(site,db,uuid))
+hs=[c['campaignSha256'] for c in m['campaigns']]; need(3<=len(hs)<=100 and len(hs)==len(set(hs)) and all(valid('[0-9a-f]{64}',h) for h in hs))
+need(valid('[A-Za-z0-9._-]{1,191}',site) and valid('[A-Za-z0-9_-]{1,64}',db) and valid('[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}',uuid))
+need(valid(r'8\.(0|4)\.[0-9]+([-+][A-Za-z0-9._+-]+)?',ver) and valid('MySQL [A-Za-z0-9 .()+_-]+',vendor) and valid('[a-z0-9_]+',plugin))
+need(mode in ('plan','estimate','dump') and valid('[0-9]{1,15}',cap) and (mode!='dump' or int(cap)>0))
+T='NewsletterBatch NewsletterMessages NewsletterErrors NewsletterNotifications NewsletterNotificationOrphan SystemMails'.split()
+F=[v.split() for v in ('id siteId fromEmail contents batchId created','id messageId toEmail newsletterBatchId created formatedContents recipientData','id toEmail error created newsletterBatchId messageId formatedContents recipientData','id type notificationId messageId rawEvent timestamp created','id notificationId messageId type timestamp rawEvent reason created reconciledAt','id messageId fromEmail toEmail subject contents created updated status')]
+ix=['NewsletterBatch_siteId_idx','NewsletterMessages_newsletterBatchId_fkey','NewsletterErrors_newsletterBatchId_fkey','NewsletterNotifications_messageId_fkey','idx_newsletter_notification_orphans_message_reconciled_created','SystemMails_messageId_key']
+nplan=0
+def sql(s):
+    global nplan
+    if s.startswith('EXPLAIN '): nplan+=1
+    print(s+';')
+def guard(expr): # JSON inválido é erro no Oracle MySQL; não depender de divisão por zero, warning ou coluna truncada.
+    sql("SET @ok=JSON_EXTRACT(IF(COALESCE(("+expr+"),0),'1','!'),'$')")
+def source(i,a,index=None): return f'`{T[i]}` {a} FORCE INDEX (`{index or ix[i]}`)'
+def join(i,a,l,r,index=None): return f' STRAIGHT_JOIN {source(i,a,index)} ON {l}={r}'
+b=source(0,'b'); siteeq=f"b.siteId='{site}'"; base=f"{siteeq} AND BINARY b.siteId=BINARY '{site}'"
+def stmt(proj,src,pred): return f'SELECT {proj} FROM {src} WHERE {pred}'
+def probe(proj,src,pred,into=None):
+    s=stmt(proj,src,pred)
+    if mode=='plan': sql('EXPLAIN FORMAT=TRADITIONAL '+s)
+    else: sql(s+' INTO '+into)
+def check_empty(src,pred):
+    probe('COUNT(*)',src,pred,'@bad'); guard('@bad=0') if mode!='plan' else None
+sql("SET NAMES utf8mb4"); sql("SET SESSION time_zone='+00:00'")
+sql("SET SESSION optimizer_switch='block_nested_loop=off,batched_key_access=off,subquery_to_derived=off'"); sql('SET SESSION sql_buffer_result=0, big_tables=0, max_join_size=10000000')
+sql('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ'); sql('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
+identity=f"BINARY VERSION()=BINARY '{ver}' AND BINARY @@version_comment=BINARY '{vendor}' AND BINARY DATABASE()=BINARY '{db}' AND LOWER(@@server_uuid)=LOWER('{uuid}') AND @@port=3306 AND BINARY CURRENT_USER()=BINARY 'root@localhost' AND @@global.log_raw=0 AND @@global.mandatory_roles='' AND @@lower_case_table_names=0 AND @@session.sql_quote_show_create=1 AND FIND_IN_SET('ANSI_QUOTES',@@session.sql_mode)=0 AND (SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost')='{plugin}'"
+guard(identity)
+sql("SET @msg_coll=(SELECT COLLATION_NAME FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='NewsletterMessages' AND COLUMN_NAME='messageId'), @fk_coll=(SELECT COLLATION_NAME FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='NewsletterBatch' AND COLUMN_NAME='id')")
+for i,t in enumerate(T):
+    schema=f"TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{t}' AND BINARY TABLE_SCHEMA=BINARY DATABASE() AND BINARY TABLE_NAME=BINARY '{t}'"
+    guard(f"(SELECT COUNT(*) FROM information_schema.tables WHERE {schema} AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB')=1")
+    names=','.join(repr(x) for x in F[i]); n=len(F[i])
+    guard(f"(SELECT COUNT(*)={n} AND SUM(BINARY COLUMN_NAME IN ({names}) AND GENERATION_EXPRESSION='' AND EXTRA NOT LIKE '%GENERATED COLUMN%' AND EXTRA NOT LIKE '%INVISIBLE%' AND EXTRA NOT LIKE '%VIRTUAL GENERATED%' AND EXTRA NOT LIKE '%STORED GENERATED%')={n} FROM information_schema.columns WHERE {schema})")
+    guard(f"(SELECT COUNT(*) FROM information_schema.columns WHERE {schema} AND CHARACTER_SET_NAME IS NOT NULL AND CHARACTER_SET_NAME<>'utf8mb4')=0")
+    for key,coll in ([('id','@fk_coll')] if i==0 else [('messageId','@msg_coll')]+([('newsletterBatchId','@fk_coll')] if i in (1,2) else [])):
+        guard(f"(SELECT COUNT(*) FROM information_schema.columns WHERE {schema} AND COLUMN_NAME='{key}' AND COLLATION_NAME={coll} AND IS_NULLABLE='NO')=1")
+    # Uma UNIQUE composta, prefixada ou não-única não prova dono único da chave.
+    for name,key in [('PRIMARY','id')]+([(t+'_messageId_key','messageId')] if i in (1,2,5) else []):
+        guard(f"(SELECT COUNT(*)=1 AND SUM(SEQ_IN_INDEX=1 AND NON_UNIQUE=0 AND SUB_PART IS NULL AND BINARY COLUMN_NAME=BINARY '{key}')=1 FROM information_schema.statistics WHERE {schema} AND INDEX_NAME='{name}')")
+    sql(f'SET @n{i}=0, @w{i}=0')
+probe('COUNT(*)',b,siteeq,'@sites')
+if mode!='plan': guard(f'@sites*{len(hs)}<=1000000')  # SHA2 é residual: limitar também a releitura do índice do site.
+paths={}
+for h in hs:
+    scope=base+f" AND BINARY SHA2(b.batchId,256)=BINARY '{h}'"
+    paths[h]=[[(b,scope,'b')],[],[],[],[],[]]
+    for i in (1,2):
+        x=join(i,'x','x.newsletterBatchId','b.id'); exact='BINARY x.newsletterBatchId=BINARY b.id'
+        check_empty(b+x,scope+' AND NOT ('+exact+')'); pred=scope+' AND '+exact
+        check_empty(b+x,pred+' AND OCTET_LENGTH(TRIM(x.messageId))=0'); paths[h][i].append((b+x,pred,'x'))
+        # Índice UNIQUE por messageId nos dois lados: uma chave na outra classe já é ambígua, seja qual for o pai.
+        other=3-i; cross=join(other,'z','z.messageId','x.messageId',T[other]+'_messageId_key')
+        check_empty(b+x+cross,pred)
+        for j in ((3,4,5) if i==1 else (4,5)):
+            y=join(j,'y','y.messageId','x.messageId'); same='BINARY y.messageId=BINARY x.messageId'
+            check_empty(b+x+y,pred+' AND NOT ('+same+')'); paths[h][j].append((b+x+y,pred+' AND '+same,'y'))
+    for i,branches in enumerate(paths[h]):
+        for src,p,a in branches:
+            cols=[f'{a}.`{c}`' for c in F[i]]
+            weight='512+'+'+'.join(f'COALESCE(OCTET_LENGTH(CAST({c} AS BINARY)),0)+4' for c in cols)
+            probe(f'COUNT(*),COALESCE(SUM({weight}),0),COALESCE(MAX({weight}),0)',src,p,'@n,@w,@peak')
+            if mode!='plan':
+                sql(f'SET @n{i}=@n{i}+@n, @w{i}=@w{i}+@w'); guard('2*@peak+1024<LEAST(@@max_allowed_packet,67108864)')
+                if i==0: guard('@n>0')
+    if mode!='plan': guard('+'.join(f'@n{i}' for i in range(6))+'<=1000000')
+total='+'.join(f'@w{i}' for i in range(6))
+if mode=='estimate':
+    for i,t in enumerate(T): sql(f"SELECT '{t}',@n{i},@w{i}")
+elif mode=='dump':
+    guard(total+'<='+cap); sql("SELECT 'BEGIN7B'")
+    for t in T: sql(f'SHOW CREATE TABLE `{t}`')
+if mode in ('plan','dump'):
+    for h in hs:
+        for i,branches in enumerate(paths[h]):
+            tag=f"'{h}','{T[i]}'"; counts=[stmt('COUNT(*)',s,p) for s,p,_ in branches]
+            if mode=='plan':
+                for q in counts: sql('EXPLAIN FORMAT=TRADITIONAL '+q)
+            elif len(counts)==1: sql(counts[0].replace('SELECT ',"SELECT 'C',"+tag+',',1))
+            else: sql("SELECT 'C',"+tag+','+'+'.join('('+q+')' for q in counts))
+            for s,p,a in branches:  # Dois ramos disjuntos em O/S, um único C; sem UNION, DISTINCT ou spool.
+                vals=','.join(f"IFNULL(HEX(CAST({a}.`{c}` AS BINARY)),'-')" for c in F[i]); q=stmt("'R',"+tag+','+vals,s,p)
+                sql(('EXPLAIN FORMAT=TRADITIONAL ' if mode=='plan' else '')+q)
+guard(identity); sql('COMMIT')
+if mode=='dump': sql("SELECT 'END7B'")
+if mode=='plan': sql(f"SELECT 'PLAN7B',{nplan}")
+PY
+)
+```
+
+**Rota fixa.** Transcrever `CID`, `W`, `CORTE` (epoch UTC) e `FILE_ID` (`dev:ino:uid:gid:modo:nlink` de `af_stat`) do recibo novo do DBA, não de uma busca por container. Confirmar `admin_state=owned`, `timed_step load_once`, `check_task`, opções e `q` de §3 nessa janela, sem disparo do watchdog. Os demais pins vêm do inventário independente. O stdin SSH só leva SQL gerado no Mac, direto à tarefa; stderr separado, sem captura. Não instalar script no N02.
+
+```bash
+for k in NODE SID SERVICE TASK IMAGE IMAGE_ID REPO_DIGEST CID W CORTE FILE_ID MYSQL_BIN SOCK SCHEMA UUID MYSQL_VERSION MYSQL_VENDOR ADMIN_PLUGIN; do
   [[ -n ${!k} ]]
 done
 REMOTE=$(cat <<'N02_BASH'
 set +x; set -euo pipefail; umask 077; ulimit -c 0
 unset HISTFILE; export LC_ALL=C
+[[ $# == 21 ]]; mode=$1; before=$2; budget=$3; shift 3
+for k in NODE SID SERVICE TASK IMAGE IMAGE_ID REPO_DIGEST CID W CORTE FILE_ID MYSQL_BIN SOCK SCHEMA UUID MYSQL_VERSION MYSQL_VENDOR ADMIN_PLUGIN; do printf -v "$k" %s "$1"; shift; done
 [[ $(id -u) == 0 && $SERVICE =~ ^[a-zA-Z0-9._-]+$ && -n $SID ]]  # par SERVICE/SID do inventário independente
 [[ $CID =~ ^[0-9a-f]{64}$ && $W =~ ^/run/nucleo-dba\.([[:alnum:]]{8})$ ]]; suffix=${W##*.}
 [[ $CORTE =~ ^[1-9][0-9]{0,9}$ && $FILE_ID =~ ^[0-9]+:[0-9]+:0:0:600:1$ ]]
 [[ $SCHEMA =~ ^[A-Za-z0-9_-]{1,64}$ && $UUID =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]
 vendor_re='^MySQL [A-Za-z0-9 .()+_-]+$'
 [[ $MYSQL_VERSION =~ ^8\.(0|4)\.[0-9]+([-+][A-Za-z0-9._+-]+)?$ && $MYSQL_VENDOR =~ $vendor_re && $ADMIN_PLUGIN =~ ^[a-z0-9_]+$ ]]
-[[ $SOCK == /* && $MYSQL_BIN == /* && $DUMP_BIN == /* && -d $W && ! -L $W ]]
+[[ $SOCK == /* && $MYSQL_BIN == /* && -d $W && ! -L $W ]]
 exec 7<"$W/lock"; flock -n -x 7
 [[ /proc/self/fd/7 -ef $W/lock ]]; mapfile -t pin <"$W/CID"
 [[ ${#pin[@]} == 5 && ${pin[0]} == "$CID" && ${pin[1]} == "$TASK" && ${pin[2]} == "$SID" && ${pin[3]} == "$NODE" ]]
@@ -367,177 +472,140 @@ check() {
   "${X[@]}" /usr/bin/test ! -L "$cnf"; "${X[@]}" /usr/bin/test -f "$cnf"; "${X[@]}" /usr/bin/test -s "$cnf"
   [[ $("${X[@]}" stat -c '%d:%i:%u:%g:%a:%h' "$cnf") == "$FILE_ID" ]]
 }
-opts=("--defaults-file=$cnf" --protocol=SOCKET "--socket=$SOCK" --user=root)
-client=("${X[@]}" "$MYSQL_BIN" "${opts[@]}" "--database=$SCHEMA" --batch --raw --skip-column-names --skip-reconnect)
-g="SET @retention_guard=(SELECT n FROM (SELECT 1 n UNION ALL SELECT 2) z WHERE n=1 OR NOT COALESCE((BINARY VERSION()=BINARY '$MYSQL_VERSION' AND BINARY @@version_comment=BINARY '$MYSQL_VENDOR' AND BINARY DATABASE()=BINARY '$SCHEMA' AND LOWER(@@server_uuid)=LOWER('$UUID') AND @@port=3306 AND BINARY CURRENT_USER()=BINARY 'root@localhost' AND @@global.log_raw=0 AND @@global.mandatory_roles='' AND @@lower_case_table_names=0 AND @@session.sql_quote_show_create=1 AND FIND_IN_SET('ANSI_QUOTES',@@session.sql_mode)=0 AND (SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost')='$ADMIN_PLUGIN'),0));"
-t=(NewsletterBatch NewsletterMessages NewsletterErrors NewsletterNotifications NewsletterNotificationOrphan SystemMails)
-meta="SELECT TABLE_NAME,DATA_LENGTH,INDEX_LENGTH FROM information_schema.tables WHERE BINARY TABLE_SCHEMA=BINARY DATABASE() AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB' AND BINARY TABLE_NAME IN ('NewsletterBatch','NewsletterMessages','NewsletterErrors','NewsletterNotifications','NewsletterNotificationOrphan','SystemMails') ORDER BY BINARY TABLE_NAME;"
 check
-rows=$("${client[@]}" -e "$g $meta")
-expected=$(printf '%s\n' "${t[@]}" | sort); actual=$(printf '%s\n' "$rows" | cut -f1)
-[[ $expected == "$actual" ]]
-case $mode in
-  estimate) # Conferir os executáveis da própria imagem, sem iniciar mysqldump nem instalar ferramentas.
-    v=$("${X[@]}" /usr/bin/timeout --version); [[ $v == 'timeout (GNU coreutils)'* ]]
-    v=$("${X[@]}" /usr/bin/date -u +%s); [[ $v =~ ^[1-9][0-9]{0,9}$ ]]
-    printf '%s\n' "$rows" ;;
-  dump) # Cliente distinto de q: mesmos pins, socket, option_file e CID; guardas antes e depois.
-    [[ $DUMP_BEFORE =~ ^[1-9][0-9]{0,9}$ && $DUMP7_SEC =~ ^[1-9][0-9]{0,4}$ ]]
-    # O daemon pode enfileirar o exec. Calcular o tempo no CID, não ao chamar docker exec.
-    supervise=$(cat <<'SUPERVISE'
-before=$1; cut=$2; budget=$3; final=$4; shift 4
-now=$(/usr/bin/date -u +%s); case $now in ''|*[!0-9]*) exit 70;; esac
-left=$((cut-now-5)); soft=$((budget-2)); if [ "$left" -gt "$soft" ]; then left=$soft; fi  # reservar os 2 s até KILL também no orçamento
-if [ "$now" -ge "$before" ] || [ "$left" -le 0 ]; then printf '7B/1 REFUSED\n'; exit 78; fi
-exec /usr/bin/timeout --kill-after=2s "${left}s" /bin/sh -eu -c "$final" sh "$before" "$cut" "$left" "$@"
-SUPERVISE
-)
-    final=$(cat <<'AT_EXEC'
-before=$1; cut=$2; left=$3; shift 3
-# Já sob o timeout DO CONTAINER. Rechecar junto ao exec, incluindo os 2 s até KILL.
-now=$(/usr/bin/date -u +%s); case $now in ''|*[!0-9]*) exit 70;; esac
-if [ "$now" -ge "$before" ] || [ "$((now+left+2))" -ge "$cut" ]; then printf '7B/1 REFUSED\n'; exit 78; fi
-printf '7B/1 STREAM\n'; exec "$@"
-AT_EXEC
-)
-    # O timeout externo limita só a espera do SSH/Docker; não prova o fim da transação.
-    host_now=$(date -u +%s); wait_s=$(( CORTE-host_now )); (( wait_s > 0 )) || { printf '7B/1 REFUSED\n'; exit 78; }
-    /usr/bin/timeout --kill-after=2s "${wait_s}s" "${X[@]}" /bin/sh -eu -c "$supervise" sh \
-      "$DUMP_BEFORE" "$CORTE" "$DUMP7_SEC" "$final" "$DUMP_BIN" "${opts[@]}" \
-      --single-transaction --quick --skip-lock-tables --no-tablespaces --set-gtid-purged=OFF \
-      --column-statistics=0 --hex-blob --default-character-set=utf8mb4 --quote-names \
-      --complete-insert --skip-extended-insert --skip-add-locks --skip-disable-keys --skip-add-drop-table \
-      --skip-triggers --skip-events --skip-routines --comments --dump-date -- "$SCHEMA" "${t[@]}"
-    [[ $("${client[@]}" -e "$g SELECT 1;") == 1 ]] ;;
-  *) exit 1 ;;
-esac
-check
+v=$("${X[@]}" /usr/bin/timeout --version); [[ $v == 'timeout (GNU coreutils)'* ]]
+# Só este exec herda stdin SSH. Os checks sem -i não consomem SQL. Não usar --raw, -e, --force nem reconexão.
+XI=("${D[@]}" exec -i --user=0:0 "$CID" /usr/bin/env -i LC_ALL=C PATH=/usr/bin:/bin HOME=/nonexistent MYSQL_HISTFILE=/dev/null MYSQL_TEST_LOGIN_FILE=/nonexistent/.mylogin.cnf)
+opts=("--defaults-file=$cnf" --protocol=SOCKET "--socket=$SOCK" --user=root "--database=$SCHEMA" --default-character-set=utf8mb4 --batch --quick --skip-column-names --skip-reconnect --skip-force --max-allowed-packet=64M)
+[[ $before =~ ^[1-9][0-9]{0,9}$ && $budget =~ ^[1-9][0-9]{0,4}$ && $mode =~ ^(plan|estimate|dump)$ ]]
+# Código estático; sem substituição de comando/here-doc no host N02 para construir/transportar SQL.
+supervise='ulimit -c 0; before=$1; cut=$2; budget=$3; final=$4; mode=$5; shift 5
+now=$(/usr/bin/date -u +%s); case $now in ""|*[!0-9]*) exit 70;; esac
+left=$((cut-now-5)); soft=$((budget-2)); if [ "$left" -gt "$soft" ]; then left=$soft; fi
+if [ "$now" -ge "$before" ] || [ "$left" -le 0 ]; then
+  if [ "$mode" = dump ]; then printf "7B/1 REFUSED\n"; exit 78; fi; exit 1
+fi
+exec /usr/bin/timeout --kill-after=2s "${left}s" /bin/sh -eu -c "$final" sh "$before" "$cut" "$left" "$mode" "$@"'
+final='before=$1; cut=$2; left=$3; mode=$4; shift 4
+now=$(/usr/bin/date -u +%s); case $now in ""|*[!0-9]*) exit 70;; esac
+if [ "$now" -ge "$before" ] || [ "$((now+left+2))" -ge "$cut" ]; then
+  if [ "$mode" = dump ]; then printf "7B/1 REFUSED\n"; exit 78; fi; exit 1
+fi
+if [ "$mode" = dump ]; then printf "7B/1 STREAM\n"; fi; exec "$@"'
+host_now=$(date -u +%s); wait_s=$(( CORTE-host_now ))
+if (( wait_s<=0 )); then if [[ $mode == dump ]]; then printf '7B/1 REFUSED\n'; exit 78; fi; exit 1; fi
+/usr/bin/timeout --kill-after=2s "${wait_s}s" "${XI[@]}" /bin/sh -eu -c "$supervise" sh \
+  "$before" "$CORTE" "$budget" "$final" "$mode" "$MYSQL_BIN" "${opts[@]}"
+check  # se falhar mesmo depois de END7B, o SSH não confirma sucesso
 N02_BASH
 )
-remote() {
-  { printf '%s\n' 'set -euo pipefail'; printf 'mode=%q\n' "$1"
-    for k in NODE SID SERVICE TASK IMAGE IMAGE_ID REPO_DIGEST CID W CORTE FILE_ID MYSQL_BIN DUMP_BIN SOCK SCHEMA UUID MYSQL_VERSION MYSQL_VENDOR ADMIN_PLUGIN; do
-      printf '%s=%q\n' "$k" "${!k}"
-    done
-    if [[ $1 == dump ]]; then printf 'DUMP_BEFORE=%q\nDUMP7_SEC=%q\n' "${DUMP_BEFORE:?}" "${DUMP7_SEC:?}"; fi
-    printf '%s\n' "$REMOTE"
-  } | "${SSH[@]}" "$N02" 'sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/bash --noprofile --norc -s' 2>/dev/null
-}
-remote estimate > "$RUN/alocacao.tsv"
+remote() (
+  set +e; set -o pipefail; local mode=$1 before=$CORTE budget=$PREP7_SEC cap=0 sql cmd; local -a rc
+  if [[ $mode == dump ]]; then before=${DUMP_BEFORE:?}; budget=$DUMP7_SEC; cap=${SCOPE_MAX:?}; fi
+  # Validar e finalizar a geração no Mac ANTES de invocar SSH; builtin printf, sem exec/ARG_MAX do SQL.
+  sql=$(python3 -I -c "$SQL7" "$mode" "$RUN/manifesto.json" "$MANIFEST_SHA" "$NUCLEO_SITE_ID" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN" "$cap" 2>/dev/null) || return 1
+  # argv remoto só com programa fixo e metadados não secretos; shlex.quote para o shell de login SSH.
+  cmd=$(python3 -I -c 'import shlex,sys; print("sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/bash --noprofile --norc -c "+" ".join(map(shlex.quote,sys.argv[1:])))' \
+    "$REMOTE" bash "$mode" "$before" "$budget" "$NODE" "$SID" "$SERVICE" "$TASK" "$IMAGE" "$IMAGE_ID" "$REPO_DIGEST" "$CID" "$W" "$CORTE" "$FILE_ID" "$MYSQL_BIN" "$SOCK" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN") || return 1
+  builtin printf '%s\n' "$sql" | "${SSH[@]}" "$N02" "$cmd" 2>/dev/null
+  rc=("${PIPESTATUS[@]}"); (( rc[1]==0 )) || return "${rc[1]}"  # 78 do SSH prevalece sobre SIGPIPE; filtro exige REFUSED + EOF.
+  (( rc[0]==0 )) || return 1
+)
+# EXPLAIN tradicional (12 campos); não persistir planos/refs/constantes. Sem scan, spool, hash join ou filesort.
+remote plan | python3 -I -c 'import sys
+n=0; done=False
+for line in sys.stdin.buffer:
+ f=line.rstrip(b"\n").split(b"\t")
+ if done: sys.exit(1)
+ if f==[b"PLAN7B",str(n).encode()] and n: done=True; continue
+ if f[2:3]==[b"b"]: n+=1
+ if len(f)!=12 or f[1]!=b"SIMPLE" or f[2] not in (b"b",b"x",b"y",b"z") or f[4] not in (b"const",b"eq_ref",b"ref",b"range") or f[6] in (b"NULL",b"") or not f[9].isdigit() or int(f[9])>1000000 or set(f[11].split(b"; "))-{b"NULL",b"",b"Using where",b"Using index",b"Using index condition"}: sys.exit(1)
+if not done: sys.exit(1)' || exit 1
+(set -C; remote estimate > "$RUN/alocacao.tsv") || exit 1
 ```
 
-**Gate de espaço, antes de `remote dump`.** `DATA_LENGTH + INDEX_LENGTH` é estimativa de alocação, **não** contagem, tamanho máximo do SQL ou promessa de compressão. Dimensionar em bytes, inclusive escapes, hex, um cabeçalho INSERT por linha, pior linha e dicionários de vínculos da lista aprovada em RAM no Mac (sem swap de payload), índices reconstruídos, InnoDB, temporários e sistema da VM. Registrar orçamentos independentes: `CIPHER_MAX` para a saída cifrada sem depender de ganho gzip, `VM_DATA` para datadir/tmpfs e temporários, `VM_RAM` para toda a VM, `VM_DISK` para crescimento do volume UTM (sem payload), `HOST_KEEP` e `RAM_KEEP` como reservas positivas do Mac. Com VM desligada, `VM_PARENT` no volume real do bundle. Abaixo, pisos conservadores, não substitutos da avaliação do DBA; aumentar se necessário. Sem RAM/armazenamento verificáveis para a restauração, não iniciar a exportação.
+**Gate de espaço, antes de `remote dump`.** Não usar `TABLE_ROWS`, `DATA_LENGTH`, tamanho de exportação de toda a instância ou uma taxa esperada de compressão. A estimativa escopada mede `OCTET_LENGTH(CAST(col AS BINARY))` de **cada** campo da projeção; reserva mais 512 bytes por linha e quatro por campo inclusive NULL. O snapshot do dump não pode superar o peso total aceito na estimativa, os tetos de linhas, nem a maior linha permitida pelo protocolo. Dimensionar ainda dicionários, índices, InnoDB, temporários e sistema da VM; aumentar os pisos conforme avaliação independente. Confirmar estabilidade de DDL/índices, charset utf8mb4 dos campos textuais, planos de loops indexados, ausência de log/spool/swap e orçamento de undo/tempo com o DBA. Os limites técnicos (100 campanhas, 1 milhão de visitas ao índice do site por passagem, 1 milhão de linhas selecionadas, orçamento do otimizador de 10 milhões por join) não substituem o orçamento operacional. Em recusa, não aumentar limites nem criar índice/tabela temporária na janela.
 
 ```bash
 : "${VM_PARENT:?}" "${CIPHER_MAX:?}" "${VM_DATA:?}" "${VM_RAM:?}" "${VM_DISK:?}" "${HOST_KEEP:?}" "${RAM_KEEP:?}"
-python3 -I - "$RUN" "$VM_PARENT" "$CIPHER_MAX" "$VM_DATA" "$VM_RAM" "$VM_DISK" "$HOST_KEEP" "$RAM_KEEP" "${TABLES[@]}" <<'PY'
+SCOPE_MAX=$(python3 -I - "$RUN" "$VM_PARENT" "$CIPHER_MAX" "$VM_DATA" "$VM_RAM" "$VM_DISK" "$HOST_KEEP" "$RAM_KEEP" "${TABLES[@]}" <<'PY'
 import os,re,subprocess,sys
 from pathlib import Path
 run,vm=sys.argv[1:3]; budgets=sys.argv[3:9]; tables=sys.argv[9:]
 if not all(re.fullmatch(r'[1-9][0-9]*',x) for x in budgets): sys.exit('Orçamento inválido')
 cipher,data,ram,disk,keep,rkeep=map(int,budgets)
 rows=[x.split('\t') for x in (Path(run)/'alocacao.tsv').read_text('ascii').splitlines()]
-if sorted(tables)!=[r[0] for r in rows] or not all(len(r)==3 and all(re.fullmatch(r'[0-9]+',s) for s in r[1:]) for r in rows): sys.exit('Estimativa incompleta')
-allocated=sum(int(r[1])+int(r[2]) for r in rows); gib=1<<30
-if cipher<4*allocated+gib or data<3*allocated+gib or ram<data+2*gib: sys.exit('Orçamento insuficiente')
+if [r[0] for r in rows]!=tables or not all(len(r)==3 and all(re.fullmatch(r'[0-9]+',s) for s in r[1:]) for r in rows): sys.exit('Estimativa incompleta')
+weight=sum(int(r[2]) for r in rows); gib=1<<30
+if not 0<weight<10**15 or cipher<4*weight+gib or data<3*weight+gib or ram<data+2*gib: sys.exit('Orçamento insuficiente')
 def free(path):
     fs=os.statvfs(path); return fs.f_frsize*fs.f_bavail
-same=os.stat(run).st_dev==os.stat(vm).st_dev
-# APFS pode compartilhar o mesmo pool entre volumes com st_dev distintos: reservar a soma em ambos.
 if min(free(run),free(vm))<cipher+disk+keep: sys.exit('Espaço insuficiente no Mac/UTM')
 s=subprocess.check_output(['/usr/bin/vm_stat'],text=True); page=re.search(r'page size of ([0-9]+) bytes',s); pages=re.search(r'^Pages free:\s*([0-9]+)\.$',s,re.M)
 if not page or not pages or int(page[1])*int(pages[1])<ram+rkeep: sys.exit('RAM livre insuficiente no Mac')
-print('alocacao_bytes=%d teto_cifra=%d tmpfs_vm=%d ram_vm=%d disco_vm=%d mesmo_volume=%s'%(allocated,cipher,data,ram,disk,same))
+print('escopo_bytes=%d teto_cifra=%d tmpfs_vm=%d ram_vm=%d disco_vm=%d'%(weight,cipher,data,ram,disk),file=sys.stderr)
+print(weight)
 PY
+) || exit 1
+readonly SCOPE_MAX
 ```
 
 ### 7B.3 — Uma leitura, uma cifra, seis contagens do mesmo snapshot
 
-Um só `mysqldump`, **uma transação consistente** para as seis tabelas. A exatidão vem dos INSERTs emitidos por essa transação, não de `TABLE_ROWS`, de `COUNT(*)` separado na origem ou de seis invocações de dump. Acompanhar a progressão estrutura → dados de cada tabela (inclusive vazia) → rodapé final. Contar somente linhas integrais `INSERT INTO \`tabela\` (colunas) VALUES (…);` com **uma** tupla: o analisador reconhece valores entre aspas e escapes, não divide em `),(` dentro de um campo. Formato novo, linha excessiva, alvo estranho ou final incompleto: falha fechada. O filtro passa os bytes originais sem imprimir amostras. Conta também B/M/E/N por compromisso de **toda** a lista aprovada: usa os nomes das colunas emitidos por `--complete-insert`, todos os pais do site pinado com `SHA2(batchId,256)`, as FKs dos filhos e o `messageId` das notificações. Conserva apenas os vínculos necessários em RAM no Mac. As quatro tabelas devem vir na ordem especificada; formato ou ordem não reconhecidos bloqueiam a prova. Não usar as contagens da descoberta como se fossem do dump, nem um segundo `SELECT` na produção. Nenhum SQL/arquivo gzip no N02 ou Mac. No Mac, gzip **em pipe**, depois age para um único destinatário pinado; só então gravar o `.partial` cifrado.
+O dump lógico usa o cliente `mysql` em uma conexão: `mysqldump --where` não fornece seis predicados distintos na mesma transação. Não fazer seis dumps, não criar views/tabelas no proxy e não exportar tabelas inteiras para depois filtrar no Mac. Só a projeção escopada da 7B.2 cruza o SSH. `C` é a contagem de origem na mesma transação das linhas `R`; o Mac exige ordem, quantidade, vínculos e rodapé após `COMMIT`. Uma quebra do fluxo não vira backup. O DDL é das seis tabelas, **os dados não**. O filtro só emite SQL para o pipe de gzip → age, nunca em disco, console ou relatório. Os TSV privados contêm contagens e compromissos, não chaves de linha ou conteúdo. O recibo compacto da 8C permanece no formato aprovado.
 
 ```bash
 COUNT_FILTER=$(cat <<'PY'
 import hashlib,json,os,re,sys
 from pathlib import Path
-raw=Path(sys.argv[1]).read_bytes(); assert hashlib.sha256(raw).hexdigest()==sys.argv[2]
-manifest=json.loads(raw); site=manifest['siteId'].encode(); T=[t.encode('ascii') for t in sys.argv[3:]]
-counts=dict.fromkeys(T,0); by={c['campaignSha256']:[0,0,0,0] for c in manifest['campaigns']}; parents={}; messages={}
-fields=[(b'id',b'siteId',b'batchId'),(b'newsletterBatchId',b'messageId'),(b'newsletterBatchId',),(b'messageId',)]
-structure=re.compile(rb'-- Table structure for table `([^`]+)`\n'); data=re.compile(rb'-- Dumping data for table `([^`]+)`\n')
-insert=re.compile(rb'INSERT INTO `([^`]+)` \((`[A-Za-z0-9_]+`(?:, *`[A-Za-z0-9_]+`)*)\) VALUES \(')
-scalar=re.compile(rb"(?:NULL|0x[0-9A-Fa-f]*|[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)")
-chunk=re.compile(rb"[^'\\\r\n]+")
-def parse_values(b,i,names,want):
-    found={}; j=0
-    while True:
-        start=i
-        if b[i:i+1]==b"'":
-            i+=1
-            while True:
-                m=chunk.match(b,i)
-                if m: i=m.end()
-                if b[i:i+1]==b'\\' and i+1<len(b) and b[i+1] not in (10,13): i+=2
-                elif b[i:i+2]==b"''": i+=2
-                elif b[i:i+1]==b"'": i+=1; break
-                else: raise ValueError()
-        else:
-            m=scalar.match(b,i)
-            if not m: raise ValueError()
-            i=m.end()
-        if names[j] in want:
-            # Só chaves textuais curtas. Fail closed em escape não emitido pelo cliente pinado.
-            token=b[start:i]; assert len(token)<=2048 and token[:1]==token[-1:]==b"'"
-            esc={b'0':b'\0',b'n':b'\n',b'r':b'\r',b't':b'\t',b'b':b'\b',b'Z':b'\x1a',b'\\':b'\\',b"'":b"'",b'"':b'"'}
-            found[names[j]]=re.sub(rb"\\(.)|''",lambda m:esc[m[1]] if m[1] else b"'",token[1:-1])
-        j+=1
-        if b[i:i+1]==b',': i+=1; continue
-        if b[i:]!=b');\n': raise ValueError()
-        assert j==len(names) and set(found)==set(want)
-        return found
-seen=set(); current=None; phase='start'; done=False; limit=64<<20
+T=[t.encode('ascii') for t in sys.argv[3:]]
+F=[v.encode().split() for v in ('id siteId fromEmail contents batchId created','id messageId toEmail newsletterBatchId created formatedContents recipientData','id toEmail error created newsletterBatchId messageId formatedContents recipientData','id type notificationId messageId rawEvent timestamp created','id notificationId messageId type timestamp rawEvent reason created reconciledAt','id messageId fromEmail toEmail subject contents created updated status')]
+def need(ok):
+    if not ok: raise ValueError()
+def line(cap=64<<20):
+    b=sys.stdin.buffer.readline(cap+1); need(0<len(b)<=cap and b.endswith(b'\n')); return b[:-1]
+out=sys.stdout.buffer.write
 try:
-    header=sys.stdin.buffer.readline(64)
-    if header==b'7B/1 REFUSED\n' and sys.stdin.buffer.read(1)==b'': sys.exit(79)
-    if header!=b'7B/1 STREAM\n': raise ValueError()
-    while True:
-        b=sys.stdin.buffer.readline(limit+1)
-        if not b: break
-        if len(b)>limit or not b.endswith(b'\n') or done: raise ValueError()
-        if b.startswith(b'-- Table structure for table'):
-            m=structure.fullmatch(b)
-            if not m or phase not in ('start','data') or m[1] not in counts or m[1] in seen: raise ValueError()
-            current=m[1]; assert current==T[len(seen)]; seen.add(current); phase='structure'
-        elif b.startswith(b'-- Dumping data for table'):
-            m=data.fullmatch(b)
-            if not m or m[1]!=current or phase!='structure': raise ValueError()
-            phase='data'
-            os.write(4,b'dados\t'+current+b'\n')  # progresso privado: só enum validado
-        elif re.match(rb'(?i)\s*(?:INSERT|REPLACE)\b',b):
-            m=insert.match(b)
-            if not m or m[1]!=current or phase!='data': raise ValueError()
-            k=T.index(current); names=re.findall(rb'`([^`]+)`',m[2]); assert len(names)==len(set(names))
-            v=parse_values(b,m.end(),names,fields[k] if k<4 else ()); counts[current]+=1; h=None
-            if k==0 and v[b'siteId']==site:
-                h=hashlib.sha256(v[b'batchId']).hexdigest()
-                if h in by:
-                    assert v[b'id'] not in parents and len(parents)<100000; parents[v[b'id']]=h
-            elif k in (1,2):
-                h=parents.get(v[b'newsletterBatchId'])
-                if k==1 and h:
-                    assert v[b'messageId'] not in messages and len(messages)<1000000; messages[v[b'messageId']]=h
-            elif k==3: h=messages.get(v[b'messageId'])
-            if h in by: by[h][k]+=1
-        elif b.startswith(b'-- Dump completed'):
-            if not re.fullmatch(rb'-- Dump completed on [0-9-]+\s+[0-9:]+\n',b) or phase!='data' or seen!=set(T): raise ValueError()
-            done=True
-        sys.stdout.buffer.write(b)
-    if not done or not all(v[0]>0 for v in by.values()): raise ValueError()
-    with os.fdopen(5,'w',encoding='ascii') as f:
-        for h,v in by.items(): print(h,*v,sep='\t',file=f)
-    sys.stdout.buffer.flush()
-    with os.fdopen(3,'wb') as f:
-        for t in T: f.write(t+b'\t'+str(counts[t]).encode()+b'\n')
-except Exception: sys.exit(1)  # jamais formatar a exceção/linha SQL
+    raw=Path(sys.argv[1]).read_bytes(); need(hashlib.sha256(raw).hexdigest()==sys.argv[2]); m=json.loads(raw)
+    hs=[c['campaignSha256'].encode('ascii') for c in m['campaigns']]; site=m['siteId'].encode()
+    need(3<=len(hs)<=100 and len(set(hs))==len(hs) and all(re.fullmatch(b'[0-9a-f]{64}',h) for h in hs))
+    need(T==b'NewsletterBatch NewsletterMessages NewsletterErrors NewsletterNotifications NewsletterNotificationOrphan SystemMails'.split())
+    header=line(64)
+    if header==b'7B/1 REFUSED' and sys.stdin.buffer.read(1)==b'': sys.exit(79)
+    need(header==b'7B/1 STREAM' and line(64)==b'BEGIN7B')
+    out(b"SET NAMES utf8mb4;\nSET SESSION time_zone='+00:00';\nSET SESSION sql_mode='STRICT_ALL_TABLES,NO_ENGINE_SUBSTITUTION';\n")
+    for t,cols in zip(T,F):
+        name,enc=line(1<<20).split(b'\t'); need(name==t)
+        # SHOW CREATE no modo batch escapa LF. Não aceitar comentários, escapes ou opções de storage externos.
+        ddl=enc.replace(b'\\n',b'\n'); need(ddl.startswith(b'CREATE TABLE `'+t+b'` (\n') and not re.search(rb"[^A-Za-z0-9_` (),='\n]|\b(?:SELECT|DATA DIRECTORY|INDEX DIRECTORY|TABLESPACE|PARTITION|CONNECTION|COMMENT|AS)\b",ddl,re.I))
+        need(re.fullmatch(rb'\) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4(?: COLLATE=utf8mb4_[a-z0-9_]+)?',ddl.splitlines()[-1]))
+        decl=re.findall(rb'^  `([a-zA-Z0-9_]+)` ',ddl,re.M); need(len(decl)==len(cols) and set(decl)==set(cols))
+        out(ddl+b';\n')
+    counts=[0]*6; matrix=[]; out(b'START TRANSACTION;\n')
+    for h in hs:
+        v=[]; parents=set(); mids=set(); eids=set()
+        for k,(t,cols) in enumerate(zip(T,F)):
+            tag=[h,t]; c=line(512).split(b'\t'); need(c[:3]==[b'C',*tag] and len(c)==4 and re.fullmatch(b'0|[1-9][0-9]{0,6}',c[3]))
+            n=int(c[3]); need((k!=0 or n>0) and sum(counts)+n<=1000000); counts[k]+=n; v.append(n)
+            prefix=b'INSERT INTO `'+t+b'` (`'+b'`,`'.join(cols)+b'`) VALUES ('
+            for _ in range(n):
+                parts=line().split(b'\t'); need(parts[:3]==[b'R',*tag] and len(parts)==3+len(cols)); vals=parts[3:]; d=dict(zip(cols,vals))
+                need(all(x==b'-' or (len(x)%2==0 and re.fullmatch(b'[0-9A-F]*',x)) for x in vals))
+                if k==0:
+                    need(bytes.fromhex(d[b'siteId'].decode())==site and hashlib.sha256(bytes.fromhex(d[b'batchId'].decode())).hexdigest().encode()==h)
+                    need(d[b'id'] not in parents); parents.add(d[b'id'])
+                elif k in (1,2):
+                    mid=d[b'messageId']; need(d[b'newsletterBatchId'] in parents and mid not in mids and mid not in eids); (mids if k==1 else eids).add(mid)
+                else: need(d[b'messageId'] in mids or (k in (4,5) and d[b'messageId'] in eids))
+                # Hex preserva valores, inclusive aspas, bytes de controle, vazio e NULL distinto; não interpretar dados como SQL.
+                out(prefix+b','.join(b'NULL' if x==b'-' else b"X'"+x+b"'" for x in vals)+b');\n')
+        matrix.append((h,v))
+    need(line(64)==b'END7B' and sys.stdin.buffer.read(1)==b''); out(b'COMMIT;\n'); sys.stdout.buffer.flush()
+    with os.fdopen(3,'wb') as totals, os.fdopen(5,'wb') as compact, os.fdopen(6,'wb') as six:
+        for t,n in zip(T,counts): totals.write(t+b'\t'+str(n).encode()+b'\n')
+        for h,v in matrix:
+            fields=[h,*[str(n).encode() for n in v]]; six.write(b'\t'.join(fields)+b'\n'); compact.write(b'\t'.join(fields[:5])+b'\n')
+except Exception: sys.exit(1)  # sem amostras/diagnóstico bruto; falha impede promoção da cifra
 PY
 )
 # Só bytes já cifrados chegam a este gravador; criação exclusiva, teto e fsync.
@@ -558,7 +626,7 @@ set -C
 # Ponto de decisão 2: nenhuma leitura de payload, criação de .partial ou pipeline antes deste OK.
 DUMP_BEFORE=$(prazo7b dump) || { printf 'Sem dump: pedir fechamento DBA, confirmar limpeza e voltar a 8B.\n' >&2; exit 1; }
 set +e
-remote dump | python3 -I -c "$COUNT_FILTER" "$RUN/manifesto.json" "$MANIFEST_SHA" "${TABLES[@]}" 5>"$RUN/campanhas-dump.tsv" 3>"$RUN/snapshot-counts.tsv" 4>"$RUN/progresso.tsv" 2>/dev/null |
+remote dump | python3 -I -c "$COUNT_FILTER" "$RUN/manifesto.json" "$MANIFEST_SHA" "${TABLES[@]}" 5>"$RUN/campanhas-dump.tsv" 3>"$RUN/snapshot-counts.tsv" 6>"$RUN/cobertura-seis.tsv" 2>/dev/null |
   gzip -c 2>/dev/null | age -r "$RECIPIENT" 2>/dev/null | python3 -I -c "$CIPHER_SINK" "$PART" "$CIPHER_MAX" 2>/dev/null
 rc=("${PIPESTATUS[@]}"); set -e  # primeira instrução: SSH/remoto, filtro, gzip, age, gravador
 [[ ${#rc[@]} == 5 ]] || exit 1
@@ -690,24 +758,46 @@ printf '%s\n' "$restored" | cmp -s - "$LAB/snapshot-counts.tsv"
 [[ ${MANIFEST_SHA:?} =~ ^[0-9a-f]{64}$ ]]; sum=$(sha256sum < "$LAB/manifesto.json"); [[ ${sum%% *} == "$MANIFEST_SHA" ]]
 site=$(jq -er '.siteId' "$LAB/manifesto.json"); [[ $site =~ ^[A-Za-z0-9._-]{1,191}$ ]]
 ids=$(jq -er '.campaigns[].campaignSha256' "$LAB/manifesto.json"); [[ -n $ids ]]
-campanhas=$(while IFS= read -r h; do
-  [[ $h =~ ^[0-9a-f]{64}$ ]] || exit 1
-  # Só o site e o compromisso estritamente validados entram nos literais. Usar apenas o banco de ensaio.
-  v=$(query "USE retention_7b_test; WITH b AS (SELECT id FROM NewsletterBatch WHERE BINARY siteId=BINARY '$site' AND SHA2(batchId,256)='$h'),
-    m AS (SELECT messageId FROM NewsletterMessages JOIN b ON newsletterBatchId=b.id)
-    SELECT (SELECT COUNT(*) FROM b),(SELECT COUNT(*) FROM m),(SELECT COUNT(*) FROM NewsletterErrors JOIN b ON newsletterBatchId=b.id),
-           (SELECT COUNT(*) FROM NewsletterNotifications n JOIN m ON n.messageId=m.messageId);") || exit 1
-  pat=$'^[1-9][0-9]*\t[0-9]+\t[0-9]+\t[0-9]+$'; [[ $v =~ $pat ]] || exit 1
-  printf '%s\t%s\n' "$h" "$v"
-done <<< "$ids")
-printf '%s\n' "$campanhas" | cmp -s - "$LAB/campanhas-dump.tsv"
-printf 'B/M/E/N por campanha, somente no console privado:\n%s\n' "$campanhas"
+# A prova agrupa pela PK física: exigir PK simples id em cada uma das seis tabelas.
+actual=$(query "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.key_column_usage WHERE BINARY TABLE_SCHEMA=BINARY 'retention_7b_test' AND CONSTRAINT_NAME='PRIMARY' ORDER BY BINARY TABLE_NAME,ORDINAL_POSITION;")
+expected=$(printf '%s\tid\n' "${T[@]}" | sort); [[ $actual == "$expected" ]]
+approved=''; pos=0
+while IFS= read -r h; do
+  [[ $h =~ ^[0-9a-f]{64}$ ]]; pos=$((pos+1))
+  approved+="${approved:+ UNION ALL }SELECT $pos,'$h'"
+done <<< "$ids"
+[[ $(printf '%s\n' "$ids" | sort -u | wc -l) -eq $pos ]]
+# Cada ramo começa na tabela física inteira; LEFT JOIN conserva inclusive a PK sem dono.
+# UNION em ctx deduplica M/E *do mesmo dono*; não escolher um dono arbitrário em colisão.
+seis=$(query "USE retention_7b_test; WITH a(pos,h) AS ($approved),
+b AS (SELECT CAST(b0.id AS BINARY) pk,a.h FROM NewsletterBatch b0 LEFT JOIN a
+      ON BINARY b0.siteId=BINARY '$site' AND BINARY SHA2(b0.batchId,256)=BINARY a.h),
+m AS (SELECT CAST(m0.id AS BINARY) pk,CAST(m0.messageId AS BINARY) mid,b.h FROM NewsletterMessages m0
+      LEFT JOIN b ON CAST(m0.newsletterBatchId AS BINARY)=b.pk),
+e AS (SELECT CAST(e0.id AS BINARY) pk,CAST(e0.messageId AS BINARY) mid,b.h FROM NewsletterErrors e0
+      LEFT JOIN b ON CAST(e0.newsletterBatchId AS BINARY)=b.pk),
+ctx AS (SELECT mid,h FROM m UNION SELECT mid,h FROM e),
+physical7(t,pk,h) AS (
+  SELECT 1,pk,h FROM b UNION ALL SELECT 2,pk,h FROM m UNION ALL SELECT 3,pk,h FROM e
+  UNION ALL SELECT 4,CAST(n.id AS BINARY),m.h FROM NewsletterNotifications n LEFT JOIN m ON CAST(n.messageId AS BINARY)=m.mid
+  UNION ALL SELECT 5,CAST(o.id AS BINARY),ctx.h FROM NewsletterNotificationOrphan o LEFT JOIN ctx ON CAST(o.messageId AS BINARY)=ctx.mid
+  UNION ALL SELECT 6,CAST(s.id AS BINARY),ctx.h FROM SystemMails s LEFT JOIN ctx ON CAST(s.messageId AS BINARY)=ctx.mid),
+own7 AS (SELECT t,pk,COUNT(DISTINCT h) donos,MIN(h) h FROM physical7 GROUP BY t,pk)
+SELECT a.h,COUNT(CASE WHEN t=1 THEN 1 END),COUNT(CASE WHEN t=2 THEN 1 END),COUNT(CASE WHEN t=3 THEN 1 END),
+       COUNT(CASE WHEN t=4 THEN 1 END),COUNT(CASE WHEN t=5 THEN 1 END),COUNT(CASE WHEN t=6 THEN 1 END)
+FROM a LEFT JOIN own7 ON own7.h=a.h WHERE NOT EXISTS (SELECT 1 FROM own7 WHERE donos<>1)
+  AND NOT EXISTS (SELECT 1 FROM ctx GROUP BY mid HAVING COUNT(DISTINCT h)>1)
+GROUP BY a.pos,a.h HAVING COUNT(CASE WHEN t=1 THEN 1 END)>0 ORDER BY a.pos;")
+[[ -n $seis && $(printf '%s\n' "$seis" | cut -f1) == "$ids" ]]
+printf '%s\n' "$seis" | cmp -s - "$LAB/cobertura-seis.tsv"
+campanhas=$(printf '%s\n' "$seis" | cut -f1-5); printf '%s\n' "$campanhas" | cmp -s - "$LAB/campanhas-dump.tsv"
+printf 'B/M/E/N/O/S por campanha (ordem do manifesto), somente no console privado:\n%s\n' "$seis"
 printf 'Restauração 7B conferida (UTC %s)\n%s\n' "$(date -u '+%FT%TZ')" "$restored"
 ```
 
 No registro privado do Mac, confrontar ainda **cada par** origem-do-stream/restaurada com os números no recibo, anotar UTC da prova, VM/versão, tamanho e SHA-256 relidos, resultado do fechamento DBA, identificadores não secretos de custódia, responsável pela cópia, retenção/prazo decidido por Felippe e resultado da limpeza da VM. Não recontar produção se houver divergência. Desligar **sem salvar estado**, desanexar chave e compartilhamento, descartar VM, RAM e discos de ensaio; conferir no UTM ausência de VM/discos/snapshots/estado salvo e no Mac presença de **um único** backup final cifrado, no caminho absoluto privado registrado, sem `.partial` nem SQL em claro. Guardar a identidade em custódia separada. Não transferir a cópia para N02, chat, PR ou outra nuvem.
 
-**Mac — fechar o recibo**, somente após conferir no hipervisor a baixa da VM, das montagens e dos discos e receber o fechamento do DBA. Informar `RESTORED_COUNTS` com exatamente as seis linhas de agregados mostradas na VM (sem o cabeçalho; nunca SQL). `RESTORE_UTC` é o horário observado **na VM**, não um horário inventado. Não escrever marca de sucesso se qualquer uma dessas evidências faltar.
+**Mac — fechar o recibo**, somente após conferir no hipervisor a baixa da VM, das montagens e dos discos e receber o fechamento do DBA. Transcrever do console privado da VM `RESTORED_COUNTS` (seis totais), `RESTORED_SIX` (todas as linhas SHA + B/M/E/N/O/S, com TAB, na ordem aprovada) e `RESTORE_UTC`. Não preencher esses campos a partir dos TSV da origem. `RESTORE_UUID` é o UUID conferido na VM. Os TSV são metadados privados da mesma tentativa, não um segundo backup. Não escrever marca de sucesso se qualquer evidência faltar.
 
 ```bash
 : "${RESTORED_COUNTS:?}" "${RESTORE_UTC:?}" "${DBA_CLEAN:?}" "${VM_CLEAN:?}"
@@ -716,24 +806,30 @@ No registro privado do Mac, confrontar ainda **cada par** origem-do-stream/resta
 [[ $(stat -f '%u:%Lp:%l:%z' "$FINAL") == "$(id -u):600:1:$BYTES" ]]
 sum=$(shasum -a 256 < "$FINAL"); [[ ${sum%% *} == "$HASH" ]]
 printf '%s\n' "$RESTORED_COUNTS" | cmp -s - "$RUN/snapshot-counts.tsv"
-printf 'restore_utc=%s\nmysql=%s (%s)\nrestauradas:\n%s\nlimpeza_dba=%s\nlimpeza_vm=%s\n' \
-  "$RESTORE_UTC" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$RESTORED_COUNTS" "$DBA_CLEAN" "$VM_CLEAN" >> "$RUN/recibo-privado.txt"
-# RESTORED_CAMPAIGNS: resultado da consulta na VM, não copiado da contagem do fluxo.
-printf '%s\n' "${RESTORED_CAMPAIGNS:?}" | cmp -s - "$RUN/campanhas-dump.tsv"
+printf '%s\n' "${RESTORED_SIX:?}" | cmp -s - "$RUN/cobertura-seis.tsv"
+RESTORED_CAMPAIGNS=$(printf '%s\n' "$RESTORED_SIX" | cut -f1-5)
+printf '%s\n' "$RESTORED_CAMPAIGNS" | cmp -s - "$RUN/campanhas-dump.tsv"
+six=$(shasum -a 256 < "$RUN/cobertura-seis.tsv"); six=${six%% *}; [[ $six =~ ^[0-9a-f]{64}$ ]]
 sum=$(shasum -a 256 < "$RUN/manifesto.json"); [[ ${sum%% *} == "$MANIFEST_SHA" ]]
 # Recibo compacto privado: uma linha JSON + LF. Guardar junto do recibo detalhado e do cifrado no Mac.
 (set -C; jq -cen --arg manifest "$MANIFEST_SHA" --arg cipher "$HASH" --arg utc "$RESTORE_UTC" \
   --rawfile rows "$RUN/campanhas-dump.tsv" '{fase:"7B",restaurado:true,manifesto:$manifest,cifrado:$cipher,utc:$utc,
   campanhas:($rows|split("\n")|map(select(length>0)|split("\t")|{sha:.[0],bmen:(.[1:]|map(tonumber))}))}' >"$RUN/cobertura-7B.json")
 rec=$(shasum -a 256 < "$RUN/cobertura-7B.json"); rec=${rec%% *}; [[ $rec =~ ^[0-9a-f]{64}$ ]]
+# Relê também os números efetivamente serializados no compacto; ordenação e TAB são significativos.
+jq -er '.campanhas[] | [.sha,.bmen[]] | @tsv' "$RUN/cobertura-7B.json" | cmp -s - "$RUN/campanhas-dump.tsv"
+# Manter o formato do recibo privado e do compacto. As seis contagens por campanha ficam no TSV separado.
+printf 'restore_utc=%s\nmysql=%s (%s)\nrestauradas:\n%s\nlimpeza_dba=%s\nlimpeza_vm=%s\n' \
+  "$RESTORE_UTC" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$RESTORED_COUNTS" "$DBA_CLEAN" "$VM_CLEAN" >> "$RUN/recibo-privado.txt"
 printf 'manifesto_sha256=%s\ncifrado_sha256=%s\ncobertura_sha256=%s\nB/M/E/N por campanha:\n%s\n' \
   "$MANIFEST_SHA" "$HASH" "$rec" "$RESTORED_CAMPAIGNS" >> "$RUN/recibo-privado.txt"
+printf 'SHA-256 do TSV de seis contagens (aceite privado, não enviar à 8C): %s\n' "$six"
 printf 'SHA-256 do recibo compacto 7B: %s\n' "$rec"
 ```
 
 **Falha ou interrupção em qualquer ponto:** parar antes de 8C. Não promover parcial, não anexar linhas nem diagnósticos literais, não gerar segunda cópia nem sobrescrever a primeira. Reconciliar a janela, o diretório novo e a chave; identificar os artefatos próprios da tentativa e, com o responsável, eliminar apenas o parcial cifrado/VM descartável identificados. Um arquivo completo cuja prova falhou fica isolado, não “validado”. Falta de espaço, chave indisponível, pin divergente, retorno ambíguo, restauração parcial, hash ou uma contagem diferente bloqueiam a liberação. Nova tentativa exige decisão e nova janela, nunca retry automático.
 
-**Entrega a Felippe:** no tópico, somente estado da cópia, seis contagens agregadas origem/restauração, igualdade, integridade e limpeza (ou bloqueio concreto); caminhos, chaves, host pins, recibo detalhado e payload ficam privados. Felippe confere e registra, em canal privado independente do arquivo, o SHA-256 do recibo compacto, o SHA do manifesto e o digest da cifra. Não enviar a cifra, a chave ou o dump para o N02. Obter o aceite explícito da **7B** antes do pedido separado da **8C**. Este backup é uma salvaguarda pré-ativação: se um dia for preciso recuperar, restaurar offline e selecionar **somente a campanha explicitamente aprovada**, com chaves e vínculos revisados; nunca importar estas seis tabelas inteiras sobre produção. O aceite não autoriza recuperação, deleção, ativação ou agendamento.
+**Entrega a Felippe:** no tópico, somente estado da cópia, seis contagens agregadas origem/restauração, igualdade, integridade e limpeza (ou bloqueio concreto); caminhos, chaves, host pins, recibo detalhado e payload ficam privados. Felippe confere e registra, em canal privado independente do arquivo, o SHA-256 do recibo compacto, o SHA do manifesto, o digest da cifra e, só para custódia local/recuperação, o SHA-256 de `cobertura-seis.tsv`. Preservar o TSV e o recibo detalhado apenas no Mac; não são insumos da 8C. Não enviar a cifra, a chave ou o dump para o N02. Obter o aceite explícito da **7B** antes do pedido separado da **8C**. Este backup é uma salvaguarda pré-ativação: se um dia for preciso recuperar, restaurar offline e selecionar **somente a campanha explicitamente aprovada**, com chaves e vínculos revisados; nunca importar estas seis tabelas inteiras sobre produção. O aceite não autoriza recuperação, deleção, ativação ou agendamento.
 
 ## Fase 8 — retorno após o aceite da 7B
 
@@ -1079,15 +1175,15 @@ Preservar todos os registros. Só com a conclusão e **novo aceite explícito** 
 
 **Recuperação de DADOS — por campanha, sem replay.** Não confundir a retirada de 8D com recuperação de dados. Manter a pausa e o timer parado. Se houve rollback antes do commit, não reinserir nada. Em commit incerto, primeiro reconciliar recibos e leituras independentes do proxy/Ghost; nem zero pais nem totais iguais provam quais linhas foram excluídas. Sem prova das linhas e de seus vínculos, registrar o limite e parar antes de DML.
 
-1. Partir do recibo **daquela onda**: SHA-256 do manifesto aprovado, campanha dentre as três aprovadas, digest/tamanho do único cifrado e B/M/E/N por campanha medidos no snapshot restaurado. Revalidar integridade e custódia do cifrado; restaurá-lo **offline** em nova VM isolada como em 7B.4, reproduzir as seis contagens e as contagens daquela campanha do mesmo snapshot. Na VM, selecionar o escopo por tenant pinado e compromisso da campanha, não por nome. Usar parâmetros vinculados pelo cliente e o mesmo prefixo `WITH` em cada consulta:
+1. Partir do recibo **daquela onda**. Conferir os quatro SHA-256 pelos pins do aceite privado: bytes do manifesto, cifra (também tamanho/custódia), compacto e `cobertura-seis.tsv`. Restaurar o único cifrado **offline** em nova VM isolada. Repetir 7B.4: exatamente um dono por PK de cada tabela, seis totais iguais aos do recibo privado e B/M/E/N/O/S de **todas** as campanhas iguais aos do TSV pinado no mesmo aceite; B/M/E/N também iguais aos do compacto. O e S são contexto de colisão/vínculo de `messageId` (via M **ou** E), não linhas excluídas pela rotina. Selecionar dentre as campanhas da onda somente a da recuperação aprovada, pelo tenant e compromisso, não por nome. Na VM usar parâmetros vinculados pelo cliente e o mesmo prefixo `WITH` em cada consulta:
 
    ```sql
-   WITH pais AS (SELECT id FROM NewsletterBatch WHERE BINARY siteId=BINARY ? AND SHA2(batchId,256)=?)
-   SELECT b.* FROM NewsletterBatch b JOIN pais ON pais.id=b.id;
+   WITH pais AS (SELECT id FROM NewsletterBatch WHERE BINARY siteId=BINARY ? AND BINARY SHA2(batchId,256)=BINARY ?)
+   SELECT b.* FROM NewsletterBatch b JOIN pais ON BINARY pais.id=BINARY b.id;
    -- Mesmo WITH acima, em consultas separadas:
-   -- SELECT m.* FROM NewsletterMessages m JOIN pais ON pais.id=m.newsletterBatchId;
-   -- SELECT e.* FROM NewsletterErrors e JOIN pais ON pais.id=e.newsletterBatchId;
-   -- SELECT n.* FROM NewsletterNotifications n JOIN NewsletterMessages m ON m.messageId=n.messageId JOIN pais ON pais.id=m.newsletterBatchId;
+   -- SELECT m.* FROM NewsletterMessages m JOIN pais ON BINARY pais.id=BINARY m.newsletterBatchId;
+   -- SELECT e.* FROM NewsletterErrors e JOIN pais ON BINARY pais.id=BINARY e.newsletterBatchId;
+   -- SELECT n.* FROM NewsletterNotifications n JOIN NewsletterMessages m ON BINARY m.messageId=BINARY n.messageId JOIN pais ON BINARY pais.id=BINARY m.newsletterBatchId;
    ```
 
 2. Formar a **interseção** entre linhas presentes nessa cópia e linhas cuja exclusão naquela execução foi confirmada. Cruzar recibo da tentativa, escopo exato, PKs, `messageId`/`notificationId`, vínculos e releitura independente de chaves ausentes/presentes. Conferir o estado no Ghost sem usá-lo para gerar payload. Contagens iguais não são prova de identidade nem de conteúdo imediatamente anterior ao apply. Não se pressupõem hashes por linha pré-apply nem congelamento de escritores entre backup e exclusão. A cópia recupera **valores do instante do snapshot**: eventos SES tardios, linhas novas ou versões posteriores que não estejam nele não são recuperáveis por esta rota. Não inventar eventos, HTML ou detalhes de bounce a partir de Ghost, manifestos ou agregados. Se não for possível separar linhas comprovadas, faltar um pai, houver colisão, reuso de chave ou dúvida sobre a versão a recuperar, parar e explicitar a lacuna.
