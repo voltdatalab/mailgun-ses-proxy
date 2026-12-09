@@ -6,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readPinnedGhostTotals } from './newsletter-retention-ghost-snapshot.mjs'
 import { ghostStateSha256 } from '../service/newsletter-retention-ghost-state.mjs'
+import { writerTimeoutMs } from '../service/newsletter-retention-campaign-budget.mjs'
 import { discover, loadManifest, saveManifest } from './retention-discovery.mjs'
 import { runBatch } from './retention-batch.mjs'
 
@@ -149,7 +150,9 @@ function campaignCallbacks({env, config, sql, pool, work, spawn, observe}) {
                 check(evidence?.campaign === c.campaignSha256 && ['simulate','apply'].includes(mode))
                 const args = ['--no-env-file',singleScript,c.campaignSha256,tables.map(k => c.counts[k]).join(','),totals.map(k => c.ghost[k]).join(','),'--ghost-snapshot',evidence.file]
                 if (mode === 'apply') args.push('--apply')
-                const result = child(BUN,args,childEnv,90000,spawn)
+                // Preserve the original 60 s outside the first transaction for startup,
+                // acquisition, the separate 30 s readback and receipt/exit, even at the cap.
+                const result = child(BUN,args,childEnv,writerTimeoutMs(c.counts, mode === 'apply') + 60_000,spawn)
                 if (!success(result)) {
                     const err = line(result.stderr)
                     if (!result.error && !result.signal && result.status === 1 && result.stdout === '' && exact(err,['state']) && executorErrors.includes(err.state)) throw new Error(err.state)

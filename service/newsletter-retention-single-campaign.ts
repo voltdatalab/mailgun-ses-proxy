@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { Prisma, PrismaClient } from '../lib/generated/index.js'
 import { deleteCheckedNewsletterBatch } from './newsletter-retention-applier.js'
+import { baseTransactionMs, writerTimeoutMs } from './newsletter-retention-campaign-budget.mjs'
 
 export type GhostSnapshot = {
     recipients: Array<{ digest: string; deliveredAt: string | null; failedAt: string | null; openedAt: string | null }>
@@ -9,7 +10,7 @@ export type GhostSnapshot = {
 type Counts = { batches: number; messages: number; errors: number; notifications: number }
 export type SingleCampaignScope = { siteId: string; campaignSha256: string; databaseName: string; serverUuid: string; expected: Counts }
 type Tx = Prisma.TransactionClient
-const serializable = { isolationLevel: 'Serializable' as const, maxWait: 5000, timeout: 30000 }
+const serializable = { isolationLevel: 'Serializable' as const, maxWait: 5000, timeout: baseTransactionMs }
 const sha = (s: string) => createHash('sha256').update(s).digest('hex')
 const isDigest = (s: string) => typeof s === 'string' && s.length === 64 && /^[0-9a-f]+$/.test(s)
 function check(ok: unknown): asserts ok { if (!ok) throw new Error('single campaign check failed') }
@@ -181,7 +182,7 @@ export async function runSingleCampaign(input: {
                 failure = 'commit_unknown'
             }
             return { data, ghost, sessionId }
-        }, serializable)
+        }, { ...serializable, timeout: writerTimeoutMs(counts, apply) })
         if (!apply) return { state: 'preflight_ok', counts }
         failure = 'committed_readback_failed'
         await readback.$transaction(async tx => {

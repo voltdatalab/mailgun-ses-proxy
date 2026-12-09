@@ -15,7 +15,7 @@ const campaign = 'a'.repeat(64), ghost = {recipients:1,delivered:1,failed:0,open
 const secret = 'offline$fixture@local', db = 'ghost_fixture', uuid = '12345678-1234-1234-1234-123456789abc'
 const json = obj => JSON.stringify(obj)+'\n'
 const ok = obj => ({stdout:json(obj),stderr:'',status:0,signal:null})
-const fixture = t => {
+const fixture = (t, campaignCounts = counts) => {
     const root = mkdtempSync(path.join(tmpdir(),'ret-routine-')); t.after(() => rmSync(root,{recursive:true,force:true}))
     const creds = path.join(root,'creds'), work = path.join(root,'RUNNING'), pause = path.join(root,'PAUSE')
     mkdirSync(creds,{mode:0o700}); const pw = path.join(creds,'proxy-password'); writeFileSync(pw,secret+'\n',{mode:0o400})
@@ -31,7 +31,7 @@ const fixture = t => {
             const start = Date.now(), {siteId,databaseName,serverUuid} = input
             assert.equal(input.proxy,pool)
             return {version:1,siteId,databaseName,serverUuid,createdAtUtc:new Date(start).toISOString(),cutoffUtc:new Date(start-90*86400_000).toISOString(),
-                campaigns:[{campaignSha256:campaign,counts,ghost:await input.ghostTotals(campaign)}],skips:[]}
+                campaigns:[{campaignSha256:campaign,counts:campaignCounts,ghost:await input.ghostTotals(campaign)}],skips:[]}
         },
         spawn:(exe,args,opts) => {
             calls.push({exe,args,opts}); assert.equal(opts.shell,false); assert.equal(opts.cwd,'/'); assert.ok(!JSON.stringify(args).includes(secret))
@@ -45,12 +45,12 @@ const fixture = t => {
                 return ok({state:'snapshot_written',totals:ghost,ghostStateSha256:ghostStateSha256(snap,snap)})
             }
             assert.equal(exe,'/opt/nucleo-retention/bin/bun'); assert.equal(args[0],'--no-env-file'); assert.match(args[1],/\/newsletter-retention-single-campaign\.ts$/)
-            assert.deepEqual(args.slice(2,7),[campaign,'1,1,0,2','1,1,0,0','--ghost-snapshot',snapshots.at(-1)])
+            assert.deepEqual(args.slice(2,7),[campaign,['batches','messages','errors','notifications'].map(k => campaignCounts[k]).join(','),'1,1,0,0','--ghost-snapshot',snapshots.at(-1)])
             const url = new URL(opts.env.NUCLEO_PROXY_DATABASE_URL)
             assert.deepEqual([url.hostname,url.port,url.username,url.pathname,decodeURIComponent(url.password)],['127.0.0.1','3306','newsletter_retention','/proxy_fixture',secret])
             for (const key of ['NODE_OPTIONS','BUN','AWS_SECRET_ACCESS_KEY','CREDENTIALS_DIRECTORY','NUCLEO_GHOST_DATABASE_URL']) assert.ok(!(key in opts.env))
             const bytes = readFileSync(args[6]), snap = JSON.parse(bytes)
-            return ok({state:args.includes('--apply') ? 'committed_proxy_verified_ghost_pending' : 'preflight_ok',counts,
+            return ok({state:args.includes('--apply') ? 'committed_proxy_verified_ghost_pending' : 'preflight_ok',counts:campaignCounts,
                 ghostSnapshotSha256:createHash('sha256').update(bytes).digest('hex'),ghostStateSha256:ghostStateSha256(snap,snap)})
         },
     }
@@ -88,6 +88,12 @@ test('discover, simulate, apply: fixed binaries, counts, private manifest, indep
     const apply = await f.run('apply',name); assert.equal(apply.receipts[0].ghostVerified,true); assert.equal(apply.succeeded,1)
     assert.equal(f.calls.length,5); assert.equal(f.calls[3].args.at(-1),'--apply'); assert.equal(f.reports.length,3)
     assert.ok(!existsSync(f.work) && !existsSync(f.pause)); assert.ok(f.snapshots.every(file => !existsSync(file)))
+})
+test('outer executor deadline retains readback headroom for large apply, not for simulate',async t => {
+    const f = fixture(t,{batches:4,messages:2762,errors:0,notifications:7034})
+    assert.equal((await f.run('nightly')).succeeded,1)
+    f.env.RETENTION_MODE = 'apply'; assert.equal((await f.run('nightly')).receipts[0].ghostVerified,true)
+    assert.deepEqual(f.calls.filter(c => c.exe !== process.execPath).map(c => c.opts.timeout),[90_000,180_000])
 })
 test('nightly defaults simulate, explicit apply only; stop/lock cover discovery through final report',async t => {
     const f = fixture(t); let overlap, nested = false
