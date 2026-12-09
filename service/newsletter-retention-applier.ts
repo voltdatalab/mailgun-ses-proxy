@@ -453,12 +453,29 @@ type DeleteClient = {
     [K in 'newsletterBatch' | 'newsletterMessages' | 'newsletterErrors' | 'newsletterNotifications']:
         Pick<NewsletterRetentionApplyTransactionClient[K], 'count' | 'deleteMany'>
 } & { newsletterNotificationOrphan: Pick<NewsletterRetentionApplyTransactionClient['newsletterNotificationOrphan'], 'count'> }
+type BatchParent = { id: string; siteId: string; batchId: string; created: string | Date }
+type BatchCounts = { messageCount: number; errorCount: number; notificationCount: number }
 
 export async function deleteCheckedNewsletterBatch(
     tx: DeleteClient,
-    parent: { id: string; siteId: string; batchId: string; created: string | Date },
+    parent: BatchParent,
     messageIds: string[],
-    expected: { messageCount: number; errorCount: number; notificationCount: number },
+    expected: BatchCounts,
+    manifestIndex: number,
+    beforeMutation?: () => void | Promise<void>,
+): Promise<NewsletterRetentionApplyReceiptBatch> {
+    const receipt = await deleteNewsletterBatchCheckingAffectedRows(tx, parent, messageIds, expected, manifestIndex, beforeMutation)
+    await requireBatchPostconditions(tx, parent, messageIds)
+    return receipt
+}
+
+// The single-campaign writer proves absence for the whole selection after its
+// last mutation. Other callers retain their immediate per-batch postconditions.
+export async function deleteNewsletterBatchCheckingAffectedRows(
+    tx: DeleteClient,
+    parent: BatchParent,
+    messageIds: string[],
+    expected: BatchCounts,
     manifestIndex: number,
     beforeMutation?: () => void | Promise<void>,
 ): Promise<NewsletterRetentionApplyReceiptBatch> {
@@ -498,6 +515,17 @@ export async function deleteCheckedNewsletterBatch(
         'newsletterBatch.deleteMany',
     )
 
+    return {
+        manifestIndex,
+        batchId: parent.batchId,
+        deletedNotificationCount,
+        deletedErrorCount,
+        deletedMessageCount,
+        deletedBatchCount,
+    }
+}
+
+async function requireBatchPostconditions(tx: DeleteClient, parent: { id: string; siteId: string }, messageIds: string[]) {
     if (await tx.newsletterBatch.count({ where: { id: parent.id, siteId: parent.siteId } }) !== 0) {
         throw new Error('newsletterBatch postcondition failed')
     }
@@ -516,15 +544,6 @@ export async function deleteCheckedNewsletterBatch(
         }) !== 0) {
             throw new Error('newsletterNotificationOrphan postcondition failed')
         }
-    }
-
-    return {
-        manifestIndex,
-        batchId: parent.batchId,
-        deletedNotificationCount,
-        deletedErrorCount,
-        deletedMessageCount,
-        deletedBatchCount,
     }
 }
 

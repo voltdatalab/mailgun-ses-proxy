@@ -6,6 +6,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readPinnedGhostTotals } from './newsletter-retention-ghost-snapshot.mjs'
 import { ghostStateSha256 } from '../service/newsletter-retention-ghost-state.mjs'
+import { childTimeoutMs, socketTimeoutMs, workerBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
+import { campaignErrorFrom } from '../service/newsletter-retention-diagnostic.mjs'
 import { discover, loadManifest, saveManifest } from './retention-discovery.mjs'
 import { runBatch } from './retention-batch.mjs'
 
@@ -18,8 +20,7 @@ nightly discovers a new manifest; RETENTION_MODE defaults to simulate. Only expl
 RETENTION_LIMIT: 1..100 campaigns (default 10). No automatic retries; RUNNING and PAUSE require operator reconciliation after an uncertain run.`
 const tables = ['batches','messages','errors','notifications'], totals = ['recipients','delivered','failed','opened']
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
-const preDml = ['preflight_failed','preflight_failed: Ghost parity','preflight_failed: database identity or schema','preflight_failed: scope, count, age or correlation']
-const executorErrors = [...preDml,'delete_failed','commit_unknown','committed_readback_failed']
+
 const publicErrors = new Set(['invalid_arguments','invalid_configuration','credential_failed','unsafe_state','manifest_save_failed','manifest_load_failed',
     'retention_discovery_failed','discovery_budget_exceeded','report_failed','snapshot_cleanup_failed','routine_failed'])
 class ReportFailure extends Error {
@@ -79,7 +80,7 @@ export function proxyOptions(env) {
         check(password.length > 0 && !/[\x00-\x1f\x7f]/.test(password))
     } catch { throw new Error('credential_failed') }
     return { host:'127.0.0.1', port:3306, user:'newsletter_retention', database, password, connectionLimit:1, cachingRsaPublicKey:'/etc/nucleo-retention/proxy-rsa-public.pem',
-        minimumIdle:0, connectTimeout:5000, acquireTimeout:5000, socketTimeout:12000, multipleStatements:false, timezone:'Z' }
+        minimumIdle:0, connectTimeout:5000, acquireTimeout:5000, socketTimeout:socketTimeoutMs, multipleStatements:false, timezone:'Z' }
 }
 function pins(env) {
     const proxy = {siteId:env.NUCLEO_SITE_ID,databaseName:env.NUCLEO_PROXY_DATABASE_NAME,serverUuid:env.NUCLEO_PROXY_SERVER_UUID}
@@ -93,7 +94,7 @@ function child(exe, args, env, timeout, spawn) {
     return spawn(exe,args,{cwd:'/',env,encoding:'utf8',stdio:['ignore','pipe','pipe'],timeout,killSignal:'SIGKILL',maxBuffer:16384,shell:false})
 }
 // Accept only the child's own single, canonical JSON line. Never forward its
-// stdout/stderr, driver exceptions, diagnostics or partially emitted receipts.
+// raw stdout/stderr, driver exceptions or partially emitted receipts.
 function line(wire) {
     try { const obj = JSON.parse(wire); return JSON.stringify(obj)+'\n' === wire ? obj : null } catch { return null }
 }
@@ -149,10 +150,12 @@ function campaignCallbacks({env, config, sql, pool, work, spawn, observe}) {
                 check(evidence?.campaign === c.campaignSha256 && ['simulate','apply'].includes(mode))
                 const args = ['--no-env-file',singleScript,c.campaignSha256,tables.map(k => c.counts[k]).join(','),totals.map(k => c.ghost[k]).join(','),'--ghost-snapshot',evidence.file]
                 if (mode === 'apply') args.push('--apply')
-                const result = child(BUN,args,childEnv,90000,spawn)
+                const result = child(BUN,args,childEnv,childTimeoutMs(c.counts, mode === 'apply'),spawn)
                 if (!success(result)) {
-                    const err = line(result.stderr)
-                    if (!result.error && !result.signal && result.status === 1 && result.stdout === '' && exact(err,['state']) && executorErrors.includes(err.state)) throw new Error(err.state)
+                    if (!result.error && !result.signal && result.status === 1 && result.stdout === '') {
+                        const err = campaignErrorFrom(line(result.stderr), c.counts.batches)
+                        if (err) throw err
+                    }
                     throw new Error('execution_failed')
                 }
                 const receipt = line(result.stdout)
@@ -215,7 +218,9 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         }
         const saved = loadManifest(manifest,config.proxy)
         callbacks = campaignCallbacks({env,config,sql,pool,work,spawn:deps.spawn,observe:deps.observe})
-        return await runBatch({manifest:saved,mode,limit,pausePath:pause,lockPath:path.join(work,'BATCH'),...callbacks,report})
+        // performance.now() starts at worker process startup, not after discovery.
+        return await runBatch({manifest:saved,mode,limit,pausePath:pause,lockPath:path.join(work,'BATCH'),...callbacks,
+            deadlineMs:workerBudgetMs,discardPrepared:callbacks.cleanup,report})
     } catch (err) {
         if (!attemptedReport) await report({status:'halted',reason:safeError(err),mode})
         // A Telegram failure does not undo a commit. Preserve the sanitized

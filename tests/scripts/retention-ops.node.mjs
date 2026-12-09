@@ -88,9 +88,9 @@ test('fixed topic; projects batch counts, skip reasons, receipt proofs; splits w
     })
     const raw='NO_REPORT_recipient@example.invalid', campaignSha256='f'.repeat(64)
     const receipts=Array.from({length:32},()=>({campaignSha256, ghostVerified:true, ghostStateSha256:'b'.repeat(64), state:'preflight_ok',counts:{messages:10,raw},raw}))
-    const result=await sendTopicReport({ mode:'simulate',status:'halted',reason:'commit_unknown',attempted:32,succeeded:20,skipped:12,counts:{messages:200},skips:{too_recent:8,[raw]:4},receipts,raw,chat_id:11,message_thread_id:1 })
+    const result=await sendTopicReport({ mode:'simulate',status:'halted',reason:'commit_unknown',attempted:32,succeeded:20,skipped:12,counts:{messages:200},skips:{too_recent:6,campaign_budget_exceeded:1,worker_budget_exceeded:1,[raw]:4},receipts,raw,chat_id:11,message_thread_id:1 })
     const text=texts.join('\n'); assert(texts.length>1); assert.equal(result.messageIds.length,texts.length); assert.equal(result.reportSha256,createHash('sha256').update(text).digest('hex'))
-    for(const s of ['mode=simulate','status=halted','reason=commit_unknown','attempted=32','succeeded=20','messages=200','too_recent=8','other=4','receipts=32','ghostVerified=true','receipts_omitted=0','projectedReceiptsSha256=']) assert(text.includes(s))
+    for(const s of ['mode=simulate','status=halted','reason=commit_unknown','attempted=32','succeeded=20','messages=200','too_recent=6','campaign_budget_exceeded=1','worker_budget_exceeded=1','other=4','receipts=32','ghostVerified=true','receipts_omitted=0','projectedReceiptsSha256=']) assert(text.includes(s))
     assert.equal(text.split(campaignSha256).length-1,32); assert(!text.includes(raw)); assert(!text.includes(fakeToken))
 })
 
