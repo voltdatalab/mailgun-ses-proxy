@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import type { Prisma, PrismaClient } from '../lib/generated/index.js'
-import { deleteCheckedNewsletterBatch } from './newsletter-retention-applier.js'
-import { baseTransactionMs, writerTimeoutMs } from './newsletter-retention-campaign-budget.mjs'
+import { deleteNewsletterBatchCheckingAffectedRows } from './newsletter-retention-applier.js'
+import { campaignFits, writerTimeoutMs } from './newsletter-retention-campaign-budget.mjs'
+import { diagnosticError } from './newsletter-retention-diagnostic.mjs'
 
 export type GhostSnapshot = {
     recipients: Array<{ digest: string; deliveredAt: string | null; failedAt: string | null; openedAt: string | null }>
@@ -10,7 +11,17 @@ export type GhostSnapshot = {
 type Counts = { batches: number; messages: number; errors: number; notifications: number }
 export type SingleCampaignScope = { siteId: string; campaignSha256: string; databaseName: string; serverUuid: string; expected: Counts }
 type Tx = Prisma.TransactionClient
-const serializable = { isolationLevel: 'Serializable' as const, maxWait: 5000, timeout: baseTransactionMs }
+type Phase = 'preflight' | 'delete' | 'postcondition' | 'requireAbsent' | 'commit' | 'readback'
+const idOnly = { id: true } as const
+const probeKeys = 1000
+// Let a LIMIT 1 probe traverse the filtering index, not an unrelated sort key.
+const messageProbe = (messageId: { in: string[] }) => ({ where: { messageId }, orderBy: { messageId: 'asc' as const }, select: idOnly })
+
+// One indexed predicate per probe, at most one projected id, bounded bind list.
+// A zero-length list is already proven absent; don't issue IN () queries.
+async function absentKeys(keys: string[], probe: (filter: { in: string[] }) => Promise<{ id: string } | null>) {
+    for (let i = 0; i < keys.length; i += probeKeys) check(await probe({ in: keys.slice(i, i + probeKeys) }) === null)
+}
 const sha = (s: string) => createHash('sha256').update(s).digest('hex')
 const isDigest = (s: string) => typeof s === 'string' && s.length === 64 && /^[0-9a-f]+$/.test(s)
 function check(ok: unknown): asserts ok { if (!ok) throw new Error('single campaign check failed') }
@@ -74,13 +85,13 @@ async function selectCampaign(tx: Tx, scope: SingleCampaignScope, cutoff: Date) 
     check(messages.length === scope.expected.messages && errors.length === scope.expected.errors)
     const ids = [...messages, ...errors].map(row => row.messageId)
     const byId = { messageId: { in: ids } }
-    // Count by logical key without the parent filter to catch cross-table and
+    // Probe by logical key without the parent filter to catch cross-table and
     // cross-campaign aliases, including aliases equal only in the DB collation.
     check(new Set(ids).size === ids.length && ids.every(Boolean))
-    check(await tx.newsletterMessages.count({ where: { messageId: { in: errors.map(e => e.messageId) } } }) === 0)
-    check(await tx.newsletterErrors.count({ where: { messageId: { in: messages.map(m => m.messageId) } } }) === 0)
-    check(await tx.systemMails.count({ where: byId }) === 0)
-    check(await tx.newsletterNotificationOrphan.count({ where: byId }) === 0)
+    await absentKeys(errors.map(e => e.messageId), ids => tx.newsletterMessages.findFirst(messageProbe(ids)))
+    await absentKeys(messages.map(m => m.messageId), ids => tx.newsletterErrors.findFirst(messageProbe(ids)))
+    await absentKeys(ids, ids => tx.systemMails.findFirst(messageProbe(ids)))
+    await absentKeys(ids, ids => tx.newsletterNotificationOrphan.findFirst(messageProbe(ids)))
     const notifications = await tx.newsletterNotifications.findMany({ where: byId, take: scope.expected.notifications + 1,
         select: { id: true, notificationId: true, messageId: true, timestamp: true, created: true, type: true } })
     check(notifications.length === scope.expected.notifications)
@@ -128,23 +139,38 @@ function verifyParity(selection: Selection, ghost: ReturnType<typeof normalizeGh
     }
 }
 
-
-async function requireAbsent(tx: Tx, data: Selection) {
-    const parentIds = data.parents.map(row => row.id)
-    const byParent = { newsletterBatchId: { in: parentIds } }
-    const byMessage = { messageId: { in: data.ids } }
-    check(await tx.newsletterBatch.count({ where: { OR: [{ id: { in: parentIds } }, { siteId: data.parents[0].siteId, batchId: data.parents[0].batchId }] } }) === 0)
-    check(await tx.newsletterMessages.count({ where: { OR: [byParent, byMessage, { id: { in: data.messages.map(row => row.id) } }] } }) === 0)
-    check(await tx.newsletterErrors.count({ where: { OR: [byParent, byMessage, { id: { in: data.errors.map(row => row.id) } }] } }) === 0)
-    check(await tx.newsletterNotifications.count({ where: { OR: [byMessage, { id: { in: data.notifications.map(row => row.id) } },
-        { notificationId: { in: data.notifications.map(row => row.notificationId) } }] } }) === 0)
-    check(await tx.newsletterNotificationOrphan.count({ where: byMessage }) === 0)
+async function requireAbsent(tx: Tx, data: Selection, atParent?: (ordinal: number) => void) {
+    // Observe the final state after ALL parent deletes, then repeat this same
+    // proof on the independent session. Do not duplicate these probes per delete.
+    for (const [i, parent] of data.parents.entries()) {
+        atParent?.(i + 1)
+        check(await tx.newsletterBatch.findFirst({ where: { id: parent.id }, select: idOnly }) === null)
+        check(await tx.newsletterMessages.findFirst({ where: { newsletterBatchId: parent.id }, select: idOnly }) === null)
+        check(await tx.newsletterErrors.findFirst({ where: { newsletterBatchId: parent.id }, select: idOnly }) === null)
+    }
+    atParent?.(0)
+    const { siteId, batchId } = data.parents[0]
+    check(await tx.newsletterBatch.findFirst({ where: { siteId, batchId }, select: idOnly }) === null)
+    // Keep every arm of the original absence proof: even a row re-keyed or
+    // moved to a different parent must not survive under a retained key.
+    await absentKeys(data.ids, ids => tx.newsletterMessages.findFirst(messageProbe(ids)))
+    await absentKeys(data.ids, ids => tx.newsletterErrors.findFirst(messageProbe(ids)))
+    await absentKeys(data.ids, ids => tx.newsletterNotifications.findFirst(messageProbe(ids)))
+    await absentKeys(data.ids, ids => tx.newsletterNotificationOrphan.findFirst(messageProbe(ids)))
+    await absentKeys(data.messages.map(m => m.id), id => tx.newsletterMessages.findFirst({ where: { id }, select: idOnly }))
+    await absentKeys(data.errors.map(e => e.id), id => tx.newsletterErrors.findFirst({ where: { id }, select: idOnly }))
+    await absentKeys(data.notifications.map(n => n.id), id => tx.newsletterNotifications.findFirst({ where: { id }, select: idOnly }))
+    await absentKeys(data.notifications.map(n => n.notificationId), notificationId => tx.newsletterNotifications.findFirst({ where: { notificationId }, orderBy: { notificationId: 'asc' }, select: idOnly }))
 }
 
 export async function runSingleCampaign(input: {
     proxy: PrismaClient; readback: PrismaClient; readGhost: () => Promise<GhostSnapshot>; scope: SingleCampaignScope; apply: boolean; ghostSource?: 'snapshot-file'
 }): Promise<{ state: 'preflight_ok' | 'committed_readback_ok' | 'committed_proxy_verified_ghost_pending'; counts: Counts }> {
     let failure = 'preflight_failed'
+    let phase: Phase = 'preflight', parentOrdinal = 0, phaseStarted = performance.now()
+    function enter(next: Phase, ordinal = 0) {
+        phase = next; parentOrdinal = ordinal; phaseStarted = performance.now()
+    }
     try {
         const { proxy, readback, readGhost, apply } = input
         const scope = structuredClone(input.scope)
@@ -152,12 +178,16 @@ export async function runSingleCampaign(input: {
         check(isDigest(scope.campaignSha256) && [scope.siteId, scope.databaseName, scope.serverUuid].every(v => typeof v === 'string' && v.length > 0))
         const { batches, messages, errors, notifications } = scope.expected
         const counts = { batches, messages, errors, notifications }
-        for (const n of Object.values(counts)) {
-            // Bounds both the live selection and the number of Prisma bind variables.
-            check(Number.isSafeInteger(n) && n >= 0 && n <= 20000)
+        for (const n of Object.values(counts)) check(Number.isSafeInteger(n) && n >= 0)
+        check(batches > 0)
+        if (apply && !campaignFits(counts)) {
+            failure = 'campaign_budget_exceeded'
+            throw new Error(failure)
         }
-        check(scope.expected.batches > 0)
+        for (const n of Object.values(counts)) check(n <= 20000)
+        const serializable = { isolationLevel: 'Serializable' as const, maxWait: 5000, timeout: writerTimeoutMs(counts, apply) }
         const proof = await proxy.$transaction(async tx => {
+            const writerStarted = performance.now()
             failure = 'preflight_failed: database identity or schema'
             const { cutoff, sessionId } = await identify(tx, scope)
             const engines = await tx.$queryRaw<Array<{ engine: string }>>`SELECT ENGINE AS engine FROM information_schema.TABLES
@@ -170,30 +200,42 @@ export async function runSingleCampaign(input: {
             const ghost = normalizeGhost(await readGhost())
             verifyParity(data, ghost)
             if (apply) {
+                // Only this boundary is safe to skip for elapsed time. Never
+                // reinterpret a timeout (or an error's text) after the first DML.
+                // Require at least half the envelope for deletes, the final proof and
+                // commit. This is admission headroom, not a guarantee of query latency.
+                if (performance.now() - writerStarted > serializable.timeout / 2) {
+                    failure = 'campaign_budget_exceeded'
+                    throw new Error(failure)
+                }
                 // A callback failure never requests commit; don't report it as
                 // independently confirmed rollback. Never retry either outcome.
                 failure = 'delete_failed'
                 for (const [i, parent] of data.parents.entries()) {
+                    enter('delete', i + 1)
                     const { messageIds, errorCount, notificationCount } = data.groups.get(parent.id)!
-                    await deleteCheckedNewsletterBatch(tx, parent, messageIds, { messageCount: messageIds.length, errorCount, notificationCount }, i)
+                    await deleteNewsletterBatchCheckingAffectedRows(tx, parent, messageIds, { messageCount: messageIds.length, errorCount, notificationCount }, i)
                 }
-                await requireAbsent(tx, data)
+                await requireAbsent(tx, data, ordinal => enter(ordinal ? 'postcondition' : 'requireAbsent', ordinal))
 
+                enter('commit')
                 failure = 'commit_unknown'
             }
             return { data, ghost, sessionId }
-        }, { ...serializable, timeout: writerTimeoutMs(counts, apply) })
+        }, serializable)
         if (!apply) return { state: 'preflight_ok', counts }
         failure = 'committed_readback_failed'
+        enter('readback')
         await readback.$transaction(async tx => {
             const identity = await identify(tx, scope)
             check(identity.sessionId !== proof.sessionId)
             await requireAbsent(tx, proof.data)
-
         }, serializable)
         // The pre-delete file cannot prove post-delete state, even if reread.
         if (input.ghostSource === 'snapshot-file') return { state: 'committed_proxy_verified_ghost_pending', counts }
         check(JSON.stringify(proof.ghost) === JSON.stringify(normalizeGhost(await readGhost())))
         return { state: 'committed_readback_ok', counts }
-    } catch { throw new Error(failure) }
+    } catch (caught) {
+        throw diagnosticError(failure, phase, parentOrdinal, Math.floor(performance.now() - phaseStarted), caught)
+    }
 }

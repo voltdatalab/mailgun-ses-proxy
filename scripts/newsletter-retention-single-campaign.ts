@@ -4,6 +4,8 @@ import { PrismaClient } from '../lib/generated/index.js'
 import { runSingleCampaign, type GhostSnapshot } from '../service/newsletter-retention-single-campaign.js'
 import { readGhostSnapshotFile } from '../service/newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from '../service/newsletter-retention-ghost-state.mjs'
+import { socketTimeoutMs } from '../service/newsletter-retention-campaign-budget.mjs'
+import { campaignFailure } from '../service/newsletter-retention-diagnostic.mjs'
 
 // Standalone process. Never import the application/bootstrap, dotenv, SQS or migrations.
 function requireValue(name: string) {
@@ -17,7 +19,7 @@ function options(key: string) {
     // Local tunnel or an authenticated TLS connection; no plaintext remote credentials.
     const local = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname)
     const pinnedKey = key === 'NUCLEO_PROXY_DATABASE_URL' && local && u.username === 'newsletter_retention' ? {cachingRsaPublicKey:'/etc/nucleo-retention/proxy-rsa-public.pem'} : {}
-    return { ...pinnedKey, host: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 3306), database: u.pathname.slice(1), user: decodeURIComponent(u.username), password: decodeURIComponent(u.password), ssl: local ? undefined : { rejectUnauthorized: true }, timezone: 'Z', connectionLimit: 1, connectTimeout: 5000, acquireTimeout: 5000, socketTimeout: 12000, multipleStatements: false }
+    return { ...pinnedKey, host: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port || 3306), database: u.pathname.slice(1), user: decodeURIComponent(u.username), password: decodeURIComponent(u.password), ssl: local ? undefined : { rejectUnauthorized: true }, timezone: 'Z', connectionLimit: 1, connectTimeout: 5000, acquireTimeout: 5000, socketTimeout: key === 'NUCLEO_PROXY_DATABASE_URL' ? socketTimeoutMs : 12_000, multipleStatements: false }
 }
 function counts(value: string) {
     if (!/^(0|[1-9]\d{0,4})(,(0|[1-9]\d{0,4})){3}$/.test(value)) throw new Error('invalid counts')
@@ -65,14 +67,25 @@ async function main() {
     }
     const client = () => new PrismaClient({ adapter:new PrismaMariaDb(p) })
     const proxy = client(), readback = client()
+    let failed = false
     try {
         const receipt = await runSingleCampaign({proxy, readback, readGhost, scope:{siteId,campaignSha256,databaseName,serverUuid,expected:{batches,messages,errors,notifications}},apply, ghostSource: file ? 'snapshot-file' : undefined})
         console.log(JSON.stringify({...receipt, ...evidence}))
-    } finally { await Promise.all([proxy.$disconnect(), readback.$disconnect()]) }
+    } catch (err) { failed = true; throw err }
+    finally {
+        // A broken socket may fail teardown too. Preserve the executor's
+        // original state/phase; a disconnect failure alone is never a skip.
+        const closed = await Promise.allSettled([proxy, readback].map(async c => c.$disconnect()))
+        if (!failed && closed.some(c => c.status === 'rejected')) throw new Error('execution_failed')
+    }
 }
 void main().catch((err: unknown) => {
     // Do not print driver errors (can contain connection strings, queries or recipients).
-    const allowed = ['missing configuration','invalid connection configuration','invalid counts','usage','database pin mismatch','delete_failed','preflight_failed','preflight_failed: Ghost parity','preflight_failed: database identity or schema','preflight_failed: scope, count, age or correlation','commit_unknown','committed_readback_failed']
-    const state = err instanceof Error && allowed.includes(err.message) ? err.message : 'execution_failed'
-    console.error(JSON.stringify({ state })); process.exitCode = 1
+    const configErrors = ['missing configuration','invalid connection configuration','invalid counts','usage','database pin mismatch']
+    let state = 'execution_failed'
+    try {
+        const message = err instanceof Error && Object.getOwnPropertyDescriptor(err, 'message')?.value
+        if (configErrors.includes(message)) state = message
+    } catch { /* malformed exception */ }
+    console.error(JSON.stringify(campaignFailure(err) ?? {state})); process.exitCode = 1
 })

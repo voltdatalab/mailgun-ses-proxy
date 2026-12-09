@@ -84,6 +84,7 @@ test('discover, simulate, apply: fixed binaries, counts, private manifest, indep
     assert.equal((await f.run('discover',name)).eligible,1); assert.equal(f.calls.length,0)
     assert.deepEqual(f.reads,[{digest:campaign,pins:{databaseName:db,serverUuid:uuid}}]); assert.equal(statSync(manifest).mode & 0o777,0o600)
     assert.equal(f.sql[0].host,'127.0.0.1'); assert.equal(f.sql[0].user,'newsletter_retention'); assert.equal(f.sql[0].database,'proxy_fixture')
+    assert.equal(f.sql[0].socketTimeout,45_000)
     const sim = await f.run('simulate',manifest); assert.equal(sim.receipts[0].state,'preflight_ok'); assert.equal(f.calls.length,2); assert.ok(!f.calls[1].args.includes('--apply'))
     const apply = await f.run('apply',name); assert.equal(apply.receipts[0].ghostVerified,true); assert.equal(apply.succeeded,1)
     assert.equal(f.calls.length,5); assert.equal(f.calls[3].args.at(-1),'--apply'); assert.equal(f.reports.length,3)
@@ -93,7 +94,7 @@ test('outer executor deadline retains readback headroom for large apply, not for
     const f = fixture(t,{batches:4,messages:2762,errors:0,notifications:7034})
     assert.equal((await f.run('nightly')).succeeded,1)
     f.env.RETENTION_MODE = 'apply'; assert.equal((await f.run('nightly')).receipts[0].ghostVerified,true)
-    assert.deepEqual(f.calls.filter(c => c.exe !== process.execPath).map(c => c.opts.timeout),[90_000,180_000])
+    assert.deepEqual(f.calls.filter(c => c.exe !== process.execPath).map(c => c.opts.timeout),[90_000,120_000])
 })
 test('nightly defaults simulate, explicit apply only; stop/lock cover discovery through final report',async t => {
     const f = fixture(t); let overlap, nested = false
@@ -115,14 +116,44 @@ test('exact gate reason skips before dispatch and cleans up',async t => {
 })
 test('typed pre-DML skip vs uncertain result: no stderr forwarding, retries, or automatic unpause',async t => {
     for (const [failed,reason] of [[{status:1,stdout:'',stderr:json({state:'preflight_failed: Ghost parity'})},'ghost_parity'],
+        [{status:1,stdout:'',stderr:json({state:'campaign_budget_exceeded'})},'campaign_budget_exceeded'],
         [{status:1,stdout:'',stderr:json({state:'commit_unknown'})},'commit_unknown'],
         [{status:1,stdout:'',stderr:`private diagnostic\n${json({state:'preflight_failed'})}`},'execution_failed'],
         [{status:0,stdout:json({state:'committed_proxy_verified_ghost_pending',counts,ghostSnapshotSha256:'f'.repeat(64),ghostStateSha256:'e'.repeat(64)}),stderr:''},'invalid_receipt']]) {
         const f = fixture(t); f.env.RETENTION_MODE = 'apply'; const spawn = f.deps.spawn; let executed = 0
         f.deps.spawn = (exe,...args) => exe === process.execPath ? spawn(exe,...args) : (++executed,failed)
         const s = await f.run('nightly'); assert.equal(executed,1); assert.doesNotMatch(JSON.stringify(s),/private diagnostic/)
-        if (reason === 'ghost_parity') { assert.equal(s.skips[reason],1); assert.ok(!existsSync(f.pause)) }
+        if (['ghost_parity','campaign_budget_exceeded'].includes(reason)) { assert.equal(s.skips[reason],1); assert.ok(!existsSync(f.pause)) }
         else { assert.equal(s.status,'halted'); assert.equal(s.reason,reason); assert.equal((await f.run('nightly')).status,'paused'); assert.equal(executed,1) }
+    }
+})
+test('only an exact child diagnostic survives a halt, never an id, SQL, or ambiguous pre-DML skip',async t => {
+    const diagnostic = {phase:'delete',parent:1,elapsedMs:32_005,code:'P2028'}
+    for (const [envelope, valid] of [
+        [{state:'delete_failed',diagnostic},true],
+        [{state:'delete_failed',diagnostic:{...diagnostic,parent:2}},false], // outside this campaign
+        [{state:'delete_failed',diagnostic:{...diagnostic,sql:'private diagnostic'}},false],
+        [{state:'delete_failed',diagnostic,driver:'private diagnostic'},false],
+        [{state:'campaign_budget_exceeded',diagnostic},false], // post-DML phase contradicts state
+    ]) {
+        const f = fixture(t); f.env.RETENTION_MODE = 'apply'; const spawn = f.deps.spawn
+        f.deps.spawn = (exe,...args) => exe === process.execPath ? spawn(exe,...args) : {status:1,stdout:'',stderr:json(envelope)}
+        const s = await f.run('nightly'); assert.equal(s.status,'halted'); assert.ok(existsSync(f.pause)); assert.deepEqual(s.receipts,[])
+        assert.equal(s.reason,valid ? 'delete_failed' : 'execution_failed'); assert.deepEqual(s.diagnostic,valid ? diagnostic : undefined)
+        assert.deepEqual(f.reports,[s]); assert.doesNotMatch(JSON.stringify(s),/private diagnostic/)
+    }
+})
+test('discovery and gate time consume the worker deadline; prepared file is gone before report',async t => {
+    let now = 0
+    t.mock.method(performance,'now',() => now)
+    for (const overrunAt of ['discovery','gate']) {
+        now = 0
+        const f = fixture(t), discover = f.deps.discover
+        f.deps.discover = async input => { const result = await discover(input); if (overrunAt === 'discovery') now = 3_000_000; return result }
+        f.deps.observe = () => { now = 3_000_000; return {ok:true} }
+        f.deps.report = () => assert.deepEqual(readdirSync(f.work),['BATCH'])
+        const s = await f.run('nightly'); assert.deepEqual(s.skips,{worker_budget_exceeded:1}); assert.equal(s.succeeded,0)
+        assert.equal(f.calls.length,overrunAt === 'discovery' ? 0 : 1); assert.ok(!existsSync(f.pause))
     }
 })
 test('independent post-check rejects identity, total and recipient-state drift; pending receipt survives',async t => {

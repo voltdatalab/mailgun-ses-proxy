@@ -7,6 +7,7 @@ import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { promisify } from 'node:util'
 import { runBatch } from '../scripts/retention-batch.mjs'
+import { childTimeoutMs, workerBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
 
 const digest = (n: number) => n.toString(16).padStart(64, '0')
 const campaign = (id: number, messages = 10, errors = 0, notifications = 10) => ({ campaignSha256: digest(id),
@@ -33,6 +34,98 @@ function childProgram(f: ReturnType<typeof fixture>, mode: string, gate: string)
 }
 
 describe('bounded sequential retention batch', () => {
+    it('admits the apply boundary but defers extra parents or aggregate children before the gate', async () => {
+        const boundary = campaign(1, 2000, 1, 7999); boundary.counts.batches = 4
+        const extraParent = campaign(2); extraParent.counts.batches = 5
+        const extraChild = campaign(3, 2000, 1, 8000)
+        const f = fixture([extraParent, extraChild, boundary])
+        const s = await runBatch(f)
+        expect(s).toMatchObject({ status: 'completed', attempted: 1, succeeded: 1, skipped: 2, skips: { campaign_budget_exceeded: 2 } })
+        expect(f.gate.mock.calls).toEqual([[boundary]]); expect(f.execute.mock.calls).toEqual([[boundary, 'apply']])
+        expect(existsSync(f.pausePath)).toBe(false)
+        const sim = fixture([extraParent, extraChild], 'simulate')
+        expect(await runBatch(sim)).toMatchObject({ status: 'completed', succeeded: 2, skipped: 0 })
+    })
+    it('does not renew the worker window on direct calls; distinguishes size from exhaustion', async () => {
+        const f = fixture([campaign(1), campaign(2, 1, 0, 10000)])
+        const s = await runBatch({ ...f, now: () => workerBudgetMs - 1 })
+        expect(s).toMatchObject({ status: 'completed', attempted: 0, skipped: 2, skips: { campaign_budget_exceeded: 1, worker_budget_exceeded: 1 } })
+        expect(f.gate).not.toHaveBeenCalled(); expect(f.execute).not.toHaveBeenCalled(); expect(existsSync(f.pausePath)).toBe(false)
+    })
+    it('a scoped timing skip does not suppress a later smaller reservation within the selection', async () => {
+        const large = campaign(1, 1); large.counts.batches = 4
+        const small = campaign(2, 2), f = fixture([large, small])
+        const deadlineMs = 95_000 + childTimeoutMs(small.counts, true) + 35_000 + 70_000
+        expect(await runBatch({ ...f, deadlineMs, now: () => 0 })).toMatchObject({ status: 'completed', attempted: 1, succeeded: 1,
+            skipped: 1, skips: { worker_budget_exceeded: 1 } })
+        expect(f.gate.mock.calls).toEqual([[small]]); expect(f.execute.mock.calls).toEqual([[small, 'apply']])
+    })
+    it.each(['simulate', 'apply'])('reserves the gate only before preparation, and postVerify only for apply: %s', async mode => {
+        const c = campaign(1), f = fixture([c], mode), apply = mode === 'apply'
+        const dispatchMs = childTimeoutMs(c.counts, apply) + (apply ? 35_000 : 0) + 70_000
+        const deadlineMs = 95_000 + dispatchMs
+        let at = 1
+        // A 1 ms shortfall excludes even the pre-gate read.
+        expect(await runBatch({ ...f, deadlineMs, now: () => at })).toMatchObject({ status: 'completed', attempted: 0, skips: { worker_budget_exceeded: 1 } })
+        expect(f.gate).not.toHaveBeenCalled()
+        at = 0
+        f.gate.mockImplementationOnce(async () => { at += 95_000; return true })
+        let yielded = false
+        const now = () => { if (at) queueMicrotask(() => { yielded = true }); return at }
+        f.execute.mockImplementationOnce(async () => { expect(yielded).toBe(false); return receipt(c, mode) })
+        expect(await runBatch({ ...f, deadlineMs, now })).toMatchObject({ status: 'completed', succeeded: 1, skipped: 0 })
+        expect(f.postVerify).toHaveBeenCalledTimes(apply ? 1 : 0)
+    })
+    it('a gate overrun discards prepared evidence under lock; subsequent tail skips do not clean it twice', async () => {
+        const f = fixture(); let at = 0
+        f.gate.mockImplementationOnce(async () => { at = workerBudgetMs - childTimeoutMs(campaign(1).counts, true) - 35_000 - 70_000 + 1; return true })
+        const discardPrepared = vi.fn(async () => { expect(existsSync(f.lockPath)).toBe(true) })
+        const s = await runBatch({ ...f, deadlineMs: workerBudgetMs, now: () => at, discardPrepared })
+        expect(s).toMatchObject({ status: 'completed', attempted: 1, succeeded: 0, skipped: 2, skips: { worker_budget_exceeded: 2 }, receipts: [] })
+        expect(f.gate).toHaveBeenCalledOnce(); expect(discardPrepared).toHaveBeenCalledOnce(); expect(f.execute).not.toHaveBeenCalled()
+        expect(f.postVerify).not.toHaveBeenCalled(); expect(f.report.mock.calls).toEqual([[s]]); expect(existsSync(f.pausePath)).toBe(false)
+    })
+    it('charges additional report parts as receipts accumulate, not for unattempted campaigns', async () => {
+        const f = fixture(Array.from({ length: 10 }, (_, i) => campaign(i)), 'simulate')
+        const deadlineMs = 95_000 + childTimeoutMs(campaign(1).counts, false) + 70_000
+        expect(await runBatch({ ...f, deadlineMs, now: () => 0 })).toMatchObject({ status: 'completed', attempted: 7, succeeded: 7,
+            skipped: 3, skips: { worker_budget_exceeded: 3 } })
+        expect(f.gate).toHaveBeenCalledTimes(7)
+    })
+    it('a pause after the gate takes precedence over exhaustion and discards preparation without counting a skip', async () => {
+        const f = fixture(); let at = 0
+        f.gate.mockImplementationOnce(async () => { writeFileSync(f.pausePath, ''); at = workerBudgetMs; return true })
+        const discardPrepared = vi.fn()
+        expect(await runBatch({ ...f, now: () => at, discardPrepared })).toMatchObject({ status: 'paused', attempted: 1, skipped: 0 })
+        expect(discardPrepared).toHaveBeenCalledOnce(); expect(f.execute).not.toHaveBeenCalled()
+    })
+    it('does not skip or continue if discarding an undispatched snapshot fails', async () => {
+        const f = fixture(); let at = 0
+        f.gate.mockImplementationOnce(async () => { at = workerBudgetMs; return true })
+        expect(await runBatch({ ...f, now: () => at, discardPrepared: () => { throw Error('private@example.invalid') } })).toMatchObject({
+            status: 'halted', reason: 'snapshot_cleanup_failed', attempted: 1, skipped: 0, stoppedCampaignSha256: digest(1) })
+        expect(f.execute).not.toHaveBeenCalled(); expect(existsSync(f.pausePath)).toBe(false)
+    })
+    it('only a canonical pre-DML capacity refusal skips; expiry after dispatch cannot mask uncertainty', async () => {
+        const f = fixture([campaign(1), campaign(2), campaign(3)]); let at = 0
+        f.execute.mockRejectedValueOnce(Error('campaign_budget_exceeded')).mockImplementationOnce(async () => { at = workerBudgetMs; throw Error('commit_unknown') })
+        expect(await runBatch({ ...f, now: () => at })).toMatchObject({ status: 'halted', reason: 'commit_unknown', attempted: 2, succeeded: 0,
+            skipped: 1, skips: { campaign_budget_exceeded: 1 }, stoppedCampaignSha256: digest(2) })
+        expect(f.execute).toHaveBeenCalledTimes(2); expect(existsSync(f.pausePath)).toBe(true)
+    })
+    it('never classifies a worker timeout reported by execute as a pre-dispatch skip', async () => {
+        const f = fixture(); f.execute.mockRejectedValueOnce(Error('worker_budget_exceeded'))
+        expect(await runBatch(f)).toMatchObject({ status: 'halted', reason: 'execution_failed', attempted: 1, skipped: 0 })
+        expect(f.execute).toHaveBeenCalledOnce(); expect(existsSync(f.pausePath)).toBe(true)
+    })
+    it('still post-verifies a pending commit after expiry, halting on failure instead of reporting a budget skip', async () => {
+        const f = fixture(); let at = 0
+        f.execute.mockImplementationOnce(async (c, mode) => { at = workerBudgetMs; return receipt(c, mode) })
+        f.postVerify.mockResolvedValueOnce(false)
+        expect(await runBatch({ ...f, now: () => at })).toMatchObject({ status: 'halted', reason: 'ghost_readback_failed', succeeded: 0,
+            skipped: 0, skips: {}, receipts: [{ campaignSha256: digest(1), ghostVerified: false }] })
+        expect(f.execute).toHaveBeenCalledOnce(); expect(f.postVerify).toHaveBeenCalledOnce(); expect(existsSync(f.pausePath)).toBe(true)
+    })
     it('sorts by messages + errors, then notifications and hash; gate skips consume attempts', async () => {
         const f = fixture([campaign(3, 2, 2, 1), campaign(2, 4, 0, 1), campaign(1, 4, 0, 2), campaign(4, 1, 7, 0)])
         f.manifest.skips = [{ reason: 'orphan', count: 3 }, { reason: 'orphan', count: 1 }]

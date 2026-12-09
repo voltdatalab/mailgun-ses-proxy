@@ -1,10 +1,22 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, rmdirSync } from 'node:fs'
 import { basename, dirname, resolve } from 'node:path'
+import { campaignFailure } from '../service/newsletter-retention-diagnostic.mjs'
+import { campaignFits, childTimeoutMs, workerBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
 
 const tables = ['batches', 'messages', 'errors', 'notifications']
 const ghostFields = ['recipients', 'delivered', 'failed', 'opened']
 const hash = value => typeof value === 'string' && value.length === 64 && !/[^0-9a-f]/.test(value)
 const count = value => Number.isSafeInteger(value) && value >= 0
+// Ghost child (35s), then concurrent live gates (5s DB acquisition + 45s socket;
+// SQS shares a single 12s signal), plus local work and scheduling headroom.
+const gateReserveMs = 95_000, postVerifyReserveMs = 35_000
+function dispatchReserveMs(counts, apply, receiptCount) {
+    // Leave 30s for pre-Node systemd setup/slack. Telegram sends sequential
+    // 10s parts: allow two for metadata plus one per seven receipts (each
+    // allowlisted receipt line is < 500 of the 4000 chars/part), and 10s cleanup.
+    const tailMs = 30_000 + 20_000 + Math.ceil((receiptCount + 1) / 7) * 10_000 + 10_000
+    return childTimeoutMs(counts, apply) + (apply ? postVerifyReserveMs : 0) + tailMs
+}
 function requireThat(ok) { if (!ok) throw new Error('invalid_input') }
 function fields(obj, keys) {
     requireThat(obj && Object.keys(obj).length === keys.length && keys.every(k => Object.hasOwn(obj, k)))
@@ -30,6 +42,7 @@ function campaignsFrom(rows) {
 // Only these exact executor errors are known to precede *any* DML. Never classify
 // driver output, stderr substrings, arbitrary error codes, or post-read errors as skips.
 const preflightReasons = new Map([
+    ['campaign_budget_exceeded', 'campaign_budget_exceeded'],
     ['preflight_failed', 'preflight_failed'],
     ['preflight_failed: Ghost parity', 'ghost_parity'],
     ['preflight_failed: database identity or schema', 'database_identity_or_schema'],
@@ -96,7 +109,7 @@ function receiptFrom(raw, campaign, mode) {
  * postVerify must collect NEW live Ghost evidence and compare the scoped state hash.
  * report(summary) is awaited once under the lock (except contention/invalid setup).
  * limit is 1..100 (default 10). Return the same summary: status completed|paused|locked|halted, reason, mode, limit,
- * eligible, attempted (includes gate skips), succeeded, skipped (manifest + runtime),
+ * eligible, attempted (entered gate, includes gate skips), succeeded, skipped (manifest + runtime),
  * skips (reason => count), counts (successful proxy totals), receipts (allowlisted
  * fields + ghostVerified), stoppedCampaignSha256 (null if not campaign-specific).
  * A valid pending receipt survives a failed postcheck but is NOT counted as success.
@@ -105,8 +118,12 @@ function receiptFrom(raw, campaign, mode) {
  * An uncertain apply creates the pause latch; if that fails the lock is retained.
  * Only remove a stale lock/latch manually AFTER stopping all runners, establishing
  * there is no live owner and independently reconciling any possibly committed scope.
+ * deadlineMs is absolute in the performance.now() clock domain (zero = Node
+ * startup), never a new 50-minute window at batch entry. A successful gate
+ * that prepared resources must supply discardPrepared for refusal at dispatch.
  */
-export async function runBatch({ manifest, mode, limit = 10, pausePath, lockPath, execute, gate, postVerify, report }) {
+export async function runBatch({ manifest, mode, limit = 10, pausePath, lockPath, execute, gate, postVerify, report,
+    deadlineMs = workerBudgetMs, now = () => performance.now(), discardPrepared = () => {} }) {
     const summary = { mode: ['simulate', 'apply'].includes(mode) ? mode : null, limit: count(limit) ? limit : null,
         status: 'halted', reason: 'invalid_input', eligible: 0, attempted: 0, succeeded: 0, skipped: 0,
         skips: {}, counts: Object.fromEntries(tables.map(k => [k, 0])), receipts: [], stoppedCampaignSha256: null }
@@ -117,6 +134,7 @@ export async function runBatch({ manifest, mode, limit = 10, pausePath, lockPath
     }
     async function run() {
         requireThat(summary.mode && count(limit) && limit >= 1 && limit <= 100 && typeof report === 'function' &&
+            Number.isFinite(deadlineMs) && deadlineMs >= 0 && typeof now === 'function' && typeof discardPrepared === 'function' &&
             typeof execute === 'function' && typeof gate === 'function' && (mode !== 'apply' || typeof postVerify === 'function'))
         const campaigns = campaignsFrom(manifest.campaigns)
         summary.eligible = campaigns.length
@@ -141,9 +159,17 @@ export async function runBatch({ manifest, mode, limit = 10, pausePath, lockPath
             summary.status = 'paused'; summary.reason = 'pause_present'; return true
         }
         if (checkPause()) return
+        const apply = mode === 'apply'
+        function hasTime(required) {
+            const at = now()
+            return Number.isFinite(at) && at >= 0 && Math.min(deadlineMs, workerBudgetMs) - at >= required
+        }
         for (const campaign of selected) {
             summary.stoppedCampaignSha256 = campaign.campaignSha256
             if (checkPause()) return
+            if (apply && !campaignFits(campaign.counts)) { addSkip(summary, 'campaign_budget_exceeded', 1); continue }
+            const reserve = dispatchReserveMs(campaign.counts, apply, summary.receipts.length)
+            if (!hasTime(gateReserveMs + reserve)) { addSkip(summary, 'worker_budget_exceeded', 1); continue }
             ++summary.attempted
             try {
                 if (await gate(campaign) !== true) { halt('gate_failed'); return }
@@ -152,15 +178,23 @@ export async function runBatch({ manifest, mode, limit = 10, pausePath, lockPath
                 if (!reason) { halt('gate_failed'); return }
                 addSkip(summary, reason, 1); continue
             }
-            if (checkPause()) return // deliberately no await between this check and dispatch
+            // No await on the dispatch path after these fresh PAUSE/time checks.
+            // Only a successful gate can leave an owned snapshot for us to discard.
+            const pauseAfterGate = checkPause()
+            if (pauseAfterGate || !hasTime(reserve)) {
+                try { await discardPrepared() } catch { halt('snapshot_cleanup_failed'); return }
+                if (pauseAfterGate) return
+                addSkip(summary, 'worker_budget_exceeded', 1); continue
+            }
             let raw
             try {
                 applyInvoked ||= mode === 'apply'
                 raw = await execute(campaign, mode)
             } catch (error) {
-                const m = message(error), reason = preflightReasons.get(m)
+                const failure = campaignFailure(error, campaign.counts.batches), m = failure?.state, reason = preflightReasons.get(m)
                 if (reason) { addSkip(summary, reason, 1); continue }
                 halt(['commit_unknown', 'delete_failed', 'committed_readback_failed'].includes(m) ? m : 'execution_failed')
+                if (failure?.diagnostic) summary.diagnostic = failure.diagnostic // private journal; topic uses a separate projection
                 if (mode === 'apply') pauseFurtherApplies()
                 return
             }

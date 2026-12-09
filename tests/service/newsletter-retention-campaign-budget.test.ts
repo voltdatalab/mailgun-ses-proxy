@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import type { PrismaClient } from '../../lib/generated/index.js'
 import { runSingleCampaign } from '../../service/newsletter-retention-single-campaign'
-import { writerTimeoutMs } from '../../service/newsletter-retention-campaign-budget.mjs'
+import { campaignFits, writerTimeoutMs } from '../../service/newsletter-retention-campaign-budget.mjs'
 
 const counts = { batches: 4, messages: 2762, errors: 0, notifications: 7034 }
 const old = new Date('2020-01-01T00:00:00Z'), sha = (s: string) => createHash('sha256').update(s).digest('hex')
@@ -25,26 +25,52 @@ function predicate(where: Where): (row: Row) => boolean {
     return row => checks.every(f => f(row))
 }
 
-// No DB, sleep or global clock: stage mutations on a private copy and publish only if
-// the real campaign callback resolves. Virtual elapsed time is not a MySQL measurement.
-function fixture(perDeleteMs: number, legacy = false, wrongCount = false) {
-    const state = { newsletterBatch: [...batches, { ...batches[0], id: 'outside', batchId: 'other' }], newsletterMessages: messages,
-        newsletterErrors: [] as Row[], newsletterNotifications: notifications, systemMails: [] as Row[], newsletterNotificationOrphan: [] as Row[] }
-    let committed: Record<keyof typeof state, Row[]> = structuredClone(state)
+type Table = 'newsletterBatch' | 'newsletterMessages' | 'newsletterErrors' | 'newsletterNotifications' | 'systemMails' | 'newsletterNotificationOrphan'
+type State = Record<Table, Row[]>
+type Options = {
+    small?: boolean; perDeleteMs?: number; legacy?: boolean; wrongCount?: boolean
+    beforeProof?: (draft: State, reader: boolean) => void; afterCommit?: () => void; atGhost?: () => void
+}
+// Publish only a resolved writer callback. Virtual DML cost is not a MySQL measurement.
+function fixture(opts: Options = {}) {
+    const parents = opts.small ? batches.slice(0, 2) : batches
+    const selected = opts.small ? messages.slice(0, 2) : messages
+    const errors = opts.small ? [{ ...selected[0], id: 'error', messageId: 'failed-attempt' }] : []
+    const events = opts.small ? notifications.slice(0, 2) : notifications
+    const expected = {batches:parents.length, messages:selected.length, errors:errors.length, notifications:events.length}
+    const snapshot = opts.small ? {recipients:ghost.recipients.slice(0,2), totals:{recipients:2, delivered:2, failed:0, opened:2}} : ghost
+    let committed: State = structuredClone({ newsletterBatch: [...parents, { ...parents[0], id: 'outside', batchId: 'other' }], newsletterMessages: selected,
+        newsletterErrors: errors, newsletterNotifications: events, systemMails: [], newsletterNotificationOrphan: [] })
     const calls: { reader: boolean; timeout: number }[] = [], deletedParents: string[] = []
-    const client = (reader: boolean) => ({ async $transaction(cb: (tx: object) => Promise<unknown>, opts: { timeout: number; maxWait: number; isolationLevel: string }) {
-        expect(opts).toMatchObject({ isolationLevel: 'Serializable', maxWait: 5000 })
-        calls.push({reader, timeout: opts.timeout}); const draft = structuredClone(committed); let elapsed = 0
-        const tables = Object.fromEntries((Object.keys(draft) as (keyof typeof state)[]).map(k => [k, {
+    const proofs = { writer: [] as string[], reader: [] as string[] }
+    let dml = 0
+    const client = (reader: boolean) => ({ async $transaction(cb: (tx: object) => Promise<unknown>, txOpts: { timeout: number; maxWait: number; isolationLevel: string }) {
+        expect(txOpts).toMatchObject({ isolationLevel: 'Serializable', maxWait: 5000 })
+        calls.push({reader, timeout: txOpts.timeout}); const draft = structuredClone(committed); let elapsed = 0
+        if (reader) opts.beforeProof?.(draft, true)
+        const tables = Object.fromEntries((Object.keys(draft) as Table[]).map(k => [k, {
             findMany: ({where, take}: {where: Where; take: number}) => draft[k].filter(predicate(where)).slice(0,take),
-            count: ({where}: {where: Where}) => draft[k].filter(predicate(where)).length,
+            // Deliberately no `count` delegate. All existence probes must use
+            // just one predicate (except exact tenant/campaign) and project only id.
+            findFirst: ({where, select}: {where: Where; select: unknown}) => {
+                expect(select).toEqual({id:true}); expect(where).not.toHaveProperty('OR')
+                if (!('siteId' in where)) expect(Object.keys(where)).toHaveLength(1)
+                for (const value of Object.values(where)) if (value && typeof value === 'object' && 'in' in value) {
+                    expect(value.in.length).toBeGreaterThan(0); expect(value.in.length).toBeLessThanOrEqual(1000)
+                }
+                if (dml || reader) proofs[reader ? 'reader' : 'writer'].push(`${k}:${JSON.stringify(where)}`)
+                const row = draft[k].find(predicate(where)); return row ? {id:row.id} : null
+            },
             deleteMany: ({where}: {where: Where}) => {
-                expect(reader).toBe(false); elapsed += perDeleteMs
-                if (elapsed >= (legacy ? 30_000 : opts.timeout)) throw new Error('simulated interactive transaction expiry')
+                expect(reader).toBe(false); dml++; elapsed += opts.perDeleteMs ?? 0
+                if (elapsed >= (opts.legacy ? 30_000 : txOpts.timeout)) throw Object.assign(new Error('campaign_budget_exceeded'), {code:'P2028'})
                 const match = predicate(where), n = draft[k].length
                 draft[k] = draft[k].filter(r => !match(r)); const count = n - draft[k].length
-                if (k === 'newsletterBatch') deletedParents.push(String(where.id))
-                return { count: wrongCount && k === 'newsletterNotifications' && deletedParents.length === 2 ? count + 1 : count }
+                if (k === 'newsletterBatch') {
+                    deletedParents.push(String(where.id))
+                    if (deletedParents.length === parents.length) opts.beforeProof?.(draft, false)
+                }
+                return { count: opts.wrongCount && k === 'newsletterNotifications' && deletedParents.length === 2 ? count + 1 : count }
             },
         }]))
         const result = await cb({ ...tables, $queryRaw(parts: TemplateStringsArray) {
@@ -55,35 +81,123 @@ function fixture(perDeleteMs: number, legacy = false, wrongCount = false) {
             if (sql.includes('SELECT batchId')) return [{batchId: 'campaign'}]
             throw new Error('unsupported fixture query')
         } })
-        if (!reader) committed = draft
+        if (!reader) { committed = draft; opts.afterCommit?.() }
         return result
     } }) as unknown as PrismaClient
-    return { calls, deletedParents, rows: () => committed, run: () => runSingleCampaign({scope, proxy:client(false), readback:client(true), readGhost:async () => ghost, apply:true, ghostSource:'snapshot-file'}) }
+    return { calls, deletedParents, proofs, mutations: () => dml, rows: () => committed,
+        run: (override = expected, apply = true) => runSingleCampaign({scope:{...scope, expected:override}, proxy:client(false), readback:client(true), readGhost:async () => { opts.atGhost?.(); return snapshot }, apply, ghostSource:'snapshot-file'}) }
 }
 
-test('budget scales independently with parents and children, retaining a floor and a hard cap', () => {
+test('budget admits only the bounded apply and keeps the small floor and large cap', () => {
     const small = { batches: 1, messages: 480, errors: 0, notifications: 1311 }
     expect(writerTimeoutMs(small, true)).toBe(30_000)
-    expect(writerTimeoutMs({ ...small, batches: 2 }, true)).toBe(60_000)
-    expect(writerTimeoutMs({ ...small, notifications: 4000 }, true)).toBe(90_000)
-    expect(writerTimeoutMs({ ...small, notifications: 20_000 }, true)).toBe(120_000)
+    expect(writerTimeoutMs(counts, true)).toBe(45_000)
+    expect(campaignFits(counts)).toBe(true)
+    expect(campaignFits({batches:4, messages:1, errors:9999, notifications:0})).toBe(true)
+    expect(campaignFits({batches:4, messages:1, errors:9999, notifications:1})).toBe(false)
     expect(writerTimeoutMs(counts, false)).toBe(30_000)
 })
 
+test('preflight keeps its original receipt and opens no readback or DML', async () => {
+    const f = fixture({small:true}), original = structuredClone(f.rows())
+    await expect(f.run(undefined, false)).resolves.toEqual({state:'preflight_ok',counts:{batches:2,messages:2,errors:1,notifications:2}})
+    expect(f.mutations()).toBe(0); expect(f.rows()).toEqual(original); expect(f.calls).toEqual([{reader:false,timeout:30_000}])
+})
+
+test.each(['newsletterMessages','newsletterErrors','systemMails','newsletterNotificationOrphan'] as const)('preflight rejects a logical-key collision in %s', async table => {
+    const f = fixture({small:true})
+    f.rows()[table].push({id:'outside', newsletterBatchId:'outside', messageId:table === 'newsletterErrors' ? 'ses1' : 'failed-attempt'})
+    await expect(f.run(undefined, false)).rejects.toMatchObject({message:'preflight_failed: scope, count, age or correlation', diagnostic:{phase:'preflight',parent:0}})
+    expect(f.mutations()).toBe(0)
+})
+
 test('same interleaved four-parent campaign: legacy budget expires after DML; scoped budget allows commit and independent readback', async () => {
-    const before = fixture(2500, true), original = structuredClone(before.rows())
-    await expect(before.run()).rejects.toThrow(/^delete_failed$/)
+    const before = fixture({perDeleteMs:2500, legacy:true}), original = structuredClone(before.rows())
+    await expect(before.run()).rejects.toMatchObject({message:'delete_failed',diagnostic:{phase:'delete',parent:3,code:'P2028'}})
     expect(before.deletedParents).toEqual(['p0','p1']); expect(before.rows()).toEqual(original); expect(before.calls).toHaveLength(1)
-    const after = fixture(2500)
+    const after = fixture({perDeleteMs:2500})
     await expect(after.run()).resolves.toEqual({state:'committed_proxy_verified_ghost_pending', counts})
     expect(after.deletedParents).toEqual(['p0','p1','p2','p3'])
-    expect(after.calls).toEqual([{reader:false, timeout:120_000},{reader:true, timeout:30_000}])
+    expect(after.calls).toEqual([{reader:false, timeout:45_000},{reader:true, timeout:45_000}])
+    expect(after.proofs.writer).toEqual(after.proofs.reader)
+    expect(new Set(after.proofs.writer).size).toBe(after.proofs.writer.length)
+    expect(after.proofs.writer.length).toBeLessThanOrEqual(45)
     expect(after.rows().newsletterBatch.map(b => b.id)).toEqual(['outside'])
     expect(after.rows().newsletterMessages).toHaveLength(0); expect(after.rows().newsletterNotifications).toHaveLength(0)
 })
 
-test.each([[8000,false],[0,true]] as const)('bounded expiry or affected-count mismatch discards earlier parents: %s ms, mismatch %s', async (ms, mismatch) => {
-    const f = fixture(ms, false, mismatch), original = structuredClone(f.rows())
-    await expect(f.run()).rejects.toThrow(/^delete_failed$/)
+test.each([[8000,false,2,'P2028'],[0,true,3,'UNKNOWN']] as const)('bounded expiry or affected-count mismatch discards earlier parents: %s ms, mismatch %s', async (ms, mismatch, parent, code) => {
+    const f = fixture({perDeleteMs:ms, wrongCount:mismatch}), original = structuredClone(f.rows())
+    await expect(f.run()).rejects.toMatchObject({message:'delete_failed',diagnostic:{phase:'delete',parent,code}})
     expect(f.deletedParents.length).toBeGreaterThan(0); expect(f.rows()).toEqual(original); expect(f.calls).toHaveLength(1)
+})
+
+test.each([{...counts, batches:5}, {...counts, notifications:10_001}, {...counts, messages:20_001}])('out-of-policy apply is refused before opening the writer', async over => {
+    const f = fixture({small:true})
+    await expect(f.run(over)).rejects.toMatchObject({message:'campaign_budget_exceeded', diagnostic:{phase:'preflight',parent:0}})
+    expect(f.mutations()).toBe(0); expect(f.calls).toEqual([])
+})
+
+test('a budget spent on preflight can skip only before the first delete', async () => {
+    let elapsed = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => elapsed)
+    try {
+        const f = fixture({small:true, atGhost:() => { elapsed = 22_501 }})
+        await expect(f.run()).rejects.toMatchObject({message:'campaign_budget_exceeded', diagnostic:{phase:'preflight',parent:0,elapsedMs:22_501}})
+        expect(f.mutations()).toBe(0); expect(f.calls).toHaveLength(1)
+    } finally { clock.mockRestore() }
+})
+
+// Probe each retained column with all OTHER columns deliberately unselected.
+// Reinserting the original row could pass even with missing predicates.
+const residuals: [Table, Row, number][] = [
+    ['newsletterBatch', {id:'p1', siteId:'other', batchId:'other'}, 2],
+    ['newsletterBatch', {id:'fresh', siteId:'site', batchId:'campaign'}, 0],
+    ['newsletterMessages', {id:'fresh', newsletterBatchId:'p1', messageId:'fresh'}, 2],
+    ['newsletterErrors', {id:'fresh', newsletterBatchId:'p1', messageId:'fresh'}, 2],
+    ['newsletterMessages', {id:'m1', newsletterBatchId:'outside', messageId:'fresh'}, 0],
+    ['newsletterErrors', {id:'error', newsletterBatchId:'outside', messageId:'fresh'}, 0],
+    ['newsletterMessages', {id:'fresh', newsletterBatchId:'outside', messageId:'failed-attempt'}, 0],
+    ['newsletterErrors', {id:'fresh', newsletterBatchId:'outside', messageId:'ses1'}, 0],
+    ['newsletterNotifications', {id:'fresh', notificationId:'fresh', messageId:'failed-attempt'}, 0],
+    ['newsletterNotifications', {id:'n1', notificationId:'fresh', messageId:'fresh'}, 0],
+    ['newsletterNotifications', {id:'fresh', notificationId:'event1', messageId:'fresh'}, 0],
+    ['newsletterNotificationOrphan', {id:'fresh', messageId:'failed-attempt', reconciledAt:old}, 0],
+]
+test.each(residuals)('a residual in %s fails the writer or the independent readback', async (table, row, parent) => {
+    for (const reader of [false, true]) {
+        const f = fixture({small:true, beforeProof:(draft, isReader) => { if (isReader === reader) draft[table].push(row) }})
+        const original = structuredClone(f.rows())
+        await expect(f.run()).rejects.toMatchObject({
+            message:reader ? 'committed_readback_failed' : 'delete_failed',
+            diagnostic:{phase:reader ? 'readback' : parent ? 'postcondition' : 'requireAbsent',parent:reader ? 0 : parent,code:'UNKNOWN'},
+        })
+        expect(f.deletedParents).toEqual(['p0','p1'])
+        if (reader) { expect(f.calls).toHaveLength(2); expect(f.rows().newsletterBatch.map(r => r.id)).toEqual(['outside']) }
+        else { expect(f.calls).toHaveLength(1); expect(f.rows()).toEqual(original) }
+    }
+})
+
+test('readback catches a re-keyed notification matched only by the last partial chunk', async () => {
+    const last = notifications[notifications.length - 1]
+    const f = fixture({ beforeProof:(draft, reader) => {
+        if (reader) draft.newsletterNotifications.push({id:'outside',messageId:'outside',notificationId:last.notificationId})
+    } })
+    await expect(f.run()).rejects.toMatchObject({message:'committed_readback_failed',diagnostic:{phase:'readback',parent:0}})
+    expect(f.deletedParents).toHaveLength(4); expect(f.calls).toHaveLength(2)
+})
+
+test('missing commit acknowledgement stays unknown even if the driver error names a pre-DML skip', async () => {
+    const f = fixture({small:true, afterCommit:() => { throw Object.assign(new Error('campaign_budget_exceeded'), {errno:1213}) }})
+    await expect(f.run()).rejects.toMatchObject({message:'commit_unknown', diagnostic:{phase:'commit',parent:0,code:'1213'}})
+    expect(f.calls).toHaveLength(1); expect(f.rows().newsletterBatch.map(r => r.id)).toEqual(['outside'])
+})
+
+test('preflight emits only bounded driver diagnostics, not the underlying error', async () => {
+    const privateText = 'private fixture payload'
+    const f = fixture({small:true, atGhost:() => { throw Object.assign(new Error(privateText), {code:'P2028', sql:privateText}) }})
+    const error = await f.run().catch((caught: Error) => caught)
+    expect(error).toBeInstanceOf(Error)
+    expect(error).toMatchObject({message:'preflight_failed: Ghost parity',diagnostic:{phase:'preflight',parent:0,code:'P2028',elapsedMs:expect.any(Number)}})
+    expect(JSON.stringify(error)).not.toContain(privateText); expect(error).not.toHaveProperty('cause'); expect(f.mutations()).toBe(0)
 })

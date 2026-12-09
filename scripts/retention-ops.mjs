@@ -88,7 +88,7 @@ const statuses = new Set([...gateCodes, 'ok', 'completed', 'paused', 'limit', 'l
     'preflight_ok', 'preflight_failed', 'delete_failed', 'commit_unknown', 'committed_readback_failed', 'committed_readback_ok',
     'committed_proxy_verified_ghost_pending', 'ghost_read_failed', 'ghost_state_mismatch', 'operational_gate_failed', 'execution_failed', 'failed',
     'halted', 'invalid_input', 'control_path_failed', 'lock_exists', 'pause_present', 'gate_failed', 'invalid_receipt', 'ghost_readback_failed',
-    'batch_failed', 'ghost_parity', 'database_identity_or_schema', 'scope_count_age_or_correlation', 'queue_busy', 'queue_gate',
+    'batch_failed', 'campaign_budget_exceeded', 'worker_budget_exceeded', 'ghost_parity', 'database_identity_or_schema', 'scope_count_age_or_correlation', 'queue_busy', 'queue_gate',
     'ghost_unavailable', 'ghost_mismatch', 'count_drift', 'too_recent', 'ambiguous_scope', 'scope_mismatch', 'not_eligible',
     'out_of_scope', 'ambiguous', 'orphan', 'unmatched', 'oversize', 'other_manifest_skip', 'deferred', 'credential_failed', 'retention_discovery_failed', 'discovery_budget_exceeded', 'manifest_load_failed', 'manifest_save_failed', 'unsafe_state', 'invalid_configuration'])
 const safeStatus = s => statuses.has(s) ? s : 'other'
