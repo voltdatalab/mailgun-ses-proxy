@@ -70,18 +70,19 @@ export async function exerciseLargeMigrations(f: Input) {
             mkdirSync(join(migrations, n))
             copyFileSync(sqlFile(n), join(migrations, n, 'migration.sql'))
         }
-        const migrate = (t: Target, ...args: string[]) => {
+        const prisma = (t: Target, ...args: string[]) => {
             const url = new URL('mysql://localhost:1/') // --skip-networking; only the private socket can work
             url.pathname = t.database; url.username = f.user; url.password = f.password
             url.searchParams.set('socket', f.socketPath)
-            const p = spawnSync(f.nodeBinary, [cli, 'migrate', ...args, '--config', config], {
+            const p = spawnSync(f.nodeBinary, [cli, ...args, '--config', config], {
                 cwd: project, timeout: 120_000, killSignal: 'SIGKILL', stdio: 'ignore', env: {
                     DATABASE_URL: url.href, PRISMA_SCHEMA_ENGINE_BINARY: f.schemaEngine, CHECKPOINT_DISABLE: '1',
                     HOME: project, TMPDIR: project, NODE_ENV: 'test', TZ: 'UTC', PATH: `${dirname(f.nodeBinary)}:/usr/bin:/bin`,
                 },
             })
-            assert.equal(p.status, 0, `fixture Prisma migrate ${args[0]} failed`)
+            assert.equal(p.status, 0, `fixture Prisma ${args.slice(0, 2).join(' ')} failed`)
         }
+        const migrate = (t: Target, ...args: string[]) => prisma(t, 'migrate', ...args)
         prefix.forEach(stage)
         migrate(f.preapplied, 'deploy')
         await assertLedger(f.preapplied, prefix)
@@ -94,15 +95,29 @@ export async function exerciseLargeMigrations(f: Input) {
         assert.deepEqual(await assertLedger(f.clean, names), deployedIds)
 
         // Apply only the checked-in DDL. Later, only Prisma resolve writes the journal's ledger entry.
-        await f.preapplied.db.$executeRawUnsafe(readFileSync(sqlFile(journal), 'utf8'))
+        // Use the same DDL client/character set in all three runtime-collation cases.
+        // db execute runs the file verbatim and (unlike migrate deploy) never records it.
+        const preapply = () => prisma(f.preapplied, 'db', 'execute', '--file', sqlFile(journal))
+        preapply()
         await assertDdl(f.preapplied, reference, 'immediate preapply')
         const addDrift = () => f.preapplied.db.$executeRaw`ALTER TABLE NewsletterRetentionLargeJournal ALTER CHECK ck_retention_large_shape NOT ENFORCED`
-        const removeDrift = () => f.preapplied.db.$executeRaw`ALTER TABLE NewsletterRetentionLargeJournal ALTER CHECK ck_retention_large_shape ENFORCED`
+        const restoreEmptyFixture = async () => {
+            // MySQL 8.4.7 reserializes the CHECK with _ascii (not _utf8mb4)
+            // literal introducers on ALTER CHECK. Merely toggling ENFORCED back
+            // is NOT a byte-exact restoration. Rebuild only this empty throwaway
+            // fixture; never use this as a repair for a deployed journal.
+            await assertFixture(f, f.preapplied)
+            const [{ n }] = await f.preapplied.db.$queryRaw<{ n: bigint }[]>`SELECT COUNT(*) AS n FROM NewsletterRetentionLargeJournal`
+            assert.equal(Number(n), 0)
+            await f.preapplied.db.$executeRaw`DROP TABLE NewsletterRetentionLargeJournal`
+            preapply()
+            await assertDdl(f.preapplied, reference, 'reconstructed empty fixture')
+        }
         await addDrift()
         await assert.rejects(assertDdl(f.preapplied, reference), { message: 'journal DDL drift' })
         await assertLedger(f.preapplied, prefix) // no journal recorded on mismatch
-        await removeDrift()
-        await assertDdl(f.preapplied, reference, 'restored enforcement before resolve')
+        await restoreEmptyFixture()
+        await assertLedger(f.preapplied, prefix)
         migrate(f.preapplied, 'resolve', '--applied', journal)
         const resolvedIds = await assertLedger(f.preapplied, [...prefix, journal])
         migrate(f.preapplied, 'deploy')
@@ -122,7 +137,7 @@ export async function exerciseLargeMigrations(f: Input) {
         migrate(f.preapplied, 'deploy') // no pending history; does not detect this drift
         assert.deepEqual(await assertLedger(f.preapplied, names), finalIds)
         await assert.rejects(assertDdl(f.preapplied, reference), { message: 'journal DDL drift' })
-        await removeDrift()
-        await assertDdl(f.preapplied, reference)
+        await restoreEmptyFixture()
+        assert.deepEqual(await assertLedger(f.preapplied, names), finalIds)
     } finally { rmSync(project, { recursive: true, force: true }) }
 }
