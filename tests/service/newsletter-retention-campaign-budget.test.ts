@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { runBatch } from '../../scripts/retention-batch.mjs'
 import { expect, test, vi } from 'vitest'
 import type { PrismaClient } from '../../lib/generated/index.js'
 import { runSingleCampaign } from '../../service/newsletter-retention-single-campaign'
+import { campaignErrorFrom, campaignFailure } from '../../service/newsletter-retention-diagnostic.mjs'
 import { campaignFits, writerTimeoutMs } from '../../service/newsletter-retention-campaign-budget.mjs'
 
 const counts = { batches: 4, messages: 2762, errors: 0, notifications: 7034 }
@@ -28,7 +33,7 @@ function predicate(where: Where): (row: Row) => boolean {
 type Table = 'newsletterBatch' | 'newsletterMessages' | 'newsletterErrors' | 'newsletterNotifications' | 'systemMails' | 'newsletterNotificationOrphan'
 type State = Record<Table, Row[]>
 type Options = {
-    small?: boolean; perDeleteMs?: number; legacy?: boolean; wrongCount?: boolean
+    claimFailure?: unknown; reservationRows?: unknown; small?: boolean; perDeleteMs?: number; legacy?: boolean; wrongCount?: boolean
     beforeProof?: (draft: State, reader: boolean) => void; afterCommit?: () => void; atGhost?: () => void
 }
 // Publish only a resolved writer callback. Virtual DML cost is not a MySQL measurement.
@@ -43,7 +48,7 @@ function fixture(opts: Options = {}) {
         newsletterErrors: errors, newsletterNotifications: events, systemMails: [], newsletterNotificationOrphan: [] })
     const calls: { reader: boolean; timeout: number }[] = [], deletedParents: string[] = []
     const proofs = { writer: [] as string[], reader: [] as string[] }
-    let dml = 0
+    let dml = 0, reserved = false
     const client = (reader: boolean) => ({ async $transaction(cb: (tx: object) => Promise<unknown>, txOpts: { timeout: number; maxWait: number; isolationLevel: string }) {
         expect(txOpts).toMatchObject({ isolationLevel: 'Serializable', maxWait: 5000 })
         calls.push({reader, timeout: txOpts.timeout}); const draft = structuredClone(committed); let elapsed = 0
@@ -73,20 +78,120 @@ function fixture(opts: Options = {}) {
                 return { count: opts.wrongCount && k === 'newsletterNotifications' && deletedParents.length === 2 ? count + 1 : count }
             },
         }]))
-        const result = await cb({ ...tables, $queryRaw(parts: TemplateStringsArray) {
+        let draftReserved = reserved
+        const result = await cb({ ...tables, $executeRaw(parts: TemplateStringsArray, ...values: unknown[]) {
+            expect(parts.join('?')).toContain('INSERT INTO NewsletterRetentionLargeJournal'); expect(values.at(-1)).toBe('small_done'); expect(reader).toBe(false)
+            expect(JSON.parse(String(values[4]))).toEqual({format:'newsletter-retention/small/v2',siteId:scope.siteId,batchId:'campaign',origin:'small'})
+            if (opts.claimFailure) throw opts.claimFailure
+            if (draftReserved) throw Object.assign(Error('private key'), {errno:1062})
+            draftReserved = true; return 1
+        }, $queryRaw(parts: TemplateStringsArray) {
             const sql = parts.join('?')
             if (sql.includes('CONNECTION_ID()')) return [{db: 'fixture', version: '8.4.7', sessionId: reader ? 2 : 1, cutoffMs: Date.UTC(2025,0,1)}]
             if (sql.includes('@@server_uuid')) return [{identity: 'fixture-server'}]
-            if (sql.includes('information_schema.TABLES')) return Array.from({length:5}, () => ({engine:'InnoDB'}))
+            if (sql.includes('information_schema.TABLES')) return Array.from({length:6}, () => ({engine:'InnoDB'}))
+            if (sql.includes('SELECT status, siteId, batchId, entrySha256, bodyJson')) {
+                const bodyJson = JSON.stringify({format:'newsletter-retention/small/v2',siteId:scope.siteId,batchId:'campaign',origin:'small'})
+                return reserved ? [{status:'small_done',siteId:scope.siteId,batchId:'campaign',entrySha256:sha(bodyJson),bodyJson}] : []
+            }
+            if (sql.includes('SELECT ordinal FROM NewsletterRetentionLargeJournal')) {
+                if (opts.claimFailure) throw opts.claimFailure
+                return 'reservationRows' in opts ? opts.reservationRows : reserved ? [{ordinal:0}] : []
+            }
             if (sql.includes('SELECT batchId')) return [{batchId: 'campaign'}]
             throw new Error('unsupported fixture query')
         } })
-        if (!reader) { committed = draft; opts.afterCommit?.() }
+        if (!reader) { reserved = draftReserved; committed = draft; opts.afterCommit?.() }
         return result
     } }) as unknown as PrismaClient
-    return { calls, deletedParents, proofs, mutations: () => dml, rows: () => committed,
+    return { calls, deletedParents, proofs, claimed: () => reserved, simulateCompetingSeal: () => { reserved = true }, mutations: () => dml, rows: () => committed,
         run: (override = expected, apply = true) => runSingleCampaign({scope:{...scope, expected:override}, proxy:client(false), readback:client(true), readGhost:async () => { opts.atGhost?.(); return snapshot }, apply, ghostSource:'snapshot-file'}) }
 }
+
+test('small path refuses a competing seal for both preflight and apply without deleting a row', async () => {
+    const f = fixture({small:true}), before = structuredClone(f.rows()); f.simulateCompetingSeal()
+    await expect(f.run(undefined,false)).rejects.toMatchObject({message:'campaign_reserved',diagnostic:{phase:'preflight',parent:0}})
+    await expect(f.run()).rejects.toMatchObject({message:'campaign_reserved',diagnostic:{phase:'reservation',parent:0}})
+    expect(f.mutations()).toBe(0); expect(f.rows()).toEqual(before)
+})
+
+test.each([
+    [{code:'P2010',meta:{code:'1062'}}, 'campaign_reserved'],
+    [{code:'P2010',meta:{driverAdapterError:{cause:{originalCode:'1062'}}}}, 'campaign_reserved'],
+    [{code:'P2010',meta:{code:'23000'}}, 'reservation_write_failed'],
+    [{errno:1452,sqlState:'23000'}, 'reservation_write_failed'],
+    [{code:'P2002'}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{}}, 'reservation_write_failed'],
+    [{cause:{errno:1062}}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{message:'Duplicate entry, errno 1062'}}, 'reservation_write_failed'],
+    [{errno:1213}, 'reservation_write_failed'],
+    [{errno:1062,code:'P2010',meta:{code:'1062',driverAdapterError:{cause:{originalCode:1062}}}}, 'campaign_reserved'],
+    [{errno:1062,code:'P2010',meta:{code:'1213'}}, 'reservation_write_failed'],
+    [{errno:1213,code:'P2010',meta:{driverAdapterError:{cause:{originalCode:'1062'}}}}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{code:'1062',driverAdapterError:{cause:{originalCode:'1213'}}}}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{code:'1062',driverAdapterError:{cause:{originalCode:undefined}}}}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{code:'1062',driverAdapterError:null}}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{code:' 1062'}}, 'reservation_write_failed'],
+    [{errno:1062,code:'P2010',meta:Object.defineProperty({}, 'code', {get: () => '1062'})}, 'reservation_write_failed'],
+] as const)('reports only an exact header duplicate as reserved: %#', async (driver, state) => {
+    const f = fixture({small:true, claimFailure:Object.assign(Error('private SQL'), driver)}), before = structuredClone(f.rows())
+    await expect(f.run()).rejects.toMatchObject({message:state,diagnostic:{phase:'reservation',parent:0}})
+    expect(f.claimed()).toBe(false); expect(f.rows()).toEqual(before); expect(f.mutations()).toBe(0); expect(f.calls).toHaveLength(1)
+})
+
+test.each([
+    [{claimFailure:Object.assign(new Error('private driver error'), {errno:1213})}, '1213'],
+    [{claimFailure:{errno:1062}}, 'UNKNOWN'], // a SELECT error is never a duplicate header INSERT
+    [{reservationRows:null}, 'UNKNOWN'], [{reservationRows:[{}]}, 'UNKNOWN'], [{reservationRows:[{ordinal:1}]}, 'UNKNOWN'],
+] as const)('an unreadable reservation in simulate is a preflight read failure: %#', async (opts, code) => {
+    const atGhost = vi.fn(), f = fixture({small:true, atGhost, ...opts})
+    const error = await f.run(undefined,false).catch((e: unknown) => e)
+    const diagnostic = {phase:'preflight',parent:0,elapsedMs:expect.any(Number),code}
+    expect(error).toMatchObject({message:'reservation_read_failed',diagnostic})
+    const wire = campaignFailure(error, 2, false)
+    expect(wire).toEqual({state:'reservation_read_failed',diagnostic})
+    expect(campaignErrorFrom(wire)).toMatchObject({message:'reservation_read_failed',diagnostic})
+    expect(atGhost).not.toHaveBeenCalled(); expect(f.mutations()).toBe(0); expect(f.claimed()).toBe(false); expect(f.calls).toHaveLength(1)
+})
+
+test.each([['reservation_read_failed','reservation'], ['reservation_write_failed','preflight']])('rejects a %s diagnostic from %s', (state, phase) => {
+    const diagnostic = {phase,parent:0,elapsedMs:0,code:'UNKNOWN'}
+    expect(campaignErrorFrom({state,diagnostic})).toBeNull()
+    expect(campaignFailure(Object.assign(new Error(state), {diagnostic}), 2, false)).toBeNull()
+})
+
+// Carry real executor refusals through both projections and the batch stop/skip decision.
+// A journal SELECT runs only in simulation; an apply controller receiving its read
+// failure must still preserve the halt and latch, never reinterpret it as a claim.
+test.each(['simulate','apply'])('controller %s distinguishes a proven reservation from a failed journal read', async mode => {
+    const apply = mode === 'apply', dir = mkdtempSync(join(tmpdir(), 'campaign-controller-'))
+    const pausePath = join(dir,'pause'), lockPath = join(dir,'lock')
+    const first = {campaignSha256:scope.campaignSha256,counts:{batches:2,messages:2,errors:1,notifications:2},ghost:{recipients:2,delivered:2,failed:0,opened:2}}
+    const later = {...first,campaignSha256:'f'.repeat(64)}, manifest = {campaigns:[first,later],skips:[]}
+    try {
+        for (const unreadable of [false,true]) {
+            const f = fixture({small:true,claimFailure:unreadable ? Object.assign(Error('private journal failure'),{errno:1205}) : undefined})
+            if (!unreadable) f.simulateCompetingSeal()
+            const gate = vi.fn(async () => true), execute = vi.fn(async (c: typeof first) => {
+                if (c.campaignSha256 !== first.campaignSha256) return {state:apply ? 'committed_proxy_verified_ghost_pending' : 'preflight_ok',
+                    counts:c.counts,ghostStateSha256:'a'.repeat(64),ghostSnapshotSha256:'b'.repeat(64)}
+                const childApply = apply && !unreadable
+                try { await f.run(undefined,childApply) } catch (error) {
+                    const wire = JSON.stringify(campaignFailure(error,first.counts.batches,childApply))
+                    throw campaignErrorFrom(JSON.parse(wire),first.counts.batches)
+                }
+                throw Error('expected executor refusal')
+            })
+            const s = await runBatch({manifest,mode,limit:2,pausePath,lockPath,gate,execute,postVerify:async () => true,report:async () => {}})
+            if (unreadable) {
+                expect(s).toMatchObject({status:'halted',reason:'reservation_read_failed',attempted:1,succeeded:0,skipped:0,receipts:[],
+                    diagnostic:{phase:'preflight',parent:0,code:'1205'},stoppedCampaignSha256:first.campaignSha256})
+            } else expect(s).toMatchObject({status:'completed',attempted:2,succeeded:1,skipped:1,skips:{campaign_reserved:1},receipts:[{campaignSha256:later.campaignSha256}]})
+            expect(execute).toHaveBeenCalledTimes(unreadable ? 1 : 2); expect(f.mutations()).toBe(0); expect(f.calls).toHaveLength(1)
+            expect(existsSync(pausePath)).toBe(unreadable)
+        }
+    } finally { rmSync(dir,{recursive:true,force:true}) }
+})
 
 test('budget admits only the bounded apply and keeps the small floor and large cap', () => {
     const small = { batches: 1, messages: 480, errors: 0, notifications: 1311 }
@@ -114,10 +219,10 @@ test.each(['newsletterMessages','newsletterErrors','systemMails','newsletterNoti
 test('same interleaved four-parent campaign: legacy budget expires after DML; scoped budget allows commit and independent readback', async () => {
     const before = fixture({perDeleteMs:2500, legacy:true}), original = structuredClone(before.rows())
     await expect(before.run()).rejects.toMatchObject({message:'delete_failed',diagnostic:{phase:'delete',parent:3,code:'P2028'}})
-    expect(before.deletedParents).toEqual(['p0','p1']); expect(before.rows()).toEqual(original); expect(before.calls).toHaveLength(1)
+    expect(before.claimed()).toBe(false); expect(before.deletedParents).toEqual(['p0','p1']); expect(before.rows()).toEqual(original); expect(before.calls).toHaveLength(1)
     const after = fixture({perDeleteMs:2500})
     await expect(after.run()).resolves.toEqual({state:'committed_proxy_verified_ghost_pending', counts})
-    expect(after.deletedParents).toEqual(['p0','p1','p2','p3'])
+    expect(after.claimed()).toBe(true); expect(after.deletedParents).toEqual(['p0','p1','p2','p3'])
     expect(after.calls).toEqual([{reader:false, timeout:45_000},{reader:true, timeout:45_000}])
     expect(after.proofs.writer).toEqual(after.proofs.reader)
     expect(new Set(after.proofs.writer).size).toBe(after.proofs.writer.length)

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import type { ReservationFailure } from './newsletter-retention-campaign-claim.js'
 import type { HistoricalAuthorizationLedger } from './newsletter-retention-historical-authorization-ledger.js'
 import type { HistoricalArchiveBinding } from './newsletter-retention-historical-archive.js'
 import type { HistoricalAcquisitionEnvelope, HistoricalAcquisitionTrustRoot } from './newsletter-retention-historical-acquisition.js'
@@ -53,6 +54,8 @@ export interface HistoricalExecutorRequest {
 export interface HistoricalExecutorReceipt {
     version: 1
     state: 'refused_before_transaction' | 'rollback_confirmed' | 'commit_unknown' | 'committed_readback_ok' | 'committed_readback_failed'
+    // A failed INSERT is not independent proof of rollback. Preserve state separately.
+    reason?: ReservationFailure
     stage: 'lock' | 'stream' | 'admission' | 'gates' | 'transaction' | 'postcommit'
     manifestHash?: string
     artifactHash?: string

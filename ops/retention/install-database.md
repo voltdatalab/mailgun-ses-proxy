@@ -1,6 +1,8 @@
 # DBA no N02: credencial do proxy, sem tocar em campanhas
 
-**Plano futuro, não um instalador.** Escopo: uma conta nova `newsletter_retention`@`127.0.0.1` no MySQL existente, seis grants e dois arquivos de retenção no N02 e, somente se a rota temporária for aprovada, o `ADMIN_CNF` e seu diretório efêmero dentro da tarefa. Não criar schema, publicar porta, reiniciar, alterar logs, instalar pacote, iniciar a rotina ou habilitar o timer de retenção. Não executar nada sem janela e autorização próprias. Os blocos são para o DBA (salvo os testes externos de T3), em sequência, numa sessão Bash root privada do N02; a transmissão do segredo é não interativa. No caso de `ADMIN_CNF` temporário, registrar em privado início e prazo final absolutos (UTC) **antes** da abertura e o fim efetivo depois. O arquivo só pode existir nessa janela: ela termina no primeiro destes eventos: sucesso do §7, conclusão da reconciliação do §8 ou prazo final. Em saída ou sinal tratável, limpar já; se a sessão morrer sem trap, o timer independente da sessão limpa antes do prazo. **Qualquer divergência: parar**, não adaptar aos dados observados.
+**Plano futuro, não um instalador.** Escopo: uma conta nova `newsletter_retention`@`127.0.0.1` no MySQL existente, sete grants e dois arquivos de retenção no N02 e, somente se a rota temporária for aprovada, o `ADMIN_CNF` e seu diretório efêmero dentro da tarefa. Não criar schema, publicar porta, reiniciar, alterar logs, instalar pacote, iniciar a rotina ou habilitar o timer de retenção. Não executar nada sem janela e autorização próprias. Os blocos são para o DBA (salvo os testes externos de T3), em sequência, numa sessão Bash root privada do N02; a transmissão do segredo é não interativa. No caso de `ADMIN_CNF` temporário, registrar em privado início e prazo final absolutos (UTC) **antes** da abertura e o fim efetivo depois. O arquivo só pode existir nessa janela: ela termina no primeiro destes eventos: sucesso do §7, conclusão da reconciliação do §8 ou prazo final. Em saída ou sinal tratável, limpar já; se a sessão morrer sem trap, o timer independente da sessão limpa antes do prazo. **Qualquer divergência: parar**, não adaptar aos dados observados.
+
+**Pré-requisito desta versão:** concluir a [janela isolada do journal](journal-promotion.md) antes de conceder os grants. Conta já existente: usar somente o delta autorizado naquele roteiro, não repetir CREATE.
 
 1. **Obter os pins antes de consultar o alvo.** Do inventário aprovado/DBA (canal independente), obter: ID de nó Swarm do N02 (`NODE`), nome e ID exatos do serviço (`SERVICE`, `SID`), ID da única tarefa atual (`TASK`), referência exata da spec (`IMAGE`, por digest ou pela exceção de tag abaixo) e ID local esperado da imagem dessa plataforma (`IMAGE_ID`, mesmo pin de `proxy-image-id` da unidade; não confundir com digest do manifesto), schema existente e UUID (`SCHEMA`, `UUID`), SHA-256 em hex minúsculo do **DER SubjectPublicKeyInfo da chave RSA pública de autenticação** (`RSA_SHA`). Não é o certificado TLS. O par schema/UUID precisa coincidir com os pins independentes do proxy aprovados na fase 1, não com os do Ghost; `pins.env` só será criado na fase 5. Não descobrir o valor “esperado” consultando o mesmo endpoint. O N02 precisa ser manager do Swarm: `check_task` consulta o serviço pelo socket local. Confirmar com `docker info` (`Swarm.ControlAvailable` verdadeiro e `Swarm.NodeID` pinado; guarda do §2); se não for manager, parar sem trocar de daemon. No manager autorizado, conferir só os campos necessários: `docker service inspect --format '{{.ID}} {{.Spec.Name}} {{.Spec.TaskTemplate.ContainerSpec.Image}}' "$SERVICE"` e `docker service ps --no-trunc --filter desired-state=running --format '{{.ID}} {{.Node}} {{.CurrentState}}' "$SERVICE"`. Exigir uma única tarefa Running, no N02, sem rollout. Confirmar que nenhum mount substitui os binários.
 
@@ -342,8 +344,8 @@
    guard="SET @retention_guard = (SELECT n FROM (SELECT 1 AS n UNION ALL SELECT 2) z WHERE n=1 OR NOT COALESCE((BINARY VERSION()=BINARY '$MYSQL_VERSION' AND BINARY @@version_comment=BINARY '$MYSQL_VENDOR' AND BINARY DATABASE()=BINARY '$SCHEMA' AND LOWER(@@server_uuid)=LOWER('$UUID') AND @@port=3306 AND BINARY CURRENT_USER()=BINARY 'root@localhost' AND @@global.log_raw=0 AND @@global.mandatory_roles='' AND @@lower_case_table_names=0 AND @@session.sql_quote_show_create=1 AND FIND_IN_SET('ANSI_QUOTES',@@session.sql_mode)=0 AND (SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost')='$ADMIN_PLUGIN'),0));"
    q() { printf '%s\n' "$guard" "$1" | "${client[@]}" 2>/dev/null; }
    q 'SELECT @@global.log_raw, @@global.general_log, @@global.slow_query_log, @@global.log_bin;' || exit 1
-   expected_tables=$(printf '%s\tBASE TABLE\n' NewsletterBatch NewsletterErrors NewsletterMessages NewsletterNotificationOrphan NewsletterNotifications SystemMails) || exit 1
-   actual_tables=$(q "SELECT TABLE_NAME,TABLE_TYPE FROM information_schema.tables WHERE BINARY TABLE_SCHEMA=BINARY DATABASE() AND BINARY TABLE_NAME IN ('NewsletterBatch','NewsletterErrors','NewsletterMessages','NewsletterNotificationOrphan','NewsletterNotifications','SystemMails') ORDER BY BINARY TABLE_NAME;") || exit 1
+   expected_tables=$(printf '%s\tBASE TABLE\n' NewsletterBatch NewsletterErrors NewsletterMessages NewsletterNotificationOrphan NewsletterNotifications NewsletterRetentionLargeJournal SystemMails) || exit 1
+   actual_tables=$(q "SELECT TABLE_NAME,TABLE_TYPE FROM information_schema.tables WHERE BINARY TABLE_SCHEMA=BINARY DATABASE() AND BINARY TABLE_NAME IN ('NewsletterBatch','NewsletterErrors','NewsletterMessages','NewsletterNotificationOrphan','NewsletterNotifications','NewsletterRetentionLargeJournal','SystemMails') ORDER BY BINARY TABLE_NAME;") || exit 1
    [[ $actual_tables == "$expected_tables" ]] || exit 1
    absent="SELECT COUNT(*) FROM mysql.user WHERE User='newsletter_retention';"
    require_absent() {
@@ -362,7 +364,7 @@
    }
    ```
 
-   Conferir exatamente os seis nomes/case e `BASE TABLE`, sem acessar linhas de campanhas. Ausência de qualquer tabela ou nome já usado em **qualquer host** é impeditivo. Não adotar, alterar, remover nem testar login de conta preexistente.
+   Conferir exatamente os sete nomes/case e `BASE TABLE`, sem acessar linhas de campanhas. Ausência de qualquer tabela ou nome já usado em **qualquer host** é impeditivo. Não adotar, alterar, remover nem testar login de conta preexistente.
 
 ### §1b · Aceitação da rede na janela, depois do §3 e antes de qualquer DDL
 
@@ -550,7 +552,7 @@ O DBA só aceita recibos da mesma janela, tarefa e usuário de prova; confere ma
 
 <a id="criar-conta"></a>
 
-6. **Criar a conta nova; depois conceder os seis grants.** Revisar [`mysql-user.sql`](mysql-user.sql) e [`provision-db.py`](provision-db.py) na release aprovada. O helper verifica o SHA do template, usa **somente** a linha CREATE, fixa `127.0.0.1` e explicita `IDENTIFIED WITH caching_sha2_password BY` (mesmo segredo literal previsto no template). Gera localmente no N02 32 bytes por CSPRNG, grava 64 hex diretamente no arquivo final, exclusivo, root 0600, e envia a instrução em memória apenas ao stdin privado do cliente. Não existe SQL renderizado em disco, senha no shell/argv/env, eco do cliente ou fallback. Não redirecionar ou depurar o helper. Anotar `NEW`, `CREATE submitting` e `CREATE acknowledged` separadamente: criação de arquivo **não** prova criação da conta.
+6. **Criar a conta nova; depois conceder os sete grants.** Revisar [`mysql-user.sql`](mysql-user.sql) e [`provision-db.py`](provision-db.py) na release aprovada. O helper verifica o SHA do template, usa **somente** a linha CREATE, fixa `127.0.0.1` e explicita `IDENTIFIED WITH caching_sha2_password BY` (mesmo segredo literal previsto no template). Gera localmente no N02 32 bytes por CSPRNG, grava 64 hex diretamente no arquivo final, exclusivo, root 0600, e envia a instrução em memória apenas ao stdin privado do cliente. Não existe SQL renderizado em disco, senha no shell/argv/env, eco do cliente ou fallback. Não redirecionar ou depurar o helper. Anotar `NEW`, `CREATE submitting` e `CREATE acknowledged` separadamente: criação de arquivo **não** prova criação da conta.
 
    ```bash
    {
@@ -569,17 +571,18 @@ O DBA só aceita recibos da mesma janela, tarefa e usuário de prova; confere ma
    check_task || exit 1
    template=$OPS/mysql-user.sql
    template_sum=$(sha256sum -- "$template") || exit 1
-   [[ ${template_sum%% *} == 0e221a158590ef6f9c7d6118eea9d8668ba30eecfb3236128a337d72983f002c ]]
+   [[ ${template_sum%% *} == 78436da504b4347f8763e6b9c91749133d4e834886d27d57181f76e4628db65b ]] || exit 1
    grants=$(sed -n '/^-- GRANT /{s/^-- //;s/SOURCE_IP/127.0.0.1/g;s/PROXY_SCHEMA/'"$SCHEMA"'/g;p;}' "$template") || exit 1
    grant_count=$(printf '%s\n' "$grants" | wc -l) || exit 1
-   [[ $grant_count -eq 6 ]] || exit 1
+   [[ $grant_count -eq 7 ]] || exit 1
    # SHOW GRANTS do MySQL usa crases, não aspas simples, e não inclui ponto e vírgula.
    grantee=${principal//\'/\`}; dbq="\`$SCHEMA\`"
    expected_rows=("GRANT USAGE ON *.* TO $grantee")
    for t in NewsletterBatch NewsletterErrors NewsletterMessages NewsletterNotifications; do
      expected_rows+=("GRANT SELECT, DELETE ON $dbq.\`$t\` TO $grantee")
    done
-   expected_rows+=("GRANT SELECT ON $dbq.\`NewsletterNotificationOrphan\` TO $grantee"
+   expected_rows+=("GRANT SELECT, INSERT, UPDATE ON $dbq.\`NewsletterRetentionLargeJournal\` TO $grantee"
+                   "GRANT SELECT ON $dbq.\`NewsletterNotificationOrphan\` TO $grantee"
                    "GRANT SELECT (\`id\`, \`messageId\`) ON $dbq.\`SystemMails\` TO $grantee")
    expected_grants=$(printf '%s\n' "${expected_rows[@]}" | LC_ALL=C sort) || exit 1
    require_grants() {
@@ -593,7 +596,7 @@ O DBA só aceita recibos da mesma janela, tarefa e usuário de prova; confere ma
    }
    ```
 
-   Exigir **somente** USAGE em `*.*` (sem privilégio real), SELECT + DELETE em `NewsletterBatch`, `NewsletterMessages`, `NewsletterErrors`, `NewsletterNotifications`; só SELECT em `NewsletterNotificationOrphan`; só SELECT das colunas `id`, `messageId` em `SystemMails`, sempre no schema pinado e para o principal exato. Rejeitar grants globais, de schema, extras de coluna/tabela, roles, `PROXY`, `WITH GRANT OPTION` ou divergência. Não usar DML como teste, `FLUSH PRIVILEGES`, `CREATE IF NOT EXISTS` ou conceder privilégios para consertar falha.
+   Exigir **somente** USAGE em `*.*` (sem privilégio real), SELECT + DELETE em `NewsletterBatch`, `NewsletterMessages`, `NewsletterErrors`, `NewsletterNotifications`; apenas SELECT, INSERT e UPDATE (nunca DELETE ou DDL) em `NewsletterRetentionLargeJournal`; só SELECT em `NewsletterNotificationOrphan`; só SELECT das colunas `id`, `messageId` em `SystemMails`, sempre no schema pinado e para o principal exato. Rejeitar grants globais, de schema, extras de coluna/tabela, roles, `PROXY`, `WITH GRANT OPTION` ou divergência. Não usar DML como teste, `FLUSH PRIVILEGES`, `CREATE IF NOT EXISTS` ou conceder privilégios para consertar falha.
 
 7. **Primeiro login (cache frio) no loopback correto.** Antes de qualquer outro login da conta nova: usar só o namespace de rede do CID validado, não o loopback do host. O processo Node/driver da release roda como `nuclia`, recebe o arquivo por FD já aberto por root, sem conceder ao usuário acesso a `secrets/`. O RSA protege a troca da senha, não cifra a sessão inteira; este teste é apenas para loopback da tarefa. Não usar URL, TLS oportunista, fetch de chave nem desabilitar verificação para fazê-lo passar.
 

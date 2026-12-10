@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 
 import { describe, expect, it, vi } from 'vitest'
 
+import { insertCampaignHeader } from '@/service/newsletter-retention-campaign-claim'
 import { buildNewsletterRetentionManifest } from '@/service/newsletter-retention'
 import { NEWSLETTER_RETENTION_ESCROW_VERSION } from '@/service/newsletter-retention-escrow'
 import {
@@ -41,6 +42,8 @@ interface HarnessOverrides {
     messagePostCount?: unknown
     errorPostCount?: unknown
     notificationPostCount?: unknown
+    claimFailure?: unknown
+    sibling?: boolean
     parentFailure?: unknown
     releaseFailure?: unknown
     lockAvailable?: boolean
@@ -293,7 +296,18 @@ function makeHarness(batch: BatchFixture = DEFAULT_BATCH, overrides: HarnessOver
     })
 
     const tx = {
+        $executeRaw: vi.fn(async (sql: TemplateStringsArray, ...values: unknown[]) => {
+            expect(sql.join('?')).toMatch(/INSERT INTO NewsletterRetentionLargeJournal/)
+            expect(values.slice(1, 3)).toEqual([SITE_ID, batch.batchId]); expect(values.at(-1)).toBe('small_done')
+            expect(JSON.parse(String(values[4]))).toEqual({format:'newsletter-retention/small/v2',siteId:SITE_ID,batchId:batch.batchId,origin:'historical'})
+            order.push('claim'); if (overrides.claimFailure) throw overrides.claimFailure
+            return 1
+        }),
         newsletterBatch: {
+            findMany: vi.fn(async ({ where, take, select }) => {
+                expect({ where, take, select }).toEqual({ where: { siteId: SITE_ID, batchId: batch.batchId }, take: 2, select: { id: true } })
+                return overrides.sibling ? [{ id: batch.recordId }, { id: 'outside-escrow' }] : [{ id: batch.recordId }]
+            }),
             findFirst: parentFindFirst,
             deleteMany: batchDeleteMany,
             count: parentCount,
@@ -544,6 +558,7 @@ describe('executeNewsletterRetentionApply', () => {
             'errors.findMany',
             'notifications.findMany',
             'orphans.preCount',
+            'claim',
             'notifications.deleteMany',
             'errors.deleteMany',
             'messages.deleteMany',
@@ -703,6 +718,49 @@ describe('executeNewsletterRetentionApply', () => {
             expect(harness.spies.messageDeleteMany).not.toHaveBeenCalled()
             expect(harness.spies.batchDeleteMany).not.toHaveBeenCalled()
         }
+    })
+
+    it('preserves reservation failure and commit uncertainty even when cleanup fails', async () => {
+        const h = makeHarness(DEFAULT_BATCH, {claimFailure:{code:'P2010', meta:{code:'23000'}}, releaseFailure:Error('private cleanup')})
+        await expect(executeNewsletterRetentionApply(makeInput(h))).rejects.toMatchObject({message:'reservation_write_failed',lockReleaseFailed:true,completedBatchCount:0,failedManifestIndex:0})
+        expect(h.order.some(step => step.endsWith('.deleteMany'))).toBe(false)
+        const lost = makeHarness(DEFAULT_BATCH, {releaseFailure:Error('private cleanup')})
+        lost.transaction.mockImplementationOnce(async cb => { await cb(lost.tx); throw Object.assign(Error('lost ack, private'), {errno:1062}) })
+        await expect(executeNewsletterRetentionApply(makeInput(lost))).rejects.toMatchObject({message:'commit_unknown',lockReleaseFailed:true,completedBatchCount:0,failedManifestIndex:0})
+        expect(lost.transaction).toHaveBeenCalledOnce(); expect(lost.tx.$executeRaw).toHaveBeenCalledOnce()
+    })
+
+    it('refuses a legacy binding covering only part of the current campaign', async () => {
+        const h = makeHarness(DEFAULT_BATCH, { sibling: true })
+        await expect(executeNewsletterRetentionApply(makeInput(h))).rejects.toMatchObject({completedBatchCount:0, failedManifestIndex:0})
+        expect(h.tx.$executeRaw).not.toHaveBeenCalled(); expect(h.order.some(step => step.endsWith('.deleteMany'))).toBe(false)
+    })
+
+    it('a winning concurrent seal stops the legacy wave at its second scope without replay', async () => {
+        const first = { ...DEFAULT_BATCH, recordId: 'row-a', batchId: 'batch-a' }, second = { ...DEFAULT_BATCH, recordId: 'row-b', batchId: 'batch-b' }
+        const a = makeHarness(first), b = makeHarness(second), waiting = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+        // Transaction model: the seal owns the second unique header key until it commits.
+        // A separate scope can complete, but the competing INSERT cannot see a free key.
+        const headers = new Map<string, unknown>()
+        const seal = insertCampaignHeader({ $executeRaw: async (_sql, ...v) => {
+            await finish.promise; headers.set(JSON.stringify(v.slice(1,3)), v.at(-1)); return 1
+        } }, 'f'.repeat(64), SITE_ID, second.batchId, 'fixture seal', 'open')
+        vi.mocked(a.tx.$executeRaw).mockImplementation(async (_sql, ...v) => {
+            headers.set(JSON.stringify(v.slice(1,3)), v.at(-1)); return 1
+        })
+        vi.mocked(b.tx.$executeRaw).mockImplementation(async (_sql, ...v) => {
+            waiting.resolve(); await seal
+            if (headers.has(JSON.stringify(v.slice(1,3)))) throw Object.assign(Error('private duplicate'), {code:'P2010',meta:{driverAdapterError:{cause:{originalCode:'1062'}}}})
+            throw Error('unexpected scope')
+        })
+        const transaction = vi.fn().mockImplementationOnce(cb => cb(a.tx)).mockImplementationOnce(cb => cb(b.tx))
+        const input = { ...makeInput(a, [first, second]), database: { $transaction: transaction } }
+        const apply = executeNewsletterRetentionApply(input)
+        await waiting.promise
+        expect(a.spies.batchDeleteMany).toHaveBeenCalledOnce(); expect(b.order.some(s => s.endsWith('.deleteMany'))).toBe(false)
+        finish.resolve(); await expect(apply).rejects.toMatchObject({message:'campaign_reserved', completedBatchCount:1, failedManifestIndex:1})
+        expect([...headers.entries()]).toEqual([[JSON.stringify([SITE_ID, first.batchId]), 'small_done'], [JSON.stringify([SITE_ID, second.batchId]), 'open']])
+        expect(transaction).toHaveBeenCalledTimes(2); expect(b.tx.$executeRaw).toHaveBeenCalledOnce(); expect(b.order.some(s => s.endsWith('.deleteMany'))).toBe(false)
     })
 
     it('commits batches sequentially, stops after the first failed later batch, and reports partial progress', async () => {

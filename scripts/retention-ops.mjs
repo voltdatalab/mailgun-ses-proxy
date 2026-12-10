@@ -85,7 +85,7 @@ export async function operationalGate(proxy, siteId, { env = process.env, sqs } 
 
 const chatId = -1003911081648, threadId = 43569
 const statuses = new Set([...gateCodes, 'ok', 'completed', 'paused', 'limit', 'limit_reached', 'locked', 'concurrent_run', 'skipped', 'blocked',
-    'preflight_ok', 'preflight_failed', 'delete_failed', 'commit_unknown', 'committed_readback_failed', 'committed_readback_ok',
+    'preflight_ok', 'preflight_failed', 'campaign_reserved', 'reservation_read_failed', 'reservation_write_failed', 'delete_failed', 'commit_unknown', 'committed_readback_failed', 'committed_readback_ok',
     'committed_proxy_verified_ghost_pending', 'ghost_read_failed', 'ghost_state_mismatch', 'operational_gate_failed', 'execution_failed', 'failed',
     'halted', 'invalid_input', 'control_path_failed', 'lock_exists', 'pause_present', 'gate_failed', 'invalid_receipt', 'ghost_readback_failed',
     'batch_failed', 'campaign_budget_exceeded', 'worker_budget_exceeded', 'ghost_parity', 'database_identity_or_schema', 'scope_count_age_or_correlation', 'queue_busy', 'queue_gate',

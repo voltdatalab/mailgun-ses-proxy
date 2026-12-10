@@ -15,7 +15,7 @@ const campaign = 'a'.repeat(64), ghost = {recipients:1,delivered:1,failed:0,open
 const secret = 'offline$fixture@local', db = 'ghost_fixture', uuid = '12345678-1234-1234-1234-123456789abc'
 const json = obj => JSON.stringify(obj)+'\n'
 const ok = obj => ({stdout:json(obj),stderr:'',status:0,signal:null})
-const fixture = (t, campaignCounts = counts) => {
+const fixture = (t, campaignCounts = counts, campaigns = [campaign]) => {
     const root = mkdtempSync(path.join(tmpdir(),'ret-routine-')); t.after(() => rmSync(root,{recursive:true,force:true}))
     const creds = path.join(root,'creds'), work = path.join(root,'RUNNING'), pause = path.join(root,'PAUSE')
     mkdirSync(creds,{mode:0o700}); const pw = path.join(creds,'proxy-password'); writeFileSync(pw,secret+'\n',{mode:0o400})
@@ -31,21 +31,21 @@ const fixture = (t, campaignCounts = counts) => {
             const start = Date.now(), {siteId,databaseName,serverUuid} = input
             assert.equal(input.proxy,pool)
             return {version:1,siteId,databaseName,serverUuid,createdAtUtc:new Date(start).toISOString(),cutoffUtc:new Date(start-90*86400_000).toISOString(),
-                campaigns:[{campaignSha256:campaign,counts:campaignCounts,ghost:await input.ghostTotals(campaign)}],skips:[]}
+                campaigns:await Promise.all(campaigns.map(async campaignSha256 => ({campaignSha256,counts:campaignCounts,ghost:await input.ghostTotals(campaignSha256)}))),skips:[]}
         },
         spawn:(exe,args,opts) => {
             calls.push({exe,args,opts}); assert.equal(opts.shell,false); assert.equal(opts.cwd,'/'); assert.ok(!JSON.stringify(args).includes(secret))
             if (exe === process.execPath) {
-                assert.match(args[0],/\/newsletter-retention-ghost-snapshot\.mjs$/); assert.equal(args[1],campaign)
+                assert.match(args[0],/\/newsletter-retention-ghost-snapshot\.mjs$/); assert.ok(campaigns.includes(args[1]))
                 assert.deepEqual(opts.env,{PATH:'/usr/bin:/bin',LANG:'C'})
                 const file = args[2]; assert.equal(path.dirname(file),work); assert.ok(!snapshots.includes(file)); snapshots.push(file)
-                const snap = {version:1,campaignSha256:campaign,databaseName:db,serverUuid:uuid,readAtUtc:new Date().toISOString(),totals:ghost,
+                const snap = {version:1,campaignSha256:args[1],databaseName:db,serverUuid:uuid,readAtUtc:new Date().toISOString(),totals:ghost,
                     recipients:[{digest:'b'.repeat(64),deliveredAt:'2020-01-01T12:00:00.000Z',openedAt:null,failedAt:null}]}
                 writeFileSync(file,json(snap),{mode:0o600,flag:'wx'})
                 return ok({state:'snapshot_written',totals:ghost,ghostStateSha256:ghostStateSha256(snap,snap)})
             }
             assert.equal(exe,'/opt/nucleo-retention/bin/bun'); assert.equal(args[0],'--no-env-file'); assert.match(args[1],/\/newsletter-retention-single-campaign\.ts$/)
-            assert.deepEqual(args.slice(2,7),[campaign,['batches','messages','errors','notifications'].map(k => campaignCounts[k]).join(','),'1,1,0,0','--ghost-snapshot',snapshots.at(-1)])
+            assert.ok(campaigns.includes(args[2])); assert.deepEqual(args.slice(2,7),[args[2],['batches','messages','errors','notifications'].map(k => campaignCounts[k]).join(','),'1,1,0,0','--ghost-snapshot',snapshots.at(-1)])
             const url = new URL(opts.env.NUCLEO_PROXY_DATABASE_URL)
             assert.deepEqual([url.hostname,url.port,url.username,url.pathname,decodeURIComponent(url.password)],['127.0.0.1','3306','newsletter_retention','/proxy_fixture',secret])
             for (const key of ['NODE_OPTIONS','BUN','AWS_SECRET_ACCESS_KEY','CREDENTIALS_DIRECTORY','NUCLEO_GHOST_DATABASE_URL']) assert.ok(!(key in opts.env))
@@ -114,18 +114,67 @@ test('exact gate reason skips before dispatch and cleans up',async t => {
     const f = fixture(t); f.deps.observe = () => ({ok:false,reasons:['recent_batches']})
     const s = await f.run('nightly'); assert.deepEqual(s.skips,{recent_batches:1}); assert.equal(f.calls.length,1); assert.ok(!existsSync(f.work))
 })
-test('typed pre-DML skip vs uncertain result: no stderr forwarding, retries, or automatic unpause',async t => {
-    for (const [failed,reason] of [[{status:1,stdout:'',stderr:json({state:'preflight_failed: Ghost parity'})},'ghost_parity'],
-        [{status:1,stdout:'',stderr:json({state:'campaign_budget_exceeded'})},'campaign_budget_exceeded'],
-        [{status:1,stdout:'',stderr:json({state:'commit_unknown'})},'commit_unknown'],
-        [{status:1,stdout:'',stderr:`private diagnostic\n${json({state:'preflight_failed'})}`},'execution_failed'],
-        [{status:0,stdout:json({state:'committed_proxy_verified_ghost_pending',counts,ghostSnapshotSha256:'f'.repeat(64),ghostStateSha256:'e'.repeat(64)}),stderr:''},'invalid_receipt']]) {
-        const f = fixture(t); f.env.RETENTION_MODE = 'apply'; const spawn = f.deps.spawn; let executed = 0
-        f.deps.spawn = (exe,...args) => exe === process.execPath ? spawn(exe,...args) : (++executed,failed)
-        const s = await f.run('nightly'); assert.equal(executed,1); assert.doesNotMatch(JSON.stringify(s),/private diagnostic/)
-        if (['ghost_parity','campaign_budget_exceeded'].includes(reason)) { assert.equal(s.skips[reason],1); assert.ok(!existsSync(f.pause)) }
-        else { assert.equal(s.status,'halted'); assert.equal(s.reason,reason); assert.equal((await f.run('nightly')).status,'paused'); assert.equal(executed,1) }
+for (const mode of ['simulate','apply']) test(`only a clean, mode-matched child refusal can skip in ${mode}`,async t => {
+    const apply = mode === 'apply', phase = apply ? 'reservation' : 'preflight'
+    const proof = {phase,parent:0,elapsedMs:1,code:'UNKNOWN'}, preflight = {...proof,phase:'preflight'}
+    const reserved = json({state:'campaign_reserved',diagnostic:proof}), bare = json({state:'campaign_reserved'})
+    const readFailure = json({state:'reservation_read_failed',diagnostic:{...preflight,code:'ER_SOCKET_TIMEOUT'}})
+    const failed = (stderr, stdout = '', extra = {}) => ({status:1,stdout,stderr,...extra})
+    for (const [result,reason,skip] of [
+        [failed(json({state:'preflight_failed: Ghost parity',diagnostic:preflight})),'ghost_parity',true],
+        [failed(json({state:'campaign_budget_exceeded',diagnostic:preflight})),apply ? 'campaign_budget_exceeded' : 'execution_failed',apply],
+        [failed(json({state:'preflight_failed: Ghost parity'})),'execution_failed'],
+        [failed(json({state:'campaign_budget_exceeded'})),'execution_failed'],
+        [failed(bare),'execution_failed'], [failed('',bare),'execution_failed'], [failed('',reserved),'execution_failed'],
+        [failed(reserved,bare),'execution_failed'], [failed(readFailure,reserved),'execution_failed'], [failed(reserved,readFailure),'execution_failed'],
+        [failed(json({state:'campaign_reserved',diagnostic:{...proof,phase:apply ? 'preflight' : 'reservation'}})),'execution_failed'],
+        [failed(json({state:'campaign_reserved',diagnostic:{...proof,phase:'delete',parent:1}})),'execution_failed'],
+        [failed(json({state:'campaign_reserved',diagnostic:{...proof,parent:1}})),'execution_failed'],
+        [failed(json({state:'campaign_reserved',diagnostic:{...proof,code:'1213'}})),'execution_failed'],
+        [failed(json({state:'campaign_reserved',diagnostic:proof,lockReleaseFailed:true})),'execution_failed'],
+        [failed(reserved,'',{signal:'SIGTERM'}),'execution_failed'], [failed(reserved,'',{error:Error('private diagnostic')}),'execution_failed'],
+        [failed('private diagnostic\n'+reserved),'execution_failed'], [failed(reserved+reserved),'execution_failed'],
+        [failed(readFailure),'reservation_read_failed'], [failed(json({state:'reservation_write_failed'})),'reservation_write_failed'],
+        [failed(json({state:'commit_unknown'})),'commit_unknown'],
+        [failed('',json({state:'committed_proxy_verified_ghost_pending',counts,ghostSnapshotSha256:'f'.repeat(64),ghostStateSha256:'e'.repeat(64)}),{status:0}),'invalid_receipt'],
+    ]) {
+        const f = fixture(t,counts,[campaign,'c'.repeat(64)]); f.env.RETENTION_MODE = mode
+        const spawn = f.deps.spawn, children = []
+        f.deps.spawn = (exe,args,opts) => { if (exe === process.execPath) return spawn(exe,args,opts); children.push(args[2]); return result }
+        const s = await f.run('nightly'); assert.doesNotMatch(JSON.stringify(s),/private diagnostic/)
+        assert.deepEqual(children,skip ? [campaign,'c'.repeat(64)] : [campaign]); assert.deepEqual(s.receipts,[]); assert.equal(s.succeeded,0)
+        assert.equal(s.status,skip ? 'completed' : 'halted'); assert.equal(s.reason,skip ? null : reason); assert.deepEqual(s.skips,skip ? {[reason]:2} : {})
+        assert.deepEqual(s.diagnostic,reason === 'reservation_read_failed' ? {...preflight,code:'ER_SOCKET_TIMEOUT'} : undefined)
+        const mustPause = (apply && !skip) || reason === 'reservation_read_failed'
+        assert.equal(existsSync(f.pause),mustPause); assert.deepEqual(f.reports,[s]); assert.ok(!existsSync(f.work))
+        if (mustPause) { assert.equal((await f.run('nightly')).status,'paused'); assert.deepEqual(children,[campaign]) }
     }
+})
+for (const mode of ['simulate','apply']) test(`clean reservation in ${mode} skips only that campaign under RUNNING/BATCH`,async t => {
+    const later = 'c'.repeat(64), f = fixture(t,counts,[campaign,later]); f.env.RETENTION_MODE = mode
+    const apply = mode === 'apply', spawn = f.deps.spawn, children = [], snapshots = []
+    f.deps.spawn = (exe,args,opts) => {
+        assert.ok(existsSync(path.join(f.work,'BATCH')) && !existsSync(f.pause))
+        if (exe === process.execPath) snapshots.push(args[1])
+        else {
+            children.push(args[2]); assert.equal(args.includes('--apply'),apply)
+            if (args[2] === campaign) return {status:1,stdout:'',stderr:json({state:'campaign_reserved',
+                diagnostic:{phase:apply ? 'reservation' : 'preflight',parent:0,elapsedMs:1,code:'UNKNOWN'}})}
+        }
+        return spawn(exe,args,opts)
+    }
+    f.deps.report = summary => { assert.deepEqual(readdirSync(f.work),['BATCH']); f.reports.push(summary) }
+    const s = await f.run('nightly')
+    assert.deepEqual(children,[campaign,later]); assert.deepEqual(snapshots,apply ? [campaign,later,later] : [campaign,later])
+    assert.deepEqual([s.status,s.reason,s.stoppedCampaignSha256,s.eligible,s.attempted,s.skipped,s.succeeded],['completed',null,null,2,2,1,1])
+    assert.deepEqual(s.skips,{campaign_reserved:1}); assert.deepEqual(s.counts,counts)
+    assert.deepEqual(s.receipts.map(r => [r.campaignSha256,r.state,r.ghostVerified]),[[later,apply ? 'committed_proxy_verified_ghost_pending' : 'preflight_ok',apply]])
+    assert.deepEqual(f.reports,[s]); assert.ok(!existsSync(f.work) && !existsSync(f.pause))
+})
+test('success receipt with a conflicting reservation on stderr is neither a success nor a skip',async t => {
+    const f = fixture(t); f.env.RETENTION_MODE = 'apply'; const spawn = f.deps.spawn
+    f.deps.spawn = (exe,...args) => { const result = spawn(exe,...args); if (exe !== process.execPath) result.stderr = json({state:'campaign_reserved'}); return result }
+    const s = await f.run('nightly'); assert.equal(s.reason,'invalid_receipt'); assert.deepEqual([s.succeeded,s.skipped,s.receipts],[0,0,[]]); assert.ok(existsSync(f.pause))
 })
 test('only an exact child diagnostic survives a halt, never an id, SQL, or ambiguous pre-DML skip',async t => {
     const diagnostic = {phase:'delete',parent:1,elapsedMs:32_005,code:'P2028'}

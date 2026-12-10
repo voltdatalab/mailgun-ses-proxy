@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { claimSmallCampaign, reservationFailure } from './newsletter-retention-campaign-claim.js'
+import type { JournalTx } from './newsletter-retention-large-journal.js'
+import { runCheckedSingleCampaign, type SingleCampaignInput } from './newsletter-retention-single-campaign-transaction.js'
 import { historicalAuthorizationScope } from './newsletter-retention-historical-authorization-ledger.js'
 import { adaptNewsletterRetentionHistoricalArchive, HISTORICAL_LIMITS } from './newsletter-retention-historical-archive.js'
 import { openNewsletterRetentionHistoricalArchiveStream } from './newsletter-retention-archive-stream-source.js'
@@ -29,7 +32,7 @@ export class NewsletterRetentionApplyError extends Error {
     readonly completedBatchCount: number
     readonly failedManifestIndex: number | null
 
-    constructor(message: string, completedBatchCount: number, failedManifestIndex: number | null) {
+    constructor(message: string, completedBatchCount: number, failedManifestIndex: number | null, readonly lockReleaseFailed = false) {
         super(message)
         this.name = 'NewsletterRetentionApplyError'
         this.completedBatchCount = completedBatchCount
@@ -81,8 +84,9 @@ export interface NewsletterRetentionApplyDatabase {
     }): Promise<T>
 }
 
-export interface NewsletterRetentionApplyTransactionClient {
+export interface NewsletterRetentionApplyTransactionClient extends Pick<JournalTx, '$executeRaw'> {
     newsletterBatch: NewsletterRetentionEscrowLoaderDelegate['newsletterBatch'] & {
+        findMany(args: { where: { siteId: string; batchId: string }; select: { id: true }; take: number }): Promise<Array<{ id: string }>>
         deleteMany(args: NewsletterRetentionApplyParentDeleteManyArgs): Promise<{ count: number }>
         count(args: NewsletterRetentionApplyParentCountArgs): Promise<number>
     }
@@ -233,6 +237,7 @@ export async function executeNewsletterRetentionApply(input: NewsletterRetention
     let receipt: NewsletterRetentionApplyReceipt | null = null
     let releaseFailure: NewsletterRetentionApplyError | null = null
     let currentManifestIndex: number | null = null
+    let awaitingCommit = false
 
     try {
         const batches: NewsletterRetentionApplyReceiptBatch[] = []
@@ -245,17 +250,20 @@ export async function executeNewsletterRetentionApply(input: NewsletterRetention
                 binding.manifestIndex,
                 manifestBatch,
             )
-            const batchResult = await input.database.$transaction(
-                async (tx) => applyNewsletterRetentionBatch(
-                    tx,
-                    context,
-                    binding.manifestIndex,
-                    manifestBatch,
-                    binding.batchRecordId,
-                    expectedRecords,
-                ),
-                { isolationLevel: 'Serializable' },
-            )
+            let entered = false
+            const batchResult = await input.database.$transaction(async tx => {
+                if (entered) throw new Error('transaction replay refused')
+                entered = true
+                // A legacy binding describes ONE parent. Never leave a small_done
+                // tombstone for a partial campaign, even if the manifest omitted a sibling.
+                const parents = await tx.newsletterBatch.findMany({ where: { siteId: context.manifest.siteId, batchId: manifestBatch.batchId }, select: { id: true }, take: 2 })
+                if (parents.length !== 1 || parents[0].id !== binding.batchRecordId) throw new Error('incomplete campaign binding')
+                const result = await applyNewsletterRetentionBatch(tx, context, binding.manifestIndex, manifestBatch, binding.batchRecordId, expectedRecords)
+                awaitingCommit = true
+                return result
+            }, { isolationLevel: 'Serializable' })
+            if (!awaitingCommit) throw new Error('transaction callback did not finish')
+            awaitingCommit = false
 
             batches.push({
                 manifestIndex: binding.manifestIndex,
@@ -276,19 +284,20 @@ export async function executeNewsletterRetentionApply(input: NewsletterRetention
             siteId: context.manifest.siteId,
             batches,
         }
-    } catch {
-        failure = new NewsletterRetentionApplyError('newsletter retention apply failed', completedBatchCount, currentManifestIndex)
+    } catch (error) {
+        const reason = awaitingCommit ? 'commit_unknown' : reservationFailure(error) ?? 'newsletter retention apply failed'
+        failure = new NewsletterRetentionApplyError(reason, completedBatchCount, currentManifestIndex)
     } finally {
         if (lease) {
             try {
                 await Promise.resolve(lease.release())
             } catch {
                 releaseFailure = new NewsletterRetentionApplyError(
-                    failure
-                        ? 'newsletter retention apply failed and lock release failed'
-                        : 'newsletter retention apply release failed',
+                    failure?.message === 'newsletter retention apply failed' ? 'newsletter retention apply failed and lock release failed'
+                        : failure?.message ?? 'newsletter retention apply release failed',
                     completedBatchCount,
                     failure?.failedManifestIndex ?? null,
+                    true,
                 )
             }
         }
@@ -444,7 +453,11 @@ async function applyNewsletterRetentionBatch(
         record.kind === 'newsletterMessages' ? [record.row.messageId] : []
     ))
 
-    return deleteCheckedNewsletterBatch(tx, parent, messageIds, manifestBatch, manifestIndex, beforeMutation)
+    if (beforeMutation) await beforeMutation()
+    await claimSmallCampaign(tx, parent.siteId, parent.batchId, 'historical')
+    const receipt = await deleteNewsletterBatchCheckingAffectedRows(tx, parent, messageIds, manifestBatch, manifestIndex, beforeMutation)
+    await requireBatchPostconditions(tx, parent, messageIds)
+    return receipt
 }
 
 // Both evidence paths call this only after admitting the entire selection in
@@ -456,22 +469,15 @@ type DeleteClient = {
 type BatchParent = { id: string; siteId: string; batchId: string; created: string | Date }
 type BatchCounts = { messageCount: number; errorCount: number; notificationCount: number }
 
-export async function deleteCheckedNewsletterBatch(
-    tx: DeleteClient,
-    parent: BatchParent,
-    messageIds: string[],
-    expected: BatchCounts,
-    manifestIndex: number,
-    beforeMutation?: () => void | Promise<void>,
-): Promise<NewsletterRetentionApplyReceiptBatch> {
-    const receipt = await deleteNewsletterBatchCheckingAffectedRows(tx, parent, messageIds, expected, manifestIndex, beforeMutation)
-    await requireBatchPostconditions(tx, parent, messageIds)
-    return receipt
+// Bind the admitted campaign transaction to the private row-level primitive.
+// No public API can supply a list of parent/message keys directly to that DML.
+export function runSingleCampaign(input: SingleCampaignInput) {
+    return runCheckedSingleCampaign(input, deleteNewsletterBatchCheckingAffectedRows)
 }
 
 // The single-campaign writer proves absence for the whole selection after its
 // last mutation. Other callers retain their immediate per-batch postconditions.
-export async function deleteNewsletterBatchCheckingAffectedRows(
+async function deleteNewsletterBatchCheckingAffectedRows(
     tx: DeleteClient,
     parent: BatchParent,
     messageIds: string[],
@@ -685,7 +691,9 @@ export function createInternalHistoricalRetentionExecutor(provided: HistoricalEx
                 messageIds: selected.records.flatMap(record => record.kind === 'newsletterMessages' ? [record.row.messageId] : []), artifactHash: selected.artifact.hash })
             const keys = ['parents', 'messages', 'errors', 'notifications', 'orphans', 'lateEvents']
             if (remaining && Object.keys(remaining).length === keys.length && keys.every(key => remaining[key as keyof typeof remaining] === 0)) receipt.state = 'committed_readback_ok'
-        } catch {
+        } catch (error) {
+            const reason = reservationFailure(error)
+            if (reason && transactionEntered && receipt.stage === 'transaction') receipt.reason = reason
             if (transactionEntered && receipt.state === 'refused_before_transaction') {
                 receipt.state = 'commit_unknown'
                 try {

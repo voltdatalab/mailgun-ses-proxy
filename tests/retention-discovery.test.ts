@@ -16,8 +16,8 @@ type P = ReturnType<typeof parent>; type S = ReturnType<typeof send>; type E = {
 // Compressed fixtures expose only FK index counts for deferred historical campaigns.
 // Any detailed read of a compressed campaign is a test failure, not invented detail.
 type Bulk = Map<string,{messages:number,errors:number,notifications:number}>
-function fixture({parents=[], messages=[], errors=[], events=[], system=[], orphan=[], maria=false, badDb=false, missingIndex=false, bulk=new Map(), clock=Date.now()}:
-        {parents?:P[], messages?:S[], errors?:S[], events?:E[], system?:string[], orphan?:string[], maria?:boolean, badDb?:boolean, missingIndex?:boolean, bulk?:Bulk, clock?:number} = {}) {
+function fixture({parents=[], messages=[], errors=[], events=[], system=[], orphan=[], reserved=[], maria=false, badDb=false, missingIndex=false, bulk=new Map(), clock=Date.now()}:
+        {parents?:P[], messages?:S[], errors?:S[], events?:E[], system?:string[], orphan?:string[], reserved?:string[], maria?:boolean, badDb?:boolean, missingIndex?:boolean, bulk?:Bulk, clock?:number} = {}) {
     const now = clock, version = maria ? '10.11.1-MariaDB' : '8.0.39'
     const actualPins = {...pins,serverUuid:maria?'mariadb:42:test-db':pins.serverUuid}
     const rollback = vi.fn(), destroy = vi.fn(), trace:string[] = []
@@ -52,7 +52,7 @@ function fixture({parents=[], messages=[], errors=[], events=[], system=[], orph
             expect(sql).toContain("SHA2(NULLIF(batchId,''),256)"); expect(sql).toContain('created < ?')
             if (args.length === 3) expect(sql).toContain('AND id > ?')
             return parents.filter(p => p.siteId.toLowerCase() === args[1].toLowerCase() && (args.length === 2 || p.id > args[2]))
-                .sort((a,b)=>a.id<b.id?-1:1).slice(0,limit).map(p=>({id:p.id, siteId:p.siteId, campaign:sha(p.batchId),logicalKey:sha(p.batchId.toLowerCase()),isOld:Number(p.created<cutoff())}))
+                .sort((a,b)=>a.id<b.id?-1:1).slice(0,limit).map(p=>({id:p.id, siteId:p.siteId, campaign:sha(p.batchId),logicalKey:sha(p.batchId.toLowerCase()),reserved:Number(reserved.includes(p.batchId)),isOld:Number(p.created<cutoff())}))
         }
         if (sql.startsWith('SELECT 1')) {
             expect(sql).toContain('WHERE messageId IN ('); expect(limit).toBe(1)
@@ -79,6 +79,12 @@ function fixture({parents=[], messages=[], errors=[], events=[], system=[], orph
 }
 
 describe('campaign discovery (no DB connection)', () => {
+    it('does not offer journal-reserved residual parents to the small path', async () => {
+        const f = fixture({parents:[parent('p','reserved',0)], reserved:['reserved'], messages:[send('p','m',0)]})
+        expect(await f.run()).toMatchObject({campaigns:[], skips:[{reason:'not_eligible',count:1}]})
+        expect(f.trace.join(' ')).toContain('j.siteId = NewsletterBatch.siteId AND j.batchId = NewsletterBatch.batchId')
+        expect(f.ghostTotals).not.toHaveBeenCalled()
+    })
     it.each([false,true])('uses one pinned read-only snapshot and the vendor timeout (MariaDB=%s)', async maria => {
         const {run,trace,rollback,destroy} = fixture({maria}); const m = await run()
         expect(m.campaigns).toEqual([]); expect(m.skips).toEqual([]); expect(trace).toContain('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')

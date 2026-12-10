@@ -16,8 +16,9 @@
 -- GRANT SELECT, DELETE ON `PROXY_SCHEMA`.`NewsletterNotifications` TO 'newsletter_retention'@'SOURCE_IP';
 -- GRANT SELECT ON `PROXY_SCHEMA`.`NewsletterNotificationOrphan` TO 'newsletter_retention'@'SOURCE_IP';
 -- GRANT SELECT (`id`, `messageId`) ON `PROXY_SCHEMA`.`SystemMails` TO 'newsletter_retention'@'SOURCE_IP';
+-- GRANT SELECT, INSERT, UPDATE ON `PROXY_SCHEMA`.`NewsletterRetentionLargeJournal` TO 'newsletter_retention'@'SOURCE_IP';
 -- SHOW GRANTS FOR 'newsletter_retention'@'SOURCE_IP';
 --
--- Before handing off the credential, verify exactly these six object grants. USAGE
+-- Before handing off the credential, verify exactly these seven object grants (no DELETE on the journal). USAGE
 -- on *.* is the no-privilege account marker; reject any real global privilege,
 -- schema grant, extra column/table, role or grant option. No FLUSH PRIVILEGES needed.

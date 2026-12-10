@@ -48,7 +48,7 @@ function memberCount(json: string): number {
     return count
 }
 
-function parse(bytes: Buffer, pins: Pins, now: Date): GhostSnapshot {
+function parse(bytes: Buffer, pins: Pins, now: Date): { snapshot: GhostSnapshot; readAtUtc: string } {
     const json = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
     const value: unknown = JSON.parse(json)
     exactObject(value, envelope)
@@ -83,7 +83,7 @@ function parse(bytes: Buffer, pins: Pins, now: Date): GhostSnapshot {
         return { digest: row.digest, deliveredAt, failedAt, openedAt }
     })
     for (const k of fields) check(totals[k] === value.totals[k] && totals[k] === pins.expected[k])
-    return { recipients, totals }
+    return { snapshot: { recipients, totals }, readAtUtc: new Date(readAt).toISOString() }
 }
 
 async function capture(path: string): Promise<Buffer> {
@@ -110,10 +110,10 @@ async function capture(path: string): Promise<Buffer> {
     }
 }
 
-export async function readGhostSnapshotFile(path: string, pins: Pins, now?: Date): Promise<{snapshot: GhostSnapshot; sha256: string}> {
+export async function readGhostSnapshotFile(path: string, pins: Pins, now?: Date): Promise<{snapshot: GhostSnapshot; readAtUtc: string; sha256: string}> {
     try {
         const bytes = await capture(path)
-        return { snapshot: parse(bytes, pins, now ?? new Date()), sha256: createHash('sha256').update(bytes).digest('hex') }
+        return { ...parse(bytes, pins, now ?? new Date()), sha256: createHash('sha256').update(bytes).digest('hex') }
     } catch {
         // Neither filesystem errors (path) nor JSON errors (source snippets) are safe to forward.
         throw new Error(refusal)

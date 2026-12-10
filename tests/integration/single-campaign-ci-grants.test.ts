@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { expect, test } from 'vitest'
 import { assertExactCiGrants } from './single-campaign-ci-grants'
@@ -17,7 +18,36 @@ test('manual template is inert, has no password literal and specifies precisely 
     assertExactCiGrants([`${usage} IDENTIFIED BY PASSWORD '*${'A'.repeat(40)}'`, ...example], principal)
 })
 
+test('published DBA checksums match the actual reviewed SQL bytes', () => {
+    const bytes = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url))
+    const digest = (path: string) => createHash('sha256').update(bytes(path)).digest('hex')
+    const template = digest('ops/retention/mysql-user.sql')
+    expect(bytes('ops/retention/provision-db.py').toString()).toContain(`TEMPLATE_SHA = '${template}'`)
+    expect(bytes('ops/retention/install-database.md').toString()).toContain('[[ ${template_sum%% *} == ' + template + ' ]]')
+    const migration = '20261209120000_add_newsletter_retention_large_journal'
+    const promotion = bytes('ops/retention/journal-promotion.md').toString()
+    const pinned = promotion.match(/^printf '%s  %s\\n' ([a-f0-9]{64}) "\$file" \| sha256sum --check --strict - \|\| exit 1$/m)
+    expect(pinned?.[1]).toBe(digest(`prisma/migrations/${migration}/migration.sql`))
+    expect(promotion).toContain(`prisma migrate resolve --applied ${migration}`)
+})
+
+test('existing-account DBA delta grants and revokes only the three journal rights', () => {
+    const promotion = readFileSync(new URL('../../ops/retention/journal-promotion.md', import.meta.url), 'utf8')
+    const grant = "GRANT SELECT, INSERT, UPDATE ON `PROXY_SCHEMA`.`NewsletterRetentionLargeJournal` TO 'newsletter_retention'@'127.0.0.1';"
+    expect(promotion.match(/^GRANT .*;$/gm)).toEqual([grant])
+    expect(promotion.match(/^REVOKE .*;$/gm)).toEqual([grant.replace('GRANT ', 'REVOKE ').replace(' TO ', ' FROM ')])
+})
+
+const onJournal = (grant: string) => grant.includes('`NewsletterRetentionLargeJournal`')
+
+test.each(['SELECT, INSERT, UPDATE, DELETE', 'ALL PRIVILEGES', 'SELECT, INSERT', 'SELECT, UPDATE', 'INSERT, UPDATE'])(
+    'rejects non-exact journal rights: %s', rights => {
+        expect(() => assertExactCiGrants([usage, ...example.map(g => onJournal(g) ? g.replace('SELECT, INSERT, UPDATE', rights) : g)], principal)).toThrow()
+    },
+)
+
 test.each([
+    [usage, ...example.filter(g => !onJournal(g))],
     [...example, usage.replace('USAGE', 'PROCESS')], [...example, `${usage} WITH GRANT OPTION`],
     [usage, ...example, `GRANT SELECT ON mailgun_ci.* TO ${quoted}`],
     [usage, ...example, `GRANT 'extra_role' TO ${quoted}`],

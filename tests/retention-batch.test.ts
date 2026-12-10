@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { promisify } from 'node:util'
+import { diagnosticError } from '../service/newsletter-retention-diagnostic.mjs'
 import { runBatch } from '../scripts/retention-batch.mjs'
 import { childTimeoutMs, workerBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
 
@@ -108,10 +109,35 @@ describe('bounded sequential retention batch', () => {
     })
     it('only a canonical pre-DML capacity refusal skips; expiry after dispatch cannot mask uncertainty', async () => {
         const f = fixture([campaign(1), campaign(2), campaign(3)]); let at = 0
-        f.execute.mockRejectedValueOnce(Error('campaign_budget_exceeded')).mockImplementationOnce(async () => { at = workerBudgetMs; throw Error('commit_unknown') })
+        f.execute.mockRejectedValueOnce(diagnosticError('campaign_budget_exceeded', 'preflight', 0, 10, {})).mockImplementationOnce(async () => { at = workerBudgetMs; throw Error('commit_unknown') })
         expect(await runBatch({ ...f, now: () => at })).toMatchObject({ status: 'halted', reason: 'commit_unknown', attempted: 2, succeeded: 0,
             skipped: 1, skips: { campaign_budget_exceeded: 1 }, stoppedCampaignSha256: digest(2) })
         expect(f.execute).toHaveBeenCalledTimes(2); expect(existsSync(f.pausePath)).toBe(true)
+    })
+    it.each(['simulate', 'apply'])('never ignores secondary failures attached to a reservation refusal: %s', async mode => {
+        const f = fixture(undefined, mode)
+        f.execute.mockRejectedValueOnce(Object.assign(diagnosticError('campaign_reserved', mode === 'apply' ? 'reservation' : 'preflight', 0, 1, {}), {lockReleaseFailed:true}))
+        const s = await runBatch(f)
+        expect(s).toMatchObject({status:'halted',reason:'execution_failed',attempted:1,succeeded:0,skipped:0,receipts:[]})
+        expect(f.execute).toHaveBeenCalledOnce(); expect(f.postVerify).not.toHaveBeenCalled(); expect(existsSync(f.pausePath)).toBe(mode === 'apply')
+    })
+    it.each(['simulate', 'apply'].flatMap(mode => [
+        [mode, 'campaign_reserved', 'execution_failed'], [mode, 'preflight_failed', 'execution_failed'], [mode, 'campaign_budget_exceeded', 'execution_failed'],
+        [mode, 'reservation_write_failed', 'reservation_write_failed'], [mode, 'private failure', 'execution_failed'],
+        [mode, 'retention journal: write failed', 'execution_failed'], // includes a part INSERT victim, never a header conflict
+    ]))('%s stops later candidates on %s', async (mode, message, reason) => {
+        const f = fixture(undefined,mode)
+        f.execute.mockRejectedValueOnce(Error(message))
+        expect(await runBatch(f)).toMatchObject({status:'halted',reason,attempted:1,succeeded:0,skipped:0,receipts:[]})
+        expect(f.execute).toHaveBeenCalledOnce(); expect(f.postVerify).not.toHaveBeenCalled(); expect(existsSync(f.pausePath)).toBe(mode === 'apply')
+    })
+    it('halts rather than skipping or replaying a Serializable reservation deadlock', async () => {
+        const f = fixture()
+        const diagnostic = { phase: 'reservation', code: '1213', parent: 0, elapsedMs: 1 }
+        f.execute.mockRejectedValueOnce(Object.assign(Error('reservation_write_failed'), { diagnostic }))
+        expect(await runBatch(f)).toMatchObject({ status: 'halted', reason: 'reservation_write_failed', diagnostic,
+            attempted: 1, succeeded: 0, skipped: 0, receipts: [] })
+        expect(f.execute).toHaveBeenCalledOnce(); expect(f.postVerify).not.toHaveBeenCalled(); expect(existsSync(f.pausePath)).toBe(true)
     })
     it('never classifies a worker timeout reported by execute as a pre-dispatch skip', async () => {
         const f = fixture(); f.execute.mockRejectedValueOnce(Error('worker_budget_exceeded'))
@@ -165,7 +191,7 @@ describe('bounded sequential retention batch', () => {
         expect(f.execute).toHaveBeenCalledTimes(s.succeeded); expect(f.report.mock.calls).toEqual([[s]]); expect(existsSync(f.lockPath)).toBe(false)
     })
     it('skips exact pre-DML executor failures only and redacts non-enumerated manifest reasons', async () => {
-        const f = fixture(); f.execute.mockRejectedValueOnce(new Error('preflight_failed: Ghost parity'))
+        const f = fixture(); f.execute.mockRejectedValueOnce(diagnosticError('preflight_failed: Ghost parity', 'preflight', 0, 10, {}))
         f.manifest.skips.push({ reason: 'private@example.invalid', count: 2 })
         const s = await runBatch(f)
         expect(s).toMatchObject({ status: 'completed', skipped: 3, skips: { ghost_parity: 1, other_manifest_skip: 2 }, succeeded: 1 })

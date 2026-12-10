@@ -156,10 +156,11 @@ function campaignCallbacks({env, config, sql, pool, work, spawn, observe}) {
                         const err = campaignErrorFrom(line(result.stderr), c.counts.batches)
                         if (err) throw err
                     }
+                    // stdout is receipt-only; even a well-formed refusal there is ambiguous.
                     throw new Error('execution_failed')
                 }
                 const receipt = line(result.stdout)
-                const valid = exact(receipt,['state','counts','ghostSnapshotSha256','ghostStateSha256']) &&
+                const valid = result.stderr === '' && exact(receipt,['state','counts','ghostSnapshotSha256','ghostStateSha256']) &&
                     receipt.state === (mode === 'apply' ? 'committed_proxy_verified_ghost_pending' : 'preflight_ok') &&
                     exact(receipt.counts,tables) && tables.every(k => receipt.counts[k] === c.counts[k]) &&
                     receipt.ghostStateSha256 === evidence.ghostStateSha256 && receipt.ghostSnapshotSha256 === evidence.ghostSnapshotSha256

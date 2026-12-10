@@ -1,0 +1,159 @@
+name: Retention journal
+on:
+  pull_request: # No base/path/draft filter: stacked draft PRs need this check too.
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: retention-mysql84-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  retention-mysql84:
+    name: Retention / MySQL 8.4.7
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Build private fixture image (no push)
+        id: fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          context=$(mktemp -d "$RUNNER_TEMP/mysql84.XXXXXXXX")
+          trap 'rm -rf -- "$context"' EXIT
+          # Allowlist the build context: never send .env*, .git, local generated
+          # code, node_modules, the workspace root, or Docker credentials.
+          git ls-files -z -- package.json package-lock.json prisma.config.ts prisma/schema.prisma \
+            'vendor/braces/**' 'prisma/migrations/**/migration.sql' prisma/migrations/migration_lock.toml \
+            service/newsletter-retention-campaign-claim.ts service/newsletter-retention-diagnostic.mjs \
+            'service/newsletter-retention-large-*' 'service/newsletter-retention-ghost-*' \
+            'tests/integration/retention-large-*' 'tests/integration/large-*mysql84*.ts' 'tests/integration/mysql84/**' | \
+            tar --null -T - -cf - | tar -xf - -C "$context"
+          docker build --file "$context/tests/integration/mysql84/Dockerfile" \
+            --iidfile "$context/image.id" "$context"
+          image=$(<"$context/image.id")
+          [[ $image =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+      - name: Run journal tests against all three connection collations
+        shell: bash
+        env:
+          IMAGE_ID: ${{ steps.fixture.outputs.image }}
+        run: |
+          set -euo pipefail
+          for collation in utf8mb4_0900_ai_ci utf8mb4_unicode_ci latin1_swedish_ci; do
+            echo "Testing connection collation $collation"
+            env -i HOME=/nonexistent /usr/bin/docker --config /nonexistent --host unix:///var/run/docker.sock \
+              run --pull=never --rm --init --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges --user mysql \
+              --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=2g \
+              --tmpfs /var/lib/mysql:rw,nosuid,nodev,size=1m -w /fixture \
+              --entrypoint /usr/local/bin/bun "$IMAGE_ID" --no-env-file \
+              tests/integration/retention-large-journal-mysql84.integration.ts --disposable-mysql84 "$collation"
+          done
+
+  single-campaign-mysql84:
+    name: Restricted single campaign / MySQL 8.4.7
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DATABASE_URL: mysql://ci:ci-password@127.0.0.1:3306/mailgun_ci
+    services:
+      database:
+        image: mysql:8.4.7
+        env:
+          MYSQL_DATABASE: mailgun_ci
+          MYSQL_USER: ci
+          MYSQL_PASSWORD: ci-password
+          MYSQL_ROOT_PASSWORD: ci-root-password
+        ports:
+          - '127.0.0.1:3306:3306'
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s --health-timeout=5s --health-retries=24
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - run: ./node_modules/.bin/prisma generate
+      - name: Authenticate fixture setup users and apply checked-in migrations
+        shell: bash
+        env:
+          DATABASE_CONTAINER: ${{ job.services.database.id }}
+        run: |
+          set -euo pipefail
+          # Bootstrapping users only. The restricted account does not exist yet:
+          # its first login must use the existing suite's independent RSA key.
+          ca=$(mktemp "$RUNNER_TEMP/mysql84-ca.XXXXXXXX")
+          trap 'rm -f -- "$ca"' EXIT
+          docker exec "$DATABASE_CONTAINER" cat /var/lib/mysql/ca.pem > "$ca"
+          client=(mysql --no-defaults --protocol=TCP --host=127.0.0.1 --port=3306
+            --ssl-mode=VERIFY_CA --ssl-ca="$ca" --skip-column-names --batch --database=mailgun_ci)
+          for user in root ci; do
+            if [[ $user == root ]]; then password=ci-root-password; else password=ci-password; fi
+            version=$(MYSQL_PWD="$password" "${client[@]}" --user="$user" --execute='SELECT VERSION()')
+            [[ $version == 8.4.7 ]]
+          done
+          ./node_modules/.bin/prisma migrate deploy
+      - name: Provision restricted fixture account
+        id: restricted
+        shell: bash
+        env:
+          RETENTION_SINGLE_CAMPAIGN_DB_CI: '1'
+        run: |
+          set -euo pipefail
+          RETENTION_CI_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$RETENTION_CI_PASSWORD"
+          printf 'password=%s\n' "$RETENTION_CI_PASSWORD" >> "$GITHUB_OUTPUT"
+          export RETENTION_CI_PASSWORD
+          CI_DB_ROOT_PASSWORD=ci-root-password node --experimental-strip-types tests/integration/provision-single-campaign-ci.mjs
+      - name: Prove preflight, apply, refusals and rollback with the exact grants
+        shell: bash
+        env:
+          RETENTION_SINGLE_CAMPAIGN_DB_CI: '1'
+          RETENTION_CI_PASSWORD: ${{ steps.restricted.outputs.password }}
+        run: |
+          set -euo pipefail
+          suite=tests/integration/retention-single-campaign-db.integration.ts
+          report=$(mktemp "$RUNNER_TEMP/single-campaign.XXXXXXXX")
+          trap 'rm -f -- "$report"' EXIT
+          node node_modules/vitest/vitest.mjs run --config vitest.single-campaign-db.config.ts "$suite" \
+            --reporter=default --reporter=json --outputFile.json="$report"
+          # Require every named case exactly once, including all three orderings.
+          jq -es --arg suite "$GITHUB_WORKSPACE/$suite" '
+            length == 1 and (.[0] | .success == true and (.testResults | length == 1) and
+              (.testResults[0] | .name == $suite and .status == "passed" and
+                (.assertionResults | length == 11 and all(.[]; .status == "passed") and
+                  (map(.title) | sort) == ([
+                    "preflight preserves all rows; apply commits and verifies only the selected campaign",
+                    "campaign-key race: runSingleCampaign commits",
+                    "campaign-key race: persistLargePlan commits",
+                    "campaign-key race: blocked Serializable small claim precedes the large part inserts",
+                    "SystemMails source collision refuses both preflight and apply",
+                    "NewsletterNotificationOrphan source collision refuses both preflight and apply",
+                    "file preflight checks actual proxy parity; a file cannot certify Ghost after commit",
+                    "notification committed during apply is refused for unapproved count; both campaigns remain intact",
+                    "notification committed during apply is refused for fresh created; both campaigns remain intact",
+                    "notification committed during apply is refused for fresh timestamp; both campaigns remain intact",
+                    "a divergent affected-row count after real child DML rolls back the transaction"
+                  ] | sort))))
+          ' "$report" >/dev/null
+      - name: Historical executor — require committed claim and rollback after child DELETE
+        if: ${{ !cancelled() && steps.restricted.outcome == 'success' }}
+        env:
+          RETENTION_HISTORICAL_DB_CI: '1'
+          RETENTION_HISTORICAL_DB_ENGINE: mysql84
+          RETENTION_CI_PASSWORD: ${{ steps.restricted.outputs.password }}
+        run: node scripts/test-retention-historical-db.mjs
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() && hashFiles('artifacts/retention-historical-db-report.json') != '' }}
+        with:
+          name: mysql84-retention-historical-db-report
+          path: artifacts/retention-historical-db-report.json
+          if-no-files-found: error

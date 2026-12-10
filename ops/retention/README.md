@@ -1,6 +1,6 @@
 # Rotina do N02 — proposta, não instalar por meio deste PR
 
-Não há migration ou integração com o bootstrap do proxy. O timer só tem efeito se instalado e habilitado separadamente. A política inicial é **simular**. Uma simulação não envia DELETE, não altera os bancos nem recebe mensagens SQS; grava manifesto/controles privados locais e envia o relatório agregado. `apply` precisa de autorização operacional separada.
+A rotina não executa migrations. A [migration do journal](journal-promotion.md) exige uma janela DBA separada, antes da promoção da aplicação: o startup executa `prisma migrate deploy`. O timer só tem efeito se instalado e habilitado separadamente. A política inicial é **simular**. Uma simulação não envia DELETE, não altera os bancos nem recebe mensagens SQS; grava manifesto/controles privados locais e envia o relatório agregado. `apply` precisa de autorização operacional separada.
 
 ## Pré-requisitos para uma futura liberação
 

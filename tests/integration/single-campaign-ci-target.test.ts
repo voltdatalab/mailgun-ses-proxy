@@ -10,6 +10,16 @@ test.each(['mysql', 'mariadb'])('permits only the fixed fixture in the %s job', 
 })
 
 test.each([
+    ['single-campaign-mysql84', 'mysql', '8.4.7'], ['mysql', 'mysql', '8.0.45'], ['mariadb', 'mariadb', '11.4.8-MariaDB'],
+])('%s binds both provisioner and test clients to its own server version', (job, engine, version) => {
+    const target = singleCampaignCiTarget({ ...env, GITHUB_JOB: job })
+    expect(target.engine).toBe(engine)
+    for (const candidate of ['8.0.45', '8.4.7', '8.4.70', '8.4.8', '11.4.8-MariaDB']) {
+        expect(target.versionPattern.test(candidate)).toBe(candidate === version)
+    }
+})
+
+test.each([
     { GITHUB_ACTIONS: undefined }, { RUNNER_ENVIRONMENT: 'self-hosted' }, { RETENTION_SINGLE_CAMPAIGN_DB_CI: undefined }, { GITHUB_JOB: 'quality' },
     { DATABASE_URL: 'not a URL' }, { DATABASE_URL: url.replace('127.0.0.1', 'other.invalid') }, { DATABASE_URL: url.replace('mailgun_ci', 'other') },
     { DATABASE_URL: url.replace('3306', '3307') }, { DATABASE_URL: url.replace('//ci:', '//root:') }, { DATABASE_URL: `${url}?socketPath=/not-allowed` },

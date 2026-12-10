@@ -78,7 +78,7 @@ describe('offline Ghost snapshot', () => {
         const expectedSnapshot = { recipients: f.recipients, totals: expected }
         for (const bytes of [JSON.stringify(f), JSON.stringify(f, null, 2) + '\r\n']) {
             await save(bytes)
-            expect(await read()).toEqual({ snapshot: expectedSnapshot, sha256: createHash('sha256').update(bytes).digest('hex') })
+            expect(await read()).toEqual({ snapshot: expectedSnapshot, readAtUtc: f.readAtUtc, sha256: createHash('sha256').update(bytes).digest('hex') })
         }
     })
 

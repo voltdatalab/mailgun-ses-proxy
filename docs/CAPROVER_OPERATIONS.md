@@ -128,6 +128,8 @@ Os logs operacionais de newsletter não devem conter endereços de destinatário
 
 O comando de inicialização definido no projeto executa `prisma migrate deploy` antes de iniciar o servidor. Portanto, migrações são aplicadas no startup e exigem que `DATABASE_URL` aponte para o banco correto antes do deploy. Não executar migrações manualmente por meio de contêineres ad hoc.
 
+**Exceção obrigatória — journal de retenção:** antes de qualquer promoção que contenha `20261209120000_add_newsletter_retention_large_journal`, concluir a [janela DBA isolada](../ops/retention/journal-promotion.md). O startup não é a primeira aplicação desse DDL.
+
 Antes de qualquer deploy que possa aplicar migrações, faça um backup privado do banco, protegido e recuperável, e valide previamente o procedimento de restauração no ambiente apropriado. Planeje migrações como alterações aditivas e retrocompatíveis durante a janela em que versões antiga e nova possam coexistir; mudanças destrutivas devem ser postergadas para uma etapa posterior controlada.
 
 ### Preflight da migração de índices de analytics Ghost
