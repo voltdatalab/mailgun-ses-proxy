@@ -114,27 +114,40 @@ test('exact gate reason skips before dispatch and cleans up',async t => {
     const f = fixture(t); f.deps.observe = () => ({ok:false,reasons:['recent_batches']})
     const s = await f.run('nightly'); assert.deepEqual(s.skips,{recent_batches:1}); assert.equal(f.calls.length,1); assert.ok(!existsSync(f.work))
 })
-test('typed pre-DML skip vs uncertain result: no stderr forwarding, retries, or automatic unpause',async t => {
-    for (const [failed,reason] of [[{status:1,stdout:'',stderr:json({state:'preflight_failed: Ghost parity'})},'ghost_parity'],
-        [{status:1,stdout:'',stderr:json({state:'campaign_budget_exceeded'})},'campaign_budget_exceeded'],
-        [{status:1,stdout:'',stderr:json({state:'campaign_reserved'})},'campaign_reserved'],
-        [{status:1,stdout:'',stderr:json({state:'reservation_write_failed'})},'reservation_write_failed'],
-        [{status:1,stdout:json({state:'campaign_reserved',diagnostic:{phase:'reservation',parent:0,elapsedMs:1,code:'UNKNOWN'}}),stderr:''},'campaign_reserved'],
-        [{status:1,stdout:json({state:'campaign_reserved',sql:'private diagnostic'}),stderr:''},'execution_failed'],
-        [{status:1,stdout:json({state:'campaign_reserved'}),stderr:'private diagnostic'},'execution_failed'],
-        [{status:1,stdout:'',stderr:json({state:'campaign_reserved',lockReleaseFailed:true})},'execution_failed'],
-        [{status:1,stdout:'',stderr:json({state:'campaign_reserved',diagnostic:{phase:'preflight',parent:0,elapsedMs:1,code:'UNKNOWN'}})},'execution_failed'], // not apply's claim
-        [{status:1,stdout:'',stderr:json({state:'campaign_reserved',diagnostic:{phase:'reservation',parent:0,elapsedMs:1,code:'1213'}})},'execution_failed'],
-        [{status:1,signal:'SIGTERM',stdout:'',stderr:json({state:'campaign_reserved'})},'execution_failed'],
-        [{status:1,stdout:json({state:'campaign_budget_exceeded'}),stderr:''},'execution_failed'],
-        [{status:1,stdout:'',stderr:json({state:'commit_unknown'})},'commit_unknown'],
-        [{status:1,stdout:'',stderr:`private diagnostic\n${json({state:'preflight_failed'})}`},'execution_failed'],
-        [{status:0,stdout:json({state:'committed_proxy_verified_ghost_pending',counts,ghostSnapshotSha256:'f'.repeat(64),ghostStateSha256:'e'.repeat(64)}),stderr:''},'invalid_receipt']]) {
-        const f = fixture(t); f.env.RETENTION_MODE = 'apply'; const spawn = f.deps.spawn; let executed = 0
-        f.deps.spawn = (exe,...args) => exe === process.execPath ? spawn(exe,...args) : (++executed,failed)
-        const s = await f.run('nightly'); assert.equal(executed,1); assert.doesNotMatch(JSON.stringify(s),/private diagnostic/)
-        if (['ghost_parity','campaign_budget_exceeded','campaign_reserved'].includes(reason)) { assert.equal(s.skips[reason],1); assert.ok(!existsSync(f.pause)) }
-        else { assert.equal(s.status,'halted'); assert.equal(s.reason,reason); assert.equal((await f.run('nightly')).status,'paused'); assert.equal(executed,1) }
+for (const mode of ['simulate','apply']) test(`only a clean, mode-matched child refusal can skip in ${mode}`,async t => {
+    const apply = mode === 'apply', phase = apply ? 'reservation' : 'preflight'
+    const proof = {phase,parent:0,elapsedMs:1,code:'UNKNOWN'}, preflight = {...proof,phase:'preflight'}
+    const reserved = json({state:'campaign_reserved',diagnostic:proof}), bare = json({state:'campaign_reserved'})
+    const readFailure = json({state:'reservation_read_failed',diagnostic:{...preflight,code:'ER_SOCKET_TIMEOUT'}})
+    const failed = (stderr, stdout = '', extra = {}) => ({status:1,stdout,stderr,...extra})
+    for (const [result,reason,skip] of [
+        [failed(json({state:'preflight_failed: Ghost parity',diagnostic:preflight})),'ghost_parity',true],
+        [failed(json({state:'campaign_budget_exceeded',diagnostic:preflight})),apply ? 'campaign_budget_exceeded' : 'execution_failed',apply],
+        [failed(json({state:'preflight_failed: Ghost parity'})),'execution_failed'],
+        [failed(json({state:'campaign_budget_exceeded'})),'execution_failed'],
+        [failed(bare),'execution_failed'], [failed('',bare),'execution_failed'], [failed('',reserved),'execution_failed'],
+        [failed(reserved,bare),'execution_failed'], [failed(readFailure,reserved),'execution_failed'], [failed(reserved,readFailure),'execution_failed'],
+        [failed(json({state:'campaign_reserved',diagnostic:{...proof,phase:apply ? 'preflight' : 'reservation'}})),'execution_failed'],
+        [failed(json({state:'campaign_reserved',diagnostic:{...proof,phase:'delete',parent:1}})),'execution_failed'],
+        [failed(json({state:'campaign_reserved',diagnostic:{...proof,parent:1}})),'execution_failed'],
+        [failed(json({state:'campaign_reserved',diagnostic:{...proof,code:'1213'}})),'execution_failed'],
+        [failed(json({state:'campaign_reserved',diagnostic:proof,lockReleaseFailed:true})),'execution_failed'],
+        [failed(reserved,'',{signal:'SIGTERM'}),'execution_failed'], [failed(reserved,'',{error:Error('private diagnostic')}),'execution_failed'],
+        [failed('private diagnostic\n'+reserved),'execution_failed'], [failed(reserved+reserved),'execution_failed'],
+        [failed(readFailure),'reservation_read_failed'], [failed(json({state:'reservation_write_failed'})),'reservation_write_failed'],
+        [failed(json({state:'commit_unknown'})),'commit_unknown'],
+        [failed('',json({state:'committed_proxy_verified_ghost_pending',counts,ghostSnapshotSha256:'f'.repeat(64),ghostStateSha256:'e'.repeat(64)}),{status:0}),'invalid_receipt'],
+    ]) {
+        const f = fixture(t,counts,[campaign,'c'.repeat(64)]); f.env.RETENTION_MODE = mode
+        const spawn = f.deps.spawn, children = []
+        f.deps.spawn = (exe,args,opts) => { if (exe === process.execPath) return spawn(exe,args,opts); children.push(args[2]); return result }
+        const s = await f.run('nightly'); assert.doesNotMatch(JSON.stringify(s),/private diagnostic/)
+        assert.deepEqual(children,skip ? [campaign,'c'.repeat(64)] : [campaign]); assert.deepEqual(s.receipts,[]); assert.equal(s.succeeded,0)
+        assert.equal(s.status,skip ? 'completed' : 'halted'); assert.equal(s.reason,skip ? null : reason); assert.deepEqual(s.skips,skip ? {[reason]:2} : {})
+        assert.deepEqual(s.diagnostic,reason === 'reservation_read_failed' ? {...preflight,code:'ER_SOCKET_TIMEOUT'} : undefined)
+        const mustPause = (apply && !skip) || reason === 'reservation_read_failed'
+        assert.equal(existsSync(f.pause),mustPause); assert.deepEqual(f.reports,[s]); assert.ok(!existsSync(f.work))
+        if (mustPause) { assert.equal((await f.run('nightly')).status,'paused'); assert.deepEqual(children,[campaign]) }
     }
 })
 for (const mode of ['simulate','apply']) test(`clean reservation in ${mode} skips only that campaign under RUNNING/BATCH`,async t => {

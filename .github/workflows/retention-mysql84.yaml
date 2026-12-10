@@ -125,13 +125,24 @@ jobs:
           trap 'rm -f -- "$report"' EXIT
           node node_modules/vitest/vitest.mjs run --config vitest.single-campaign-db.config.ts "$suite" \
             --reporter=default --reporter=json --outputFile.json="$report"
-          # Fail closed if either race ordering is absent or any selected test skipped.
+          # Require every named case exactly once, including all three orderings.
           jq -es --arg suite "$GITHUB_WORKSPACE/$suite" '
             length == 1 and (.[0] | .success == true and (.testResults | length == 1) and
               (.testResults[0] | .name == $suite and .status == "passed" and
-                (.assertionResults | length >= 10 and all(.[]; .status == "passed") and
-                  (map(.title) | index("campaign-key race: runSingleCampaign commits") != null and
-                    index("campaign-key race: persistLargePlan commits") != null))))
+                (.assertionResults | length == 11 and all(.[]; .status == "passed") and
+                  (map(.title) | sort) == ([
+                    "preflight preserves all rows; apply commits and verifies only the selected campaign",
+                    "campaign-key race: runSingleCampaign commits",
+                    "campaign-key race: persistLargePlan commits",
+                    "campaign-key race: blocked Serializable small claim precedes the large part inserts",
+                    "SystemMails source collision refuses both preflight and apply",
+                    "NewsletterNotificationOrphan source collision refuses both preflight and apply",
+                    "file preflight checks actual proxy parity; a file cannot certify Ghost after commit",
+                    "notification committed during apply is refused for unapproved count; both campaigns remain intact",
+                    "notification committed during apply is refused for fresh created; both campaigns remain intact",
+                    "notification committed during apply is refused for fresh timestamp; both campaigns remain intact",
+                    "a divergent affected-row count after real child DML rolls back the transaction"
+                  ] | sort))))
           ' "$report" >/dev/null
       - name: Historical executor — require committed claim and rollback after child DELETE
         if: ${{ !cancelled() && steps.restricted.outcome == 'success' }}

@@ -43,13 +43,14 @@ test('classification neither follows arbitrary data nor invokes getters; cyclic/
     assert.equal(accessed,false)
 })
 
-test('state and diagnostic are validated together at both boundaries; original state-only errors still work', () => {
+test('state and diagnostic are validated together at both boundaries; state-only halts survive but state-only skips do not', () => {
     for (const [state, phase, parent] of [['delete_failed','postcondition',1], ['delete_failed','requireAbsent',0],
         ['commit_unknown','commit',0], ['committed_readback_failed','readback',0], ['preflight_failed','preflight',0],
         ['campaign_budget_exceeded','preflight',0]]) {
         const record = {state, diagnostic:{phase, parent, elapsedMs:0, code:'UNKNOWN'}}
-        assert.deepEqual(campaignFailure(campaignErrorFrom(record)),record)
-        assert.deepEqual(campaignFailure(campaignErrorFrom({state})),{state})
+        assert.deepEqual(campaignFailure(campaignErrorFrom(record), 2, true),record)
+        if (phase === 'preflight') assert.equal(campaignErrorFrom({state}),null)
+        else assert.deepEqual(campaignFailure(campaignErrorFrom({state})),{state})
     }
     for (const diagnostic of [null, {}, {...shape('UNKNOWN'),parent:20_001}, {...shape('UNKNOWN'),parent:-1},
         {...shape('UNKNOWN'),parent:1.5}, {...shape('UNKNOWN'),elapsedMs:3_000_001}, {...shape('UNKNOWN'),elapsedMs:NaN},

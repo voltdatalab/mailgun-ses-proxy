@@ -191,16 +191,17 @@ export async function runBatch({ manifest, mode, limit = 10, pausePath, lockPath
                 applyInvoked ||= mode === 'apply'
                 raw = await execute(campaign, mode)
             } catch (error) {
-                const failure = campaignFailure(error, campaign.counts.batches), m = failure?.state, reason = preflightReasons.get(m)
+                const failure = campaignFailure(error, campaign.counts.batches, apply), m = failure?.state, reason = preflightReasons.get(m)
                 if (reason) { addSkip(summary, reason, 1); continue }
                 // Single-campaign refusal, not a receipt: no deletes, post-read or
-                // successful counts. If present, the phase must match this invocation.
-                if (m === 'campaign_reserved' && (!failure.diagnostic || failure.diagnostic.phase === (apply ? 'reservation' : 'preflight'))) {
+                // successful counts. campaignFailure requires a mode-matched diagnostic.
+                if (m === 'campaign_reserved') {
                     addSkip(summary, m, 1); continue
                 }
-                halt(['reservation_write_failed', 'commit_unknown', 'delete_failed', 'committed_readback_failed'].includes(m) ? m : 'execution_failed')
+                halt(['reservation_read_failed', 'reservation_write_failed', 'commit_unknown', 'delete_failed', 'committed_readback_failed'].includes(m) ? m : 'execution_failed')
                 if (failure?.diagnostic) summary.diagnostic = failure.diagnostic // private journal; topic uses a separate projection
-                if (mode === 'apply') pauseFurtherApplies()
+                // Even simulation cannot establish ownership when the journal is unreadable.
+                if (apply || m === 'reservation_read_failed') pauseFurtherApplies()
                 return
             }
             let receipt

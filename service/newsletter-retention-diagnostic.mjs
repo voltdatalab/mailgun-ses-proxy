@@ -1,9 +1,12 @@
 // Only these campaign states can cross the child-process error boundary. In
 // particular, a pre-DML skip may never carry a post-DML diagnostic.
+const preflightStates = ['preflight_failed', 'preflight_failed: Ghost parity', 'preflight_failed: database identity or schema',
+    'preflight_failed: scope, count, age or correlation', 'campaign_budget_exceeded']
+const skipStates = new Set([...preflightStates, 'campaign_reserved'])
+export const isCampaignRefusal = state => skipStates.has(state)
 const statePhases = new Map([
-    ...['preflight_failed', 'preflight_failed: Ghost parity', 'preflight_failed: database identity or schema',
-        'preflight_failed: scope, count, age or correlation', 'campaign_budget_exceeded'].map(s => [s, ['preflight']]),
-    ['campaign_reserved', ['preflight', 'reservation']], ['reservation_write_failed', ['preflight', 'reservation']],
+    ...preflightStates.map(s => [s, ['preflight']]),
+    ['campaign_reserved', ['preflight', 'reservation']], ['reservation_read_failed', ['preflight']], ['reservation_write_failed', ['reservation']],
     ['delete_failed', ['delete', 'postcondition', 'requireAbsent']], ['commit_unknown', ['commit']],
     ['committed_readback_failed', ['readback']],
 ])
@@ -20,7 +23,7 @@ const codes = new Map([
     [45026, 'ER_SOCKET_TIMEOUT'], ['45026', 'ER_SOCKET_TIMEOUT'], ['ER_SOCKET_TIMEOUT', 'ER_SOCKET_TIMEOUT'],
 ])
 const wireCodes = new Set([...codes.values(), 'UNKNOWN'])
-// A reservation refusal can authorize continuing the batch. Do not project away a
+// A pre-DML refusal can authorize continuing the batch. Do not project away a
 // secondary failure (e.g. lockReleaseFailed, a cause, or partial-commit counts).
 const refusalKeys = new Set([...Reflect.ownKeys(new Error('')), 'diagnostic'])
 export function campaignDriverCode(caught) {
@@ -61,14 +64,13 @@ export function diagnosticError(state, phase, parent, elapsedMs, caught) {
     return diagnostic ? Object.assign(new Error(state), {diagnostic}) : new Error('execution_failed')
 }
 
-// Parse both the new envelope and the original exact {state} spelling. Any
-// malformed extension is an uncertain execution, never a pre-DML skip.
+// A state alone can retain a historical halt, but cannot prove a skip.
 export function campaignErrorFrom(record, parentLimit = maxParents) {
     try {
         if (!object(record)) return null
         const state = own(record, 'state')
         if (!statePhases.has(state)) return null
-        if (exact(record, ['state'])) return new Error(state)
+        if (exact(record, ['state'])) return skipStates.has(state) ? null : new Error(state)
         if (!exact(record, ['state', 'diagnostic'])) return null
         const diagnostic = projectDiagnostic(state, own(record, 'diagnostic'), parentLimit)
         return diagnostic ? Object.assign(new Error(state), {diagnostic}) : null
@@ -77,15 +79,20 @@ export function campaignErrorFrom(record, parentLimit = maxParents) {
 
 // Safely rebuild what the CLI may serialize and the batch may retain, even if
 // a callback throws a non-driver object with extra fields or accessors.
-export function campaignFailure(error, parentLimit = maxParents) {
+/** @param {unknown} error @param {number} [parentLimit] @param {boolean} [apply] Required to authorize a skip. */
+export function campaignFailure(error, parentLimit = maxParents, apply) {
     try {
         if (!(error instanceof Error)) return null
         const state = own(error, 'message')
         if (!statePhases.has(state)) return null
-        if (state === 'campaign_reserved' && (Object.getPrototypeOf(error) !== Error.prototype ||
+        const refusal = skipStates.has(state)
+        if (refusal && (Object.getPrototypeOf(error) !== Error.prototype || !Object.hasOwn(error, 'diagnostic') ||
             !Reflect.ownKeys(error).every(key => refusalKeys.has(key)))) return null
         if (!('diagnostic' in error)) return {state}
         const diagnostic = projectDiagnostic(state, own(error, 'diagnostic'), parentLimit)
-        return diagnostic ? {state, diagnostic} : null
+        if (!diagnostic) return null
+        if (refusal && (typeof apply !== 'boolean' || (state === 'campaign_budget_exceeded' && !apply) ||
+            diagnostic.phase !== (state === 'campaign_reserved' && apply ? 'reservation' : 'preflight'))) return null
+        return {state, diagnostic}
     } catch { return null }
 }

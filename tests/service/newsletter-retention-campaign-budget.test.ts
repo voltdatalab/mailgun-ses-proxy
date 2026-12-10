@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { runBatch } from '../../scripts/retention-batch.mjs'
 import { expect, test, vi } from 'vitest'
 import type { PrismaClient } from '../../lib/generated/index.js'
 import { runSingleCampaign } from '../../service/newsletter-retention-single-campaign'
+import { campaignErrorFrom, campaignFailure } from '../../service/newsletter-retention-diagnostic.mjs'
 import { campaignFits, writerTimeoutMs } from '../../service/newsletter-retention-campaign-budget.mjs'
 
 const counts = { batches: 4, messages: 2762, errors: 0, notifications: 7034 }
@@ -28,7 +33,7 @@ function predicate(where: Where): (row: Row) => boolean {
 type Table = 'newsletterBatch' | 'newsletterMessages' | 'newsletterErrors' | 'newsletterNotifications' | 'systemMails' | 'newsletterNotificationOrphan'
 type State = Record<Table, Row[]>
 type Options = {
-    claimFailure?: unknown; small?: boolean; perDeleteMs?: number; legacy?: boolean; wrongCount?: boolean
+    claimFailure?: unknown; reservationRows?: unknown; small?: boolean; perDeleteMs?: number; legacy?: boolean; wrongCount?: boolean
     beforeProof?: (draft: State, reader: boolean) => void; afterCommit?: () => void; atGhost?: () => void
 }
 // Publish only a resolved writer callback. Virtual DML cost is not a MySQL measurement.
@@ -91,7 +96,7 @@ function fixture(opts: Options = {}) {
             }
             if (sql.includes('SELECT ordinal FROM NewsletterRetentionLargeJournal')) {
                 if (opts.claimFailure) throw opts.claimFailure
-                return reserved ? [{ordinal:0}] : []
+                return 'reservationRows' in opts ? opts.reservationRows : reserved ? [{ordinal:0}] : []
             }
             if (sql.includes('SELECT batchId')) return [{batchId: 'campaign'}]
             throw new Error('unsupported fixture query')
@@ -116,18 +121,76 @@ test.each([
     [{code:'P2010',meta:{code:'23000'}}, 'reservation_write_failed'],
     [{errno:1452,sqlState:'23000'}, 'reservation_write_failed'],
     [{code:'P2002'}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{}}, 'reservation_write_failed'],
+    [{cause:{errno:1062}}, 'reservation_write_failed'],
     [{code:'P2010',meta:{message:'Duplicate entry, errno 1062'}}, 'reservation_write_failed'],
     [{errno:1213}, 'reservation_write_failed'],
+    [{errno:1062,code:'P2010',meta:{code:'1062',driverAdapterError:{cause:{originalCode:1062}}}}, 'campaign_reserved'],
+    [{errno:1062,code:'P2010',meta:{code:'1213'}}, 'reservation_write_failed'],
+    [{errno:1213,code:'P2010',meta:{driverAdapterError:{cause:{originalCode:'1062'}}}}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{code:'1062',driverAdapterError:{cause:{originalCode:'1213'}}}}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{code:'1062',driverAdapterError:{cause:{originalCode:undefined}}}}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{code:'1062',driverAdapterError:null}}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{code:' 1062'}}, 'reservation_write_failed'],
+    [{errno:1062,code:'P2010',meta:Object.defineProperty({}, 'code', {get: () => '1062'})}, 'reservation_write_failed'],
 ] as const)('reports only an exact header duplicate as reserved: %#', async (driver, state) => {
     const f = fixture({small:true, claimFailure:Object.assign(Error('private SQL'), driver)}), before = structuredClone(f.rows())
     await expect(f.run()).rejects.toMatchObject({message:state,diagnostic:{phase:'reservation',parent:0}})
     expect(f.claimed()).toBe(false); expect(f.rows()).toEqual(before); expect(f.mutations()).toBe(0); expect(f.calls).toHaveLength(1)
 })
 
-test('an unreadable reservation in simulate is a hard failure, not a scope skip', async () => {
-    const f = fixture({small:true, claimFailure:new Error('private driver error')})
-    await expect(f.run(undefined,false)).rejects.toMatchObject({message:'reservation_write_failed'})
-    expect(f.mutations()).toBe(0)
+test.each([
+    [{claimFailure:Object.assign(new Error('private driver error'), {errno:1213})}, '1213'],
+    [{claimFailure:{errno:1062}}, 'UNKNOWN'], // a SELECT error is never a duplicate header INSERT
+    [{reservationRows:null}, 'UNKNOWN'], [{reservationRows:[{}]}, 'UNKNOWN'], [{reservationRows:[{ordinal:1}]}, 'UNKNOWN'],
+] as const)('an unreadable reservation in simulate is a preflight read failure: %#', async (opts, code) => {
+    const atGhost = vi.fn(), f = fixture({small:true, atGhost, ...opts})
+    const error = await f.run(undefined,false).catch((e: unknown) => e)
+    const diagnostic = {phase:'preflight',parent:0,elapsedMs:expect.any(Number),code}
+    expect(error).toMatchObject({message:'reservation_read_failed',diagnostic})
+    const wire = campaignFailure(error, 2, false)
+    expect(wire).toEqual({state:'reservation_read_failed',diagnostic})
+    expect(campaignErrorFrom(wire)).toMatchObject({message:'reservation_read_failed',diagnostic})
+    expect(atGhost).not.toHaveBeenCalled(); expect(f.mutations()).toBe(0); expect(f.claimed()).toBe(false); expect(f.calls).toHaveLength(1)
+})
+
+test.each([['reservation_read_failed','reservation'], ['reservation_write_failed','preflight']])('rejects a %s diagnostic from %s', (state, phase) => {
+    const diagnostic = {phase,parent:0,elapsedMs:0,code:'UNKNOWN'}
+    expect(campaignErrorFrom({state,diagnostic})).toBeNull()
+    expect(campaignFailure(Object.assign(new Error(state), {diagnostic}), 2, false)).toBeNull()
+})
+
+// Carry real executor refusals through both projections and the batch stop/skip decision.
+// A journal SELECT runs only in simulation; an apply controller receiving its read
+// failure must still preserve the halt and latch, never reinterpret it as a claim.
+test.each(['simulate','apply'])('controller %s distinguishes a proven reservation from a failed journal read', async mode => {
+    const apply = mode === 'apply', dir = mkdtempSync(join(tmpdir(), 'campaign-controller-'))
+    const pausePath = join(dir,'pause'), lockPath = join(dir,'lock')
+    const first = {campaignSha256:scope.campaignSha256,counts:{batches:2,messages:2,errors:1,notifications:2},ghost:{recipients:2,delivered:2,failed:0,opened:2}}
+    const later = {...first,campaignSha256:'f'.repeat(64)}, manifest = {campaigns:[first,later],skips:[]}
+    try {
+        for (const unreadable of [false,true]) {
+            const f = fixture({small:true,claimFailure:unreadable ? Object.assign(Error('private journal failure'),{errno:1205}) : undefined})
+            if (!unreadable) f.simulateCompetingSeal()
+            const gate = vi.fn(async () => true), execute = vi.fn(async (c: typeof first) => {
+                if (c.campaignSha256 !== first.campaignSha256) return {state:apply ? 'committed_proxy_verified_ghost_pending' : 'preflight_ok',
+                    counts:c.counts,ghostStateSha256:'a'.repeat(64),ghostSnapshotSha256:'b'.repeat(64)}
+                const childApply = apply && !unreadable
+                try { await f.run(undefined,childApply) } catch (error) {
+                    const wire = JSON.stringify(campaignFailure(error,first.counts.batches,childApply))
+                    throw campaignErrorFrom(JSON.parse(wire),first.counts.batches)
+                }
+                throw Error('expected executor refusal')
+            })
+            const s = await runBatch({manifest,mode,limit:2,pausePath,lockPath,gate,execute,postVerify:async () => true,report:async () => {}})
+            if (unreadable) {
+                expect(s).toMatchObject({status:'halted',reason:'reservation_read_failed',attempted:1,succeeded:0,skipped:0,receipts:[],
+                    diagnostic:{phase:'preflight',parent:0,code:'1205'},stoppedCampaignSha256:first.campaignSha256})
+            } else expect(s).toMatchObject({status:'completed',attempted:2,succeeded:1,skipped:1,skips:{campaign_reserved:1},receipts:[{campaignSha256:later.campaignSha256}]})
+            expect(execute).toHaveBeenCalledTimes(unreadable ? 1 : 2); expect(f.mutations()).toBe(0); expect(f.calls).toHaveLength(1)
+            expect(existsSync(pausePath)).toBe(apply && unreadable)
+        }
+    } finally { rmSync(dir,{recursive:true,force:true}) }
 })
 
 test('budget admits only the bounded apply and keeps the small floor and large cap', () => {

@@ -38,24 +38,51 @@ function largeFixture(databaseName: string, serverUuid: string) {
     return { rows, scope, plan: sealPlan(scope, rows) }
 }
 
-// In RR, both locking reads of the *missing* unique key can hold its gap.
-// Neither INSERT starts until both sessions have acquired that lock. MySQL,
-// not JS scheduling, arbitrates the inserts. Never accept a generic rejection.
+// Only these two transactions touch the journal during this race. Poll from
+// the uncommitted winner; the existing data_locks grant is sufficient. Match
+// the competing physical thread and unique index, not just any waiting lock.
+async function waitForHeaderInsert(tx: Prisma.TransactionClient, contender: bigint) {
+    const deadline = performance.now() + 10_000
+    while (performance.now() < deadline) {
+        const [{ n }] = await tx.$queryRaw<{ n: bigint }[]>`SELECT /*+ MAX_EXECUTION_TIME(1000) */ COUNT(*) AS n
+            FROM performance_schema.data_locks WHERE ENGINE = 'INNODB' AND THREAD_ID = ${contender}
+              AND OBJECT_SCHEMA = DATABASE() AND OBJECT_NAME = 'NewsletterRetentionLargeJournal'
+              AND INDEX_NAME = 'uq_retention_large_campaign' AND LOCK_TYPE = 'RECORD' AND LOCK_STATUS = 'WAITING'`
+        if (Number(n) > 0) return
+        await sleep(25)
+    }
+    assert.fail('competing header INSERT did not wait on the unique campaign key')
+}
+
 async function sealRace(clients: [PrismaClient, PrismaClient], siteId: string, batchId: string, plans: [SealedPlan, SealedPlan], lockGap: boolean) {
-    const gate = Promise.withResolvers<void>(), sessions = new Set<bigint>(), ownProbeAtError: number[] = []
+    const gate = Promise.withResolvers<void>(), partsWritten = Promise.withResolvers<boolean>()
+    const sessions = new Map<number, bigint>(), ownProbeAtError: number[] = []
     const attempts = await Promise.allSettled(clients.map((client, index) => {
         const db: JournalDatabase = { $transaction: (work, options) => client.$transaction(async tx => {
-            const [{ id }] = await tx.$queryRaw<{ id: bigint }[]>`SELECT CONNECTION_ID() AS id`
+            const [{ id }] = await tx.$queryRaw<{ id: bigint }[]>`SELECT PS_CURRENT_THREAD_ID() AS id`
             const attempt = plans[index].planSha256
             assert.equal(await tx.$executeRaw`INSERT INTO FixtureSealProbe (id) VALUES (${attempt})`, 1)
             if (lockGap) assert.deepEqual(await tx.$queryRaw`SELECT ordinal FROM NewsletterRetentionLargeJournal FORCE INDEX (uq_retention_large_campaign)
                 WHERE siteId = ${siteId} AND batchId = ${batchId} FOR UPDATE`, [])
-            assert(!sessions.has(id)); sessions.add(id)
+            sessions.set(index, id)
             if (sessions.size === 2) gate.resolve()
             await gate.promise
             assert.equal(sessions.size, 2, 'both transactions must reach the barrier')
-            try { return await work(tx) }
-            catch (error) {
+            const contender = sessions.get(1)!
+            assert.notEqual(sessions.get(0), contender, 'separate physical connections required')
+            // Gap races: neither real header INSERT can pass the other RR
+            // transaction's missing-key lock until InnoDB chooses a victim.
+            // Full race: withhold the contender until ALL winner writes and
+            // seal readback finish, so no winner part INSERT can form a cycle.
+            if (!lockGap && index === 1) assert(await partsWritten.promise, 'winner did not finish its seal')
+            try {
+                const result = await work(tx)
+                if (!lockGap && index === 0) {
+                    partsWritten.resolve(true)
+                    await waitForHeaderInsert(tx, contender) // before returning to Prisma for COMMIT
+                }
+                return result
+            } catch (error) {
                 // Before Prisma gets the rejection and issues its own ROLLBACK:
                 // 1213 must have undone earlier DML; 1062 undoes only the INSERT.
                 // Read-only observation, never resume work on the victim transaction.
@@ -65,14 +92,17 @@ async function sealRace(clients: [PrismaClient, PrismaClient], siteId: string, b
             }
         }, options) }
         // If setup fails, unblock the peer and fail the oracle, not the CI timeout.
-        return persistLargePlan(db, plans[index]).finally(gate.resolve)
+        return persistLargePlan(db, plans[index]).finally(() => { gate.resolve(); partsWritten.resolve(false) })
     }))
     assert.deepEqual(attempts.map(x => x.status).sort(), ['fulfilled', 'rejected'])
     const winner = attempts.findIndex(x => x.status === 'fulfilled'), plan = plans[winner]
     const loser = attempts[1 - winner]; assert(loser.status === 'rejected')
-    assert(isLargeReservationConflict(loser.reason) || loser.reason instanceof JournalHeaderDeadlock,
-        'loser must report header duplicate or confirmed deadlock, never a generic failure or ambiguous commit')
-    assert.equal(ownProbeAtError[1 - winner], loser.reason instanceof JournalHeaderDeadlock ? 0 : 1,
+    if (lockGap) assert(loser.reason instanceof JournalHeaderDeadlock, 'missing-key race requires a header 1213')
+    else {
+        assert.equal(winner, 0, 'full-size holder must win')
+        assert(isLargeReservationConflict(loser.reason), 'waiting header requires a 1062')
+    }
+    assert.equal(ownProbeAtError[1 - winner], lockGap ? 0 : 1,
         'the reported loser outcome must match actual server rollback scope')
     const reader = clients[1 - winner] // independent of the winner's physical connection
     assert.deepEqual(await reader.$queryRaw`SELECT id FROM FixtureSealProbe WHERE id IN (${plans[0].planSha256}, ${plans[1].planSha256})`,
@@ -82,30 +112,27 @@ async function sealRace(clients: [PrismaClient, PrismaClient], siteId: string, b
     assert.deepEqual(await readLargeJournal(reader, plan.planSha256), { plan, receipts: [], nextOrdinal: 1,
         state: 'open', stateVersion: 0, finalEvidence: null })
     assert.equal(await readLargeJournal(reader, plans[1 - winner].planSha256), null)
-    return { plan, errno: loser.reason instanceof JournalHeaderDeadlock ? 1213 as const : 1062 as const }
+    return plan
 }
 
 async function exercise(writer: PrismaClient, observer: PrismaClient, databaseName: string, uuid: string,
     dir: string, makeClient: (path?: string) => PrismaClient) {
     const { rows, scope, plan: first } = largeFixture(databaseName, uuid)
     await writer.$executeRaw`CREATE TABLE FixtureSealProbe (id CHAR(64) PRIMARY KEY) ENGINE=InnoDB`
-    // Eight gap-lock races per collation, then the original full-size race
-    // without an artificial journal lock. Keep its winner for the part tests.
-    const losers = {1062:0, 1213:0}
+    // Each induced race must independently prove a header 1213 and rollback
+    // before the full-size duplicate race can run. No retries or skips.
     for (let n = 1; n <= 8; n++) {
         const batchId = `seal-race-${n}`, parent = { ...rows.B[0], id: `${batchId}-p`, batchId }
         const child = { ...rows.M[0], id: `${batchId}-m`, messageId: `${batchId}-ses`, newsletterBatchId: parent.id }
         const small = { B: [parent], M: [child], E: [], N: [] }
         const raceScope = { ...scope, batchId, campaignSha256: hash(batchId), expected: { B: 1, M: 1, E: 0, N: 0 } }
-        const { errno } = await sealRace([writer, observer], scope.siteId, batchId, [sealPlan(raceScope, small),
+        await sealRace([writer, observer], scope.siteId, batchId, [sealPlan(raceScope, small),
             sealPlan({ ...raceScope, manifestSha256: hash('other fixture manifest') }, small)], true)
-        losers[errno]++
     }
+    console.log('PASS: 8/8 gap-lock seals: header 1213, victim probe rolled back, one complete winner each')
     const other = sealPlan({ ...scope, manifestSha256: hash('other fixture manifest') }, rows)
-    const { plan, errno } = await sealRace([writer, observer], scope.siteId, scope.batchId, [first, other], false)
-    losers[errno]++
-    assert.equal(losers[1062] + losers[1213], 9)
-    console.log(`PASS: 8 gap-lock seal races and 1 full-size seal race, one complete winner each; losers: 1062=${losers[1062]} 1213=${losers[1213]}`)
+    const plan = await sealRace([writer, observer], scope.siteId, scope.batchId, [first, other], false)
+    console.log(`PASS: full-size seal: ${plan.parts.length} parts before observed header wait, header 1062, loser probe intact before rollback, one complete winner`)
     const read = () => readLargeJournal(observer, plan.planSha256)
     const initial = await read(); assert(initial)
     await assert.rejects(writer.$executeRaw`UPDATE NewsletterRetentionLargeJournal SET affectedRows = 1

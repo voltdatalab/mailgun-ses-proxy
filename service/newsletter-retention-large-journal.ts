@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { insertCampaignHeader, reservationFailure } from './newsletter-retention-campaign-claim.js'
+import { insertCampaignHeader, headerFailure } from './newsletter-retention-campaign-claim.js'
 import { proveLargeCampaignAbsent, type AbsenceTx } from './newsletter-retention-large-absence.js'
 import { readGhostSnapshotFile } from './newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from './newsletter-retention-ghost-state.mjs'
@@ -204,40 +204,18 @@ async function writeOnce<Tx extends JournalTx, T>(db: JournalDatabase<Tx>, sha: 
     }
 }
 
-// The shared claim API intentionally discards driver objects. Observe only its
-// raw header statement, before sanitization: diagnostic codes from arbitrary
-// nested causes (or P2034/SQLSTATE alone) are not server rollback evidence.
-function headerErrno(error: unknown) {
-    const own = (e: unknown, key: string): unknown => e && typeof e === 'object' ? Object.getOwnPropertyDescriptor(e, key)?.value : undefined
-    try {
-        const candidates = [own(error, 'errno')]
-        if (own(error, 'code') === 'P2010') {
-            const meta = own(error, 'meta')
-            candidates.push(own(meta, 'code'), own(own(own(meta, 'driverAdapterError'), 'cause'), 'originalCode'))
-        }
-        const supplied = candidates.filter(v => v !== undefined)
-        // Conflicting fields are not evidence of either a duplicate or a victim.
-        if (supplied.length) return ([1062, 1213] as const).find(n => supplied.every(v => v === n || v === String(n)))
-    } catch { /* malformed or revoked proxy */ }
-}
-
 /** Insert-only. Duplicate plan/campaign is a conflict, not an upsert. All
  * rows and the exact seal must read back before this one transaction commits. */
 export async function persistLargePlan(db: JournalDatabase, input: SealedPlan): Promise<void> {
     const plan = pin(input), { planSha256: sha, headerJson } = plan, { siteId, batchId } = binding(plan)
     await writeOnce(db, sha, 0, async tx => {
         await verifyInstance(tx, plan)
-        check(!('$connect' in tx), 'write failed') // do not hide the claim's root-client guard
-        let errno: ReturnType<typeof headerErrno>
         try {
-            await insertCampaignHeader({ $executeRaw: async (sql, ...values) => {
-                try { return await tx.$executeRaw(sql, ...values) }
-                catch (error) { errno = headerErrno(error); throw error }
-            } }, sha, siteId, batchId, headerJson, 'open')
+            await insertCampaignHeader(tx, sha, siteId, batchId, headerJson, 'open')
         } catch (error) {
-            const claim = reservationFailure(error)
-            if (errno === 1213 && claim === 'reservation_write_failed') throw refusal('header deadlock')
-            throw refusal(errno === 1062 && claim === 'campaign_reserved' ? 'campaign_reserved' : 'write failed')
+            const claim = headerFailure(error)
+            if (claim === 'header_deadlock') throw refusal('header deadlock')
+            throw refusal(claim === 'campaign_reserved' ? 'campaign_reserved' : 'write failed')
         }
         for (const p of plan.parts) {
             check(await tx.$executeRaw`INSERT INTO NewsletterRetentionLargeJournal

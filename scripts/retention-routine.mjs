@@ -156,12 +156,7 @@ function campaignCallbacks({env, config, sql, pool, work, spawn, observe}) {
                         const err = campaignErrorFrom(line(result.stderr), c.counts.batches)
                         if (err) throw err
                     }
-                    // The legacy stdout channel only permits exact reservation refusals,
-                    // never mixed with stderr or a success receipt.
-                    if (!result.error && !result.signal && result.status === 1 && result.stderr === '') {
-                        const err = campaignErrorFrom(line(result.stdout), c.counts.batches)
-                        if (err?.message === 'campaign_reserved' || err?.message === 'reservation_write_failed') throw err
-                    }
+                    // stdout is receipt-only; even a well-formed refusal there is ambiguous.
                     throw new Error('execution_failed')
                 }
                 const receipt = line(result.stdout)

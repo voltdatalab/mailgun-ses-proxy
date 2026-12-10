@@ -5,7 +5,7 @@ import { runSingleCampaign, type GhostSnapshot } from '../service/newsletter-ret
 import { readGhostSnapshotFile } from '../service/newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from '../service/newsletter-retention-ghost-state.mjs'
 import { socketTimeoutMs } from '../service/newsletter-retention-campaign-budget.mjs'
-import { campaignFailure } from '../service/newsletter-retention-diagnostic.mjs'
+import { campaignFailure, isCampaignRefusal } from '../service/newsletter-retention-diagnostic.mjs'
 
 // Standalone process. Never import the application/bootstrap, dotenv, SQS or migrations.
 function requireValue(name: string) {
@@ -67,23 +67,26 @@ async function main() {
     }
     const client = () => new PrismaClient({ adapter:new PrismaMariaDb(p) })
     const proxy = client(), readback = client()
-    let failed = false, reserved = false
+    let keepPrimaryHalt = false
     try {
         const receipt = await runSingleCampaign({proxy, readback, readGhost, scope:{siteId,campaignSha256,databaseName,serverUuid,expected:{batches,messages,errors,notifications}},apply, ghostSource: file ? 'snapshot-file' : undefined})
         console.log(JSON.stringify({...receipt, ...evidence}))
     } catch (err) {
-        failed = true
-        reserved = campaignFailure(err)?.state === 'campaign_reserved'
-        throw err
+        const failure = campaignFailure(err, batches, apply)
+        if (!failure) throw new Error('execution_failed')
+        keepPrimaryHalt = !isCampaignRefusal(failure.state)
+        return failure
     }
     finally {
         // A broken socket may fail teardown too. Preserve the executor's
         // primary halt; do not emit a skippable refusal after failed teardown.
         const closed = await Promise.allSettled([proxy, readback].map(async c => c.$disconnect()))
-        if ((!failed || reserved) && closed.some(c => c.status === 'rejected')) throw new Error('execution_failed')
+        if (!keepPrimaryHalt && closed.some(c => c.status === 'rejected')) throw new Error('execution_failed')
     }
 }
-void main().catch((err: unknown) => {
+void main().then(failure => {
+    if (failure) { console.error(JSON.stringify(failure)); process.exitCode = 1 }
+}).catch((err: unknown) => {
     // Do not print driver errors (can contain connection strings, queries or recipients).
     const configErrors = ['missing configuration','invalid connection configuration','invalid counts','usage','database pin mismatch']
     let state = 'execution_failed'
@@ -91,5 +94,5 @@ void main().catch((err: unknown) => {
         const message = err instanceof Error && Object.getOwnPropertyDescriptor(err, 'message')?.value
         if (configErrors.includes(message)) state = message
     } catch { /* malformed exception */ }
-    console.error(JSON.stringify(campaignFailure(err) ?? {state})); process.exitCode = 1
+    console.error(JSON.stringify({state})); process.exitCode = 1
 })

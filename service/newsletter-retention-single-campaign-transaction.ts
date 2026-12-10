@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { Prisma, PrismaClient } from '../lib/generated/index.js'
 import { campaignFits, writerTimeoutMs } from './newsletter-retention-campaign-budget.mjs'
-import { assertCampaignUnclaimed, claimSmallCampaign, reservationFailure, verifySmallCampaignClaim } from './newsletter-retention-campaign-claim.js'
+import { isCampaignReserved, claimSmallCampaign, reservationFailure, verifySmallCampaignClaim } from './newsletter-retention-campaign-claim.js'
 import { diagnosticError } from './newsletter-retention-diagnostic.mjs'
 
 export type GhostSnapshot = {
@@ -206,9 +206,11 @@ export async function runCheckedSingleCampaign(input: SingleCampaignInput, delet
             const data = await selectCampaign(tx, scope, cutoff)
             const { siteId, batchId } = data.parents[0]
             if (!apply) {
-                failure = 'reservation_write_failed' // an unreadable journal never proves a safe skip
-                try { await assertCampaignUnclaimed(tx, siteId, batchId) }
-                catch (error) { failure = reservationFailure(error) ?? failure; throw error }
+                failure = 'reservation_read_failed' // an unreadable journal never proves a safe skip
+                if (await isCampaignReserved(tx, siteId, batchId)) {
+                    failure = 'campaign_reserved'
+                    throw new Error(failure)
+                }
             }
 
             failure = 'preflight_failed: Ghost parity'
