@@ -93,7 +93,8 @@ export interface NotificationEvent {
     isTransactionalEmailEvent: boolean
     messageId: string
     timestamp: Date
-    raw: any
+    compactNewsletterRaw: string
+    raw: string
 }
 
 function normalizeEventTimestamp(value: string | Date | undefined, fallback = new Date()) {
@@ -104,15 +105,44 @@ function normalizeEventTimestamp(value: string | Date | undefined, fallback = ne
     return Number.isNaN(parsed.getTime()) ? fallback : parsed
 }
 
-export function parseNotificationEvent(messageId: string, inputEvent: string): NotificationEvent {
-    let parsed = JSON.parse(inputEvent)
+function parseSESBody(raw: string) {
+    const body = JSON.parse(raw)
+    const sns = body.Type === "Notification"
+    return { sns, event: sns ? JSON.parse(body.Message) : body }
+}
 
-    // Handle SNS wrapped notifications
-    if (parsed.Type === "Notification") {
-        parsed = JSON.parse(parsed.Message)
+// Keep SES category tokens, not arbitrary diagnostics. Omit malformed values
+// individually rather than truncating a value into a different category.
+function bounceCategory(value: unknown) {
+    return typeof value === "string" && value.length > 0 && value.length <= 64 &&
+        !/[^A-Za-z0-9_-]/.test(value) ? value : undefined
+}
+
+function compactNewsletterBody({ sns, event }: ReturnType<typeof parseSESBody>) {
+    if (event.eventType !== "Bounce") return "{}"
+    const bounceType = bounceCategory(event.bounce?.bounceType)
+    const bounceSubType = bounceCategory(event.bounce?.bounceSubType)
+    const bounce = bounceType || bounceSubType ? { bounceType, bounceSubType } : undefined
+    const message = JSON.stringify({ eventType: "Bounce", bounce })
+    // Preserve the wire shape: even the pre-compaction reader can distinguish
+    // a direct Bounce from an SNS envelope by inspecting the top level alone.
+    return sns ? JSON.stringify({ Type: "Notification", Message: message }) : message
+}
+
+export function compactNewsletterOrphanRaw(raw: string) {
+    const body = parseSESBody(raw)
+    // Older compact non-bounces are {}. Don't turn an unrecognizable ledger
+    // payload into a non-bounce and mark the only evidence reconciled.
+    if (!body.event || typeof body.event !== "object" || Array.isArray(body.event) ||
+        (typeof body.event.eventType !== "string" && (body.sns || Object.keys(body.event).length !== 0))) {
+        throw new Error("Unrecognized newsletter orphan event")
     }
+    return compactNewsletterBody(body)
+}
 
-    const event = parsed as {
+export function parseNotificationEvent(messageId: string, inputEvent: string): NotificationEvent {
+    const body = parseSESBody(inputEvent)
+    const event = body.event as {
         eventType: keyof typeof awsToMailgunType
         mail: {
             messageId: string,
@@ -135,6 +165,7 @@ export function parseNotificationEvent(messageId: string, inputEvent: string): N
         isNewsletterEmailEvent: event.mail.tags?.["ghost-email"]?.length > 0,
         isTransactionalEmailEvent: event.mail.tags?.["transactional-email"]?.length > 0,
         timestamp: normalizeEventTimestamp(event.open?.timestamp || event.mail.timestamp, new Date()),
+        compactNewsletterRaw: compactNewsletterBody(body),
         raw: inputEvent,
     }
 }
@@ -146,7 +177,7 @@ type MailgunEventPayload = Prisma.NewsletterNotificationsGetPayload<{
 export function formatAsMailgunEvent(event: MailgunEventPayload[], url: string) {
     const format = (event: MailgunEventPayload) => {
         const eventTimestamp = (event.timestamp || event.created).getTime()
-        const originalSESEvent = JSON.parse(event.rawEvent)
+        const { sns, event: ses } = parseSESBody(event.rawEvent)
         const out = {
             event: event.type,
             id: `${event.id}-${event.messageId}`,
@@ -160,7 +191,10 @@ export function formatAsMailgunEvent(event: MailgunEventPayload[], url: string) 
             },
         } as MailgunEvents
 
-        if (originalSESEvent.eventType == "Bounce") {
+        // Preserve the base API for Transient: direct used the same permanent
+        // fields as every direct bounce; SNS had neither field. Other SNS
+        // bounces now intentionally receive the direct bounce classification.
+        if (ses.eventType === "Bounce" && !(sns && ses.bounce?.bounceType === "Transient")) {
             out["severity"] = "permanent"
             out["reason"] = "suppress-bounce"
         }
