@@ -1,9 +1,10 @@
 import { NextRequest } from 'next/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { GET } from '@/app/v3/[siteId]/events/[[...slug]]/route'
-import { parseNotificationEvent } from '@/lib/core/aws-utils'
+import { formatAsMailgunEvent, parseNotificationEvent } from '@/lib/core/aws-utils'
 import { saveNewsletterNotification, saveSystemEmailEvent } from '@/service/database/db'
 import { batch, eventNames, kinds, site, transports, wire, type Kind, type Transport } from '../fixtures/newsletter-event-wire'
+import { baseFormatAsMailgunEvent } from '../fixtures/base-mailgun-event-formatter'
 
 type Data = { messageId: string; type: string; notificationId: string; timestamp: Date; rawEvent: string }
 type Upsert = { where: { notificationId: string }; create: Data; update: Partial<Data> }
@@ -17,8 +18,8 @@ beforeEach(() => vi.resetAllMocks())
 
 const created = new Date('2026-03-13T23:59:33.456Z') // ingestion the following day
 const matrix = kinds.flatMap(kind => transports.map(transport => ({ kind, transport })))
-async function capture(kind: Kind, transport: Transport) {
-    const sample = wire(kind, transport)
+async function capture(kind: Kind, transport: Transport, categories?: Parameters<typeof wire>[3]) {
+    const sample = wire(kind, transport, 'newsletter', categories)
     const notificationId = `sqs-${kind}-${transport}`
     await saveNewsletterNotification(parseNotificationEvent(notificationId, sample.body))
     const [args] = store.newsletterNotifications.upsert.mock.lastCall!
@@ -64,6 +65,50 @@ describe('newsletter rawEvent write/read compatibility', () => {
         expect(store.newsletterNotifications.upsert).toHaveBeenCalledTimes(1) // GET never backfills
     })
 
+    const cases = [
+        { bounceType: 'Transient', bounceSubType: 'MailboxFull' },
+        { bounceType: 'Permanent', bounceSubType: 'OnAccountSuppressionList' },
+        { bounceType: 'Undetermined', bounceSubType: 'Undetermined' },
+        {}, // the original direct Bounce marker also lacks metadata
+    ].flatMap(categories => transports.map(transport => ({ categories, transport })))
+
+    it.each(cases)('base vs new and rollback: $categories / $transport', async ({ categories, transport }) => {
+        const { args, sample } = await capture('Bounce', transport, categories)
+        const compact = { ...args.create, created, id: 'row', newsletter: { toEmail: sample.recipient, newsletterBatch: { batchId: batch } } }
+        const legacy = { ...compact, rawEvent: sample.body }
+        const url = '/v3/events'
+        const baseline = baseFormatAsMailgunEvent([legacy], url)
+        expect(baseFormatAsMailgunEvent([compact], url)).toEqual(baseline) // rollback, no rewrite
+        const expected = structuredClone(baseline)
+        if (transport === 'SNS' && categories.bounceType !== 'Transient') {
+            // The one intentional API delta from base: other wrapped bounces.
+            Object.assign(expected.items[0], { severity: 'permanent', reason: 'suppress-bounce' })
+        }
+        expect(formatAsMailgunEvent([legacy], url)).toEqual(expected)
+        expect(formatAsMailgunEvent([compact], url)).toEqual(expected)
+        const stored = JSON.parse(compact.rawEvent)
+        expect(transport === 'SNS' ? JSON.parse(stored.Message) : stored).toEqual({
+            eventType: 'Bounce', ...(categories.bounceType ? { bounce: categories } : {}),
+        })
+    })
+
+    it.each([
+        [{ bounceType: 'T'.repeat(64), bounceSubType: 'S'.repeat(64) }, { bounceType: 'T'.repeat(64), bounceSubType: 'S'.repeat(64) }],
+        [{ bounceType: 'T'.repeat(65), bounceSubType: 'MailboxFull' }, { bounceSubType: 'MailboxFull' }],
+        [{ bounceType: 'Transient', bounceSubType: 'X'.repeat(8192) }, { bounceType: 'Transient' }],
+        [{ bounceType: 8, bounceSubType: 'General\n' }, undefined],
+        [{ bounceType: { malicious: true }, bounceSubType: ['General'] }, undefined],
+    ] as const)('bounded categories retain legitimate tokens independently (case %#)', async (categories, expected) => {
+        for (const transport of transports) {
+            const { args } = await capture('Bounce', transport, categories)
+            const raw = args.create.rawEvent
+            const body = JSON.parse(raw)
+            const ses = transport === 'SNS' ? JSON.parse(body.Message) : body
+            expect(ses).toEqual({ eventType: 'Bounce', ...(expected ? { bounce: expected } : {}) })
+            expect(Buffer.byteLength(raw)).toBeLessThan(256)
+        }
+    })
+
     it.each(transports)('%s: duplicate newsletter upserts do not replace a historical full body', async transport => {
         const { args } = await capture('Bounce', transport)
         expect(args.update).toEqual({})
@@ -87,9 +132,13 @@ describe('newsletter rawEvent write/read compatibility', () => {
             const before = Buffer.byteLength(sample.body, 'utf8')
             const after = Buffer.byteLength(args.create.rawEvent, 'utf8')
             expect(after).toBeLessThan(before)
+            // These fixed Bounce fixtures use Permanent / General in both transports.
+            const expectedBytes = kind === 'Bounce' ? { direct: 84, SNS: 134 }[transport] : 2
+            expect(after).toBe(expectedBytes)
             sizes.push({ kind, transport, before, after })
         }
         // This is logical rawEvent size only, not a production-weighted sample, MySQL allocation or disk savings.
+        console.table(sizes)
         for (const group of [...transports, 'all']) {
             const rows = sizes.filter(s => group === 'all' || s.transport === group)
             const mean = (key: 'before' | 'after') => rows.reduce((n, s) => n + s[key], 0) / rows.length

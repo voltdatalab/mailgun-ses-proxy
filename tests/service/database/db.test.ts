@@ -34,9 +34,9 @@ describe('service/database/db newsletter notification persistence', () => {
 
     it.each([
         ['Delivery', false, 'delivered', '{}'],
-        ['Bounce', true, 'failed', '{"eventType":"Bounce"}'],
+        ['Bounce', true, 'failed', JSON.stringify({ Type: 'Notification', Message: '{"eventType":"Bounce"}' })],
         ['unrecognized'.repeat(1000), false, 'unknown', '{}'],
-    ] as const)('compacts new notification and orphan creates (case %#)', async (eventType, sns, type, rawEvent) => {
+    ] as const)('compacts the linked event but retains the full diagnostic orphan (case %#)', async (eventType, sns, type, rawEvent) => {
         const event = parseNotificationEvent(fields.notificationId, body(eventType, sns))
         await saveNewsletterNotification(event)
         await saveNewsletterNotificationOrphan(event)
@@ -45,7 +45,7 @@ describe('service/database/db newsletter notification persistence', () => {
         const create = { ...fields, type, rawEvent }
         expect(notificationUpsert).toHaveBeenCalledExactlyOnceWith({ where, create, update: {} })
         expect(orphanUpsert).toHaveBeenCalledExactlyOnceWith({
-            where, create: { ...create, reason: 'missing_parent' }, update: {},
+            where, create: { ...create, rawEvent: event.raw, reason: 'missing_parent' }, update: {},
         })
     })
 
