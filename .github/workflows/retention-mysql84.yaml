@@ -1,0 +1,53 @@
+name: Retention journal
+on:
+  pull_request: # No base/path/draft filter: stacked draft PRs need this check too.
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: retention-mysql84-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  retention-mysql84:
+    name: Retention / MySQL 8.4.7
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build private fixture image (no push)
+        id: fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          context=$(mktemp -d "$RUNNER_TEMP/mysql84.XXXXXXXX")
+          trap 'rm -rf -- "$context"' EXIT
+          # Allowlist the build context: never send .env*, .git, local generated
+          # code, node_modules, the workspace root, or Docker credentials.
+          git ls-files -z -- package.json package-lock.json prisma.config.ts prisma/schema.prisma \
+            'vendor/braces/**' 'prisma/migrations/**/migration.sql' prisma/migrations/migration_lock.toml \
+            'service/newsletter-retention-large-*' 'service/newsletter-retention-ghost-*' \
+            'tests/integration/retention-large-*' 'tests/integration/large-*mysql84*.ts' 'tests/integration/mysql84/**' | \
+            tar --null -T - -cf - | tar -xf - -C "$context"
+          docker build --file "$context/tests/integration/mysql84/Dockerfile" \
+            --iidfile "$context/image.id" "$context"
+          image=$(<"$context/image.id")
+          [[ $image =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
+      - name: Run journal tests against all three connection collations
+        shell: bash
+        env:
+          IMAGE_ID: ${{ steps.fixture.outputs.image }}
+        run: |
+          set -euo pipefail
+          for collation in utf8mb4_0900_ai_ci utf8mb4_unicode_ci latin1_swedish_ci; do
+            echo "Testing connection collation $collation"
+            env -i HOME=/nonexistent /usr/bin/docker --config /nonexistent --host unix:///var/run/docker.sock \
+              run --pull=never --rm --init --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges --user mysql \
+              --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=2g \
+              --tmpfs /var/lib/mysql:rw,nosuid,nodev,size=1m -w /fixture \
+              --entrypoint /usr/local/bin/bun "$IMAGE_ID" --no-env-file \
+              tests/integration/retention-large-journal-mysql84.integration.ts --disposable-mysql84 "$collation"
+          done

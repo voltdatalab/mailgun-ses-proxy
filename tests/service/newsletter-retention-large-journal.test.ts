@@ -1,9 +1,15 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
+import { claimSmallCampaign } from '../../service/newsletter-retention-campaign-claim.js'
+import { proveLargeCampaignAbsent, type AbsenceTx } from '../../service/newsletter-retention-large-absence.js'
 import { describe, expect, it, vi } from 'vitest'
 import type { PrismaClient } from '../../lib/generated/index.js'
 import { sealPlan } from '../../service/newsletter-retention-large-plan.js'
-import { applyLargeJournalPart, JournalCommitUnknown, persistLargePlan, readLargeJournal,
+import { applyLargeJournalPart, JournalCommitUnknown, persistLargePlan, readLargeJournal, closeLargeJournal, resumeLargeJournal, suspendLargeJournal,
     type JournalDatabase, type JournalTx, type ScopedPartMutation } from '../../service/newsletter-retention-large-journal.js'
 
 // Compile-time compatibility without importing or opening a Prisma client.
@@ -12,9 +18,9 @@ export type PrismaInteractiveJournal = Compatible<PrismaClient>
 
 const hash = (s: string) => createHash('sha256').update(s).digest('hex')
 const created = new Date('2024-01-01T00:00:00Z'), siteId = 'site', batchId = 'campaign'
-function fixture(manifest = 'manifest') {
+function fixture(manifest = 'manifest', ghost = hash('ghost-state')) {
     return sealPlan({ siteId, batchId, campaignSha256: hash(batchId), manifestSha256: hash(manifest),
-        ghostStateSha256: hash('ghost-state'), databaseName: 'proxy', serverUuid: 'server', cutoffUtc: '2025-01-01T00:00:00.000Z',
+        ghostStateSha256: ghost, databaseName: 'proxy', serverUuid: 'server', cutoffUtc: '2025-01-01T00:00:00.000Z',
         expected: { B: 1, M: 2, E: 0, N: 0 } }, {
         B: [{ id: 'b', siteId, batchId, created }], M: ['m1', 'm2'].map(id => ({ id, messageId: `ses:${id}`, newsletterBatchId: 'b', created })), E: [], N: []
     })
@@ -22,7 +28,7 @@ function fixture(manifest = 'manifest') {
 
 type Row = {
     planSha256: string; ordinal: number; siteId: string | null; batchId: string | null; entrySha256: string; bodyJson: string
-    rowCount: number; status: string; createdAtUtc: Date; affectedRows: number | null; committedAtUtc: Date | null
+    rowCount: number; status: string; stateVersion: number; finalEvidenceJson: string | null; createdAtUtc: Date; affectedRows: number | null; committedAtUtc: Date | null
 }
 // Row IDs are only unique within a table. Keep a colliding ID on a different
 // table and parent in the model so scope is more than a count assertion.
@@ -42,6 +48,10 @@ const privateDriverError = () => Object.assign(Error('retention journal: private
 class Model implements JournalDatabase<FakeTx> {
     state: State = { journal: [], present: new Set(['B:b:b', 'M:b:m1', 'M:b:m2', unrelated]) }
     identityRows: unknown[] = [identity]
+    sessionId = BigInt(1)
+    now = new Date()
+    attempted?: (kind: string) => void
+    holdingClaim?: (kind: string) => Promise<void>
     transactions: { options: Options; sql: string[] }[] = []
     fault: '' | 'lateInsert' | 'sealReadback' | 'receiptWrite' | 'receiptReadback' | 'lostAck' | 'identityRead' = ''
     private tail: Promise<void> = Promise.resolve()
@@ -64,6 +74,15 @@ class Model implements JournalDatabase<FakeTx> {
             $queryRaw: async <R>(template: TemplateStringsArray, ...v: unknown[]) => {
                 const q = norm(template)
                 sql.push(q)
+                if (q.startsWith('SELECT c.TABLE_NAME AS tbl,')) {
+                    const columns = {NewsletterBatch:['id','siteId','batchId'],NewsletterMessages:['id','messageId','newsletterBatchId'],
+                        NewsletterErrors:['id','messageId','newsletterBatchId'],NewsletterNotifications:['id','messageId','notificationId'],
+                        NewsletterNotificationOrphan:['notificationId','messageId'],SystemMails:['messageId'],NewsletterRetentionLargeJournal:['siteId','batchId']}
+                    return Object.entries(columns).flatMap(([tbl,ns]) => ns.map(col => ({ tbl,col,coll:'utf8mb4_unicode_ci' }))) as R
+                }
+                if (q === 'SELECT CONNECTION_ID() AS sessionId, UTC_TIMESTAMP(3) AS nowUtc, @@global.read_only AS readOnly') {
+                    return [{ sessionId: this.sessionId, nowUtc: this.now, readOnly: 0 }] as R
+                }
                 if (q === identityQuery) {
                     expect(v).toEqual([])
                     if (this.fault === 'identityRead') throw privateDriverError()
@@ -90,15 +109,24 @@ class Model implements JournalDatabase<FakeTx> {
                 sql.push(q)
                 if (q.startsWith('INSERT INTO NewsletterRetentionLargeJournal')) {
                     expect(q).toContain('UTC_TIMESTAMP(3)')
-                    const header = q.includes("'sealed'")
-                    if (header) await lock()
+                    const status = q.includes("'small_done'") ? 'small_done' : q.includes("'open'") ? 'open' : 'pending'
+                    const header = status !== 'pending'
+                    if (header) { this.attempted?.(status); await lock(); await this.holdingClaim?.(status) }
                     const rows = writable().journal
                     const row = { planSha256: String(v[0]), ordinal: header ? 0 : Number(v[1]), siteId: header ? String(v[1]) : null,
                         batchId: header ? String(v[2]) : null, entrySha256: String(v[header ? 3 : 2]), bodyJson: String(v[header ? 4 : 3]),
-                        rowCount: header ? 0 : Number(v[4]), status: header ? 'sealed' : 'pending', createdAtUtc: created, committedAtUtc: null, affectedRows: null }
+                        rowCount: header ? 0 : Number(v[4]), status, stateVersion: 0, finalEvidenceJson: null, createdAtUtc: created, committedAtUtc: null, affectedRows: null }
                     if (rows.some(r => r.planSha256 === row.planSha256 && r.ordinal === row.ordinal || header && r.siteId === row.siteId && r.batchId === row.batchId)) throw Error('duplicate key')
                     if (row.ordinal === 2 && this.fault === 'lateInsert') throw Error('insert rejected')
                     rows.push(row); return 1
+                }
+                if (q.includes('stateVersion = stateVersion + 1')) {
+                    const close = q.includes("SET status = 'closed'")
+                    const [sha, from, version] = close ? [v[1], 'open', v[2]] : v.slice(1)
+                    const row = writable().journal.find(r => r.planSha256 === sha && r.ordinal === 0 && r.status === from && r.stateVersion === version)
+                    if (!row) return 0
+                    if (close) { row.finalEvidenceJson = String(v[0]); row.committedAtUtc = this.now }
+                    row.status = close ? 'closed' : String(v[0]); row.stateVersion++; return 1
                 }
                 expect(q).toBe("UPDATE NewsletterRetentionLargeJournal SET status = 'committed', committedAtUtc = UTC_TIMESTAMP(3), affectedRows = ? WHERE planSha256 = ? AND ordinal = ? AND entrySha256 = ? AND rowCount = ? AND status = 'pending' AND committedAtUtc IS NULL AND affectedRows IS NULL")
                 const [affected, sha, ordinal, digest, count] = v
@@ -129,6 +157,8 @@ describe('large journal (offline)', () => {
         expect(ddl.split(';').filter(s => s.trim())).toHaveLength(1)
         expect(ddl).toMatch(/^CREATE TABLE `NewsletterRetentionLargeJournal`/)
         expect(ddl).toMatch(/ENGINE=InnoDB\b/)
+        for (const status of ['open','suspended','closed','small_done','pending','committed']) expect(ddl).toContain(`'${status}'`)
+        expect(ddl).toContain('`finalEvidenceJson` IS NOT NULL')
         expect(ddl).toContain('PRIMARY KEY (`planSha256`, `ordinal`)')
         expect(ddl).toContain('UNIQUE INDEX `uq_retention_large_campaign` (`siteId`, `batchId`)')
         expect(ddl).toMatch(/`ordinal` > 0 AND [^\n]*`rowCount` BETWEEN 1 AND 500 AND/)
@@ -191,8 +221,126 @@ describe('large journal (offline)', () => {
         const race = await Promise.allSettled([persistLargePlan(db, plan), persistLargePlan(db, other)])
         expect(race.map(r => r.status)).toEqual(['fulfilled', 'rejected'])
         await expect(persistLargePlan(db, plan)).rejects.toThrow('write failed')
-        expect(await readLargeJournal(db, plan.planSha256)).toEqual({ plan, receipts: [], nextOrdinal: 1 })
+        expect(await readLargeJournal(db, plan.planSha256)).toEqual({ plan, receipts: [], nextOrdinal: 1, state:'open', stateVersion:0, finalEvidence:null })
         expect(await readLargeJournal(db, other.planSha256)).toBeNull()
+    })
+    it.each(['small_done','open'])('serializes competing small and precomputed large claims: %s wins', async first => {
+        const db = new Model(), plan = fixture(), loser = first === 'open' ? 'small_done' : 'open'
+        let holding!: () => void, release!: () => void, waiting!: () => void
+        const locked = new Promise<void>(r => { holding = r }), gate = new Promise<void>(r => { release = r })
+        const queued = new Promise<void>(r => { waiting = r })
+        db.attempted = kind => { if (kind === loser) waiting() }
+        db.holdingClaim = async kind => { if (kind === first) { holding(); await gate } }
+        const claim = (kind: string) => kind === 'open' ? persistLargePlan(db, plan) : db.$transaction(
+            async tx => { await claimSmallCampaign(tx, siteId, batchId); for (const p of plan.parts) await mark(tx, { ...p, ...plan }) },
+            { isolationLevel:'RepeatableRead', maxWait:1_000, timeout:7_000 })
+        const winner = claim(first); await locked
+        const competing = claim(loser); await queued
+        expect(db.state.journal).toEqual([]); release(); await winner; await expect(competing).rejects.toThrow()
+        expect(db.state.journal[0]).toMatchObject({ status:first, siteId, batchId })
+        if (first === 'small_done') {
+            expect(db.state.journal).toHaveLength(1); expect(db.state.present).toEqual(new Set([unrelated]))
+            await expect(persistLargePlan(db, fixture('late seal'))).rejects.toThrow('write failed')
+        } else expect(db.state.present.size).toBe(4)
+    })
+    it('rolls back a failed small-path claim and its row changes before admitting a waiting large seal', async () => {
+        const db = new Model(), plan = fixture(); let claimed!: () => void, waiting!: () => void, release!: () => void
+        const locked = new Promise<void>(r => { claimed = r }), queued = new Promise<void>(r => { waiting = r })
+        const gate = new Promise<void>(r => { release = r })
+        db.attempted = kind => { if (kind === 'open') waiting() }
+        const small = db.$transaction(async tx => {
+            await claimSmallCampaign(tx, siteId, batchId); await mark(tx, { ...plan.parts[0], ...plan })
+            claimed(); await gate; throw Error('after child DML')
+        }, { isolationLevel:'RepeatableRead',maxWait:1000,timeout:7000 })
+        await locked; const large = persistLargePlan(db, plan); await queued; release()
+        await expect(small).rejects.toThrow('after child DML'); await large
+        expect(db.state.present.size).toBe(4); expect(db.state.journal[0].status).toBe('open')
+    })
+    it('suspension holds the reservation and stops both new and receipted parts; only an explicit current-version resume reopens it', async () => {
+        const db = new Model(), plan = fixture(), mutate = vi.fn(mark); await persistLargePlan(db, plan)
+        await applyLargeJournalPart(db, plan, 1, mutate); await suspendLargeJournal(db, plan, 0)
+        await expect(db.$transaction(tx => claimSmallCampaign(tx,siteId,batchId), {isolationLevel:'RepeatableRead',maxWait:1000,timeout:7000})).rejects.toThrow()
+        expect(await readLargeJournal(db, plan.planSha256)).toMatchObject({state:'suspended', stateVersion:1, nextOrdinal:null, finalEvidence:null})
+        for (const ordinal of [1,2]) await expect(applyLargeJournalPart(db, plan, ordinal, mutate)).rejects.toThrow('not open')
+        await expect(persistLargePlan(db, fixture('stale'))).rejects.toThrow()
+        await expect(resumeLargeJournal(db, plan, 0)).rejects.toThrow('transition refused')
+        await resumeLargeJournal(db, plan, 1)
+        expect(await readLargeJournal(db, plan.planSha256)).toMatchObject({state:'open', stateVersion:2, nextOrdinal:2})
+        await suspendLargeJournal(db, plan, 2)
+        await expect(resumeLargeJournal(db, plan, 1)).rejects.toThrow('transition refused'); expect(mutate).toHaveBeenCalledTimes(1)
+    })
+    it('derives every independent absence probe from the retained seal, not a caller key list', async () => {
+        const plan = sealPlan({ siteId, batchId, campaignSha256:hash(batchId), manifestSha256:hash('m'), ghostStateSha256:hash('g'),
+            databaseName:'proxy', serverUuid:'server', cutoffUtc:'2025-01-01T00:00:00.000Z',expected:{B:1,M:1,E:1,N:1}}, {
+            B:[{id:'p', siteId, batchId, created}],M:[{id:'m', messageId:'mid', newsletterBatchId:'p', created}],
+            E:[{id:'e', messageId:'eid', newsletterBatchId:'p', created}],N:[{id:'n', messageId:'mid', notificationId:'nid', timestamp:created, created}] })
+        const probes: string[] = [], tables = ['newsletterBatch','newsletterMessages','newsletterErrors','systemMails','newsletterNotifications','newsletterNotificationOrphan']
+        const delegates = Object.fromEntries(tables.map(table => [table,{ findFirst: ({where,select}: {where:object;select:object}) => {
+            expect(select).toEqual({id:true}); probes.push(`${table} ${JSON.stringify(where)}`); return null
+        }}])) as unknown as AbsenceTx
+        const db = new Model()
+        await db.$transaction(tx => proveLargeCampaignAbsent(Object.assign(tx, delegates), plan), { isolationLevel:'RepeatableRead',maxWait:1000,timeout:7000 })
+        expect(probes.sort()).toEqual([
+            ['newsletterBatch',{siteId,batchId}], ['newsletterBatch',{id:{in:['p']}}],
+            ['newsletterMessages',{newsletterBatchId:{in:['p']}}], ['newsletterErrors',{newsletterBatchId:{in:['p']}}],
+            ['newsletterMessages',{id:{in:['m']}}], ['newsletterErrors',{id:{in:['e']}}], ['newsletterNotifications',{id:{in:['n']}}],
+            ['newsletterNotifications',{notificationId:{in:['nid']}}], ['newsletterNotificationOrphan',{notificationId:{in:['nid']}}],
+            ...tables.filter(t => t !== 'newsletterBatch').map(t => [t,{messageId:{in:['eid','mid']}}]),
+        ].map(([table,where]) => `${table} ${JSON.stringify(where)}`).sort())
+    })
+    it('closes only after independent primary absence and fresh scoped Ghost parity; closed rejects all replay', async () => {
+        const pins = { campaignSha256: hash(batchId), databaseName:'ghost', serverUuid:'ghost-id', expected:{recipients:1, delivered:1, failed:0, opened:0} }
+        const recipients = [{digest:hash('reader'), deliveredAt:created.toISOString(), failedAt:null, openedAt:null}]
+        const ghost = {totals:pins.expected, recipients}, state = ghostStateSha256(pins, ghost)
+        const plan = fixture('close', state), writer = new Model(), observer = new Model()
+        const now = new Date(Date.now() - 1000), proxyTime = new Date(now.getTime() - 1000)
+        writer.now = now; observer.now = proxyTime; observer.sessionId = BigInt(2)
+        let residual = false
+        const probes: string[] = []
+        const delegates = Object.fromEntries(['newsletterBatch','newsletterMessages','newsletterErrors','systemMails','newsletterNotifications','newsletterNotificationOrphan']
+            .map(table => [table,{ findFirst: ({where,select}: {where:object;select:object}) => {
+                expect(select).toEqual({id:true}); probes.push(`${table}:${JSON.stringify(where)}`)
+                return residual && table === 'newsletterNotificationOrphan' ? {id:'late'} : null
+            } }])) as unknown as AbsenceTx
+        const reader: JournalDatabase<JournalTx & AbsenceTx> = { $transaction(fn, options) {
+            observer.state = structuredClone(writer.state)
+            return observer.$transaction(tx => fn(Object.assign(tx, delegates)), options)
+        } }
+        const dir = await mkdtemp(join(tmpdir(), 'close-proof-')), file = join(dir,'private.json')
+        let at = now, drift = false, changeGeneration = false
+        const collect = vi.fn(async () => {
+            if (changeGeneration) { await suspendLargeJournal(writer,plan,0); await resumeLargeJournal(writer,plan,1) }
+            await writeFile(file, JSON.stringify({version:1, campaignSha256:pins.campaignSha256, databaseName:pins.databaseName, serverUuid:pins.serverUuid,
+                readAtUtc:at.toISOString(), ...ghost, recipients:drift ? [{...recipients[0],digest:hash('another')}] : recipients}), {mode:0o600})
+            return file
+        })
+        const close = () => closeLargeJournal(writer, reader, plan, {pins, collect})
+        try {
+            await persistLargePlan(writer, plan); await applyLargeJournalPart(writer,plan,1,mark)
+            await expect(close()).rejects.toThrow('incomplete'); expect(collect).not.toHaveBeenCalled()
+            await applyLargeJournalPart(writer,plan,2,mark)
+            expect(await readLargeJournal(writer,plan.planSha256)).toMatchObject({state:'open',nextOrdinal:null,finalEvidence:null})
+            residual = true; await expect(close()).rejects.toThrow('final observation failed'); expect(collect).not.toHaveBeenCalled()
+            expect(probes).toContain('newsletterNotificationOrphan:{"messageId":{"in":["ses:m1","ses:m2"]}}')
+            residual = false; observer.identityRows = [{...identity,serverUuid:'other'}]
+            await expect(close()).rejects.toThrow('instance binding mismatch'); observer.identityRows = [identity]
+            at = proxyTime; await expect(close()).rejects.toThrow('stale or divergent'); at = now
+            drift = true; await expect(close()).rejects.toThrow('stale or divergent'); drift = false
+            observer.sessionId = writer.sessionId; await expect(close()).rejects.toThrow('invalid final observation'); observer.sessionId = BigInt(2)
+            changeGeneration = true; await expect(close()).rejects.toThrow('state changed before close'); changeGeneration = false
+            expect(await readLargeJournal(writer,plan.planSha256)).toMatchObject({state:'open',stateVersion:2,finalEvidence:null})
+            writer.fault = 'lostAck'
+            await expect(close()).rejects.toBeInstanceOf(JournalCommitUnknown)
+            writer.fault = ''
+            const snapshot = await readLargeJournal(writer, plan.planSha256)
+            expect(snapshot).toMatchObject({state:'closed',stateVersion:3, nextOrdinal:null, finalEvidence:{proxyReadAtUtc:proxyTime.toISOString(),
+                ghostStateSha256:state,ghostReadAtUtc:now.toISOString(),ghostFileSha256:hash(readFileSync(file,'utf8')), receiptSha256:hash(JSON.stringify(snapshot?.receipts))}})
+            collect.mockClear(); await expect(close()).rejects.toThrow('inactive'); expect(collect).not.toHaveBeenCalled()
+            const mutate = vi.fn(mark); await expect(applyLargeJournalPart(writer,plan,1,mutate)).rejects.toThrow('not open'); expect(mutate).not.toHaveBeenCalled()
+            await expect(suspendLargeJournal(writer,plan,3)).rejects.toThrow('transition refused'); await expect(resumeLargeJournal(writer,plan,3)).rejects.toThrow('transition refused')
+            writer.state.journal[1].committedAtUtc = new Date(0)
+            await expect(readLargeJournal(writer,plan.planSha256)).rejects.toThrow('invalid closure evidence')
+        } finally { await rm(dir,{recursive:true,force:true}) }
     })
     it.each(['lateInsert', 'sealReadback'] as const)('rolls back the entire seal on %s', async fault => {
         const db = new Model(); db.fault = fault
@@ -209,7 +357,7 @@ describe('large journal (offline)', () => {
         expect(fn).toHaveBeenCalledTimes(1); expect(first.receipt).toMatchObject({ ordinal: 1, affectedRows: 2, partSha256: plan.parts[0].partSha256 })
         expect(db.state.present).toEqual(new Set(['B:b:b', unrelated]))
         const final = await applyLargeJournalPart(db, plan, 2, fn)
-        expect(await readLargeJournal(db, plan.planSha256)).toEqual({ plan, nextOrdinal: null, receipts: [first.receipt, final.receipt] })
+        expect(await readLargeJournal(db, plan.planSha256)).toEqual({ plan, nextOrdinal: null, receipts: [first.receipt, final.receipt], state:'open', stateVersion:0, finalEvidence:null })
         expect(db.state.present).toEqual(new Set([unrelated]))
         await expect(persistLargePlan(db, fixture('after-completion'))).rejects.toThrow('write failed')
     })

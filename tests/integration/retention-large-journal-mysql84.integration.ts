@@ -1,16 +1,6 @@
-/** Standalone, opt-in. NOT a default Vitest suite. Dedicated Linux CI runner only.
- * Prerequisite: preload a trusted image derived from mysql:8.4 with Bun at
- * /usr/local/bin/bun, this checkout's test, service sources, migration, locked
- * dependencies and generated Prisma client at /fixture. Do not copy .env files.
- * Set IMAGE_ID to that local image's immutable sha256 ID (not a service name).
- * Example launch; no pulls, bind mounts, inherited Docker context or TCP ports:
- *   env -i HOME=/nonexistent /usr/bin/docker --config /nonexistent --host unix:///var/run/docker.sock \
- *     run --pull=never --rm --init --network none --read-only --cap-drop ALL \
- *     --security-opt no-new-privileges --user mysql --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=1g \
- *     --tmpfs /var/lib/mysql:rw,nosuid,nodev,size=1m -w /fixture --entrypoint /usr/local/bin/bun \
- *     "$IMAGE_ID" --no-env-file tests/integration/retention-large-journal-mysql84.integration.ts --disposable-mysql84
- * The tiny second tmpfs masks the base image's VOLUME; it is never used.
- * No image entrypoint, Docker socket in the container, migration CLI or app singleton.
+/** Standalone, opt-in. Dedicated native Linux runner; see mysql84/README.md
+ * and .github/workflows/retention-mysql84.yaml for the exact isolated launch.
+ * No image entrypoint, Docker socket in container, external DB or app singleton.
  */
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
@@ -19,13 +9,16 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { PrismaMariaDb } from '@prisma/adapter-mariadb'
-import { PrismaClient } from '../../lib/generated/index.js'
-import { applyLargeJournalPart, persistLargePlan, readLargeJournal, type ScopedPartMutation, type JournalTx } from '../../service/newsletter-retention-large-journal.js'
+import { Prisma, PrismaClient } from '../../lib/generated/index.js'
+import { applyLargeJournalPart, persistLargePlan, readLargeJournal, suspendLargeJournal, resumeLargeJournal, JournalCommitUnknown, type JournalDatabase, type ScopedPartMutation } from '../../service/newsletter-retention-large-journal.js'
 import { sealPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
+import { exerciseLargeMigrations } from './large-migrations-mysql84.js'
+import { exerciseLargeSnapshot } from './large-snapshot-mysql84.js'
+import { dropCommitAck } from './mysql84/commit-ack.js'
 
+const collations = ['utf8mb4_0900_ai_ci', 'utf8mb4_unicode_ci', 'latin1_swedish_ci'] as const
 const hex = (n: number) => randomBytes(n).toString('hex')
 const hash = (s: string) => createHash('sha256').update(s).digest('hex')
-const migration = new URL('../../prisma/migrations/20261209120000_add_newsletter_retention_large_journal/migration.sql', import.meta.url)
 
 function largeFixture(databaseName: string, serverUuid: string) {
     const siteId = hex(12), batchId = hex(12), created = new Date(0)
@@ -44,25 +37,41 @@ function largeFixture(databaseName: string, serverUuid: string) {
     return { rows, scope, plan: sealPlan(scope, rows) }
 }
 
-async function exercise(writer: PrismaClient, observer: PrismaClient, databaseName: string, uuid: string) {
-    // Use the checked-in DDL, not ORM db push or a duplicated CREATE TABLE.
-    await writer.$executeRawUnsafe(readFileSync(migration, 'utf8'))
-    const { rows, scope, plan } = largeFixture(databaseName, uuid)
-    const read = () => readLargeJournal(observer, plan.planSha256)
-    assert.equal(await read(), null)
-    await persistLargePlan(writer, plan)
-    const initial = { plan, receipts: [], nextOrdinal: 1 }
-    assert.deepEqual(await read(), initial)
+// Both clients must enter distinct real transactions before either attempts
+// persistence. The UNIQUE(siteId,batchId) constraint, not a JS mutex, arbitrates.
+function atBarrier() {
+    let arrivals = 0
+    const gate = Promise.withResolvers<void>()
+    return (client: PrismaClient): JournalDatabase => ({
+        $transaction: (work, options) => client.$transaction(async tx => {
+            if (++arrivals === 2) gate.resolve()
+            await gate.promise
+            return work(tx)
+        }, options)
+    })
+}
+
+async function exercise(writer: PrismaClient, observer: PrismaClient, databaseName: string, uuid: string,
+    dir: string, makeClient: (path?: string) => PrismaClient) {
+    const { rows, scope, plan: first } = largeFixture(databaseName, uuid)
     const other = sealPlan({ ...scope, manifestSha256: hash('other fixture manifest') }, rows)
-    await assert.rejects(persistLargePlan(writer, other)) // same campaign, different PK
-    assert.equal(await readLargeJournal(observer, other.planSha256), null)
+    const plans = [first, other], meet = atBarrier()
+    const attempts = await Promise.allSettled([writer, observer].map((db, i) => persistLargePlan(meet(db), plans[i])))
+    assert.deepEqual(attempts.map(x => x.status).sort(), ['fulfilled', 'rejected'])
+    const winner = attempts.findIndex(x => x.status === 'fulfilled'), plan = plans[winner]
+    const read = () => readLargeJournal(observer, plan.planSha256)
+    const initial = await read()
+    assert(initial); assert.equal(initial.state, 'open'); assert.equal(initial.stateVersion, 0); assert.equal(initial.finalEvidence, null)
+    assert.deepEqual(initial.plan, plan); assert.deepEqual(initial.receipts, []); assert.equal(initial.nextOrdinal, 1)
+    assert.equal(await readLargeJournal(observer, plans[1 - winner].planSha256), null)
+    console.log('PASS: competing persistLargePlan transactions produced one complete reservation')
     await assert.rejects(writer.$executeRaw`UPDATE NewsletterRetentionLargeJournal SET affectedRows = 1
         WHERE planSha256 = ${plan.planSha256} AND ordinal = 1`, /ck_retention_large_shape/i)
 
     // Only the callback's effects are synthetic. Seed from source rows, not journal
     // output, so a misplaced/missing part cannot manufacture its own targets.
     await writer.$executeRaw`CREATE TABLE FixtureKey (parentId VARCHAR(64) NOT NULL, kind CHAR(1) NOT NULL,
-        id VARCHAR(64) NOT NULL, PRIMARY KEY (parentId, kind, id)) ENGINE=InnoDB`
+        id VARCHAR(64) NOT NULL, PRIMARY KEY (parentId, kind, id)) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`
     const owner = new Map(rows.M.map(m => [m.messageId, m.newsletterBatchId]))
     const seeds: [string, string, string][] = []
     for (const b of rows.B) seeds.push([b.id, 'B', b.id])
@@ -72,18 +81,19 @@ async function exercise(writer: PrismaClient, observer: PrismaClient, databaseNa
     seeds.push([sentinel.parentId, sentinel.kind, sentinel.id])
     for (let i = 0; i < seeds.length; i += 1000) {
         const slice = seeds.slice(i, i + 1000)
-        assert.equal(await writer.$executeRaw`INSERT INTO FixtureKey (parentId, kind, id)
-            SELECT j.p, j.k, j.id FROM JSON_TABLE(${JSON.stringify(slice)}, '$[*]' COLUMNS
-            (p VARCHAR(64) PATH '$[0]', k CHAR(1) PATH '$[1]', id VARCHAR(64) PATH '$[2]')) AS j`, slice.length)
+        const values = slice.map(([p, k, id]) => Prisma.sql`(${p}, ${k}, ${id})`)
+        assert.equal(await writer.$executeRaw`INSERT INTO FixtureKey (parentId, kind, id) VALUES ${Prisma.join(values)}`, slice.length)
     }
     const count = async () => Number((await observer.$queryRaw<{ n: bigint }[]>`SELECT COUNT(*) AS n FROM FixtureKey`)[0].n)
     let calls = 0
-    const mutate = (partial = false): ScopedPartMutation<JournalTx> => async (tx, part) => {
+    const mutate = (partial = false): ScopedPartMutation<Prisma.TransactionClient> => async (tx, part) => {
         calls++
         const { parentId, table, rows: tuples } = JSON.parse(part.bodyJson)
-        const affected = await tx.$executeRaw`DELETE k FROM FixtureKey AS k JOIN JSON_TABLE(${part.bodyJson}, '$.rows[*]'
-            COLUMNS (id VARCHAR(64) PATH '$[0]')) AS j ON j.id = k.id
-            WHERE k.parentId = ${parentId} AND k.kind = ${table} AND k.id <> ${partial ? tuples[0][0] : ''}`
+        // Bound values compare under the column's collation. No JSON_TABLE column
+        // silently inherits a database/connection collation for an implicit join.
+        const ids = (tuples as string[][]).map(t => t[0]).slice(partial ? 1 : 0)
+        const affected = await tx.$executeRaw`DELETE FROM FixtureKey
+            WHERE parentId = ${parentId} AND kind = ${table} AND id IN (${Prisma.join(ids)})`
         if (partial) { assert(affected > 0); assert.equal(affected, part.rowCount - 1) }
         return affected
     }
@@ -95,13 +105,68 @@ async function exercise(writer: PrismaClient, observer: PrismaClient, databaseNa
     assert.equal(await count(), seeds.length)
     assert.deepEqual(await read(), initial)
 
+    // Acquire the exact header mutex and keep it through a real >7 s wait.
+    // Start the contender only after lock acquisition. Never shorten the server
+    // lock wait timeout here: that could mask a missing journal timeout.
+    const locked = Promise.withResolvers<void>()
+    const holder = writer.$transaction(async tx => {
+        const header = await tx.$queryRaw<{ ordinal: number }[]>`SELECT ordinal FROM NewsletterRetentionLargeJournal
+            WHERE planSha256 = ${plan.planSha256} AND ordinal = 0 FOR UPDATE`
+        assert.deepEqual(header, [{ ordinal: 0 }]); locked.resolve()
+        const until = performance.now() + 10_000
+        // The isolated server has no other traffic. Observe InnoDB's actual
+        // waiter on this schema's journal, not just two overlapping JS promises.
+        for (;;) {
+            const [{ n }] = await tx.$queryRaw<{ n: bigint }[]>`SELECT COUNT(*) AS n FROM performance_schema.data_locks
+                WHERE OBJECT_SCHEMA = DATABASE() AND OBJECT_NAME = 'NewsletterRetentionLargeJournal' AND LOCK_STATUS = 'WAITING'`
+            if (Number(n) > 0) break
+            assert(performance.now() < until, 'did not observe InnoDB waiting on the header')
+            await sleep(50)
+        }
+        await sleep(10_000) // Keep the mutex >7 seconds starting from the observed wait.
+    }, { timeout: 30_000 })
+    await Promise.race([locked.promise, holder.then(() => assert.fail('lock not held'))])
+    const started = performance.now()
+    await Promise.all([holder, assert.rejects(applyLargeJournalPart(observer, plan, 1, mutate()),
+        (e: unknown) => e instanceof Error && !(e instanceof JournalCommitUnknown)).then(() => {
+        console.log(`Header contention: API rejected after ${Math.round(performance.now() - started)} ms`)
+    })])
+    assert.equal(calls, 1); assert.equal(await count(), seeds.length); assert.deepEqual(await read(), initial)
+
+    await suspendLargeJournal(writer, plan, 0)
+    const suspended = await read(); assert(suspended)
+    assert.deepEqual([suspended.state, suspended.stateVersion, suspended.nextOrdinal], ['suspended', 1, null])
+    await assert.rejects(applyLargeJournalPart(observer, plan, 1, mutate()), /not open/)
+    await assert.rejects(resumeLargeJournal(observer, plan, 0), /transition refused/)
+    assert.equal(calls, 1); assert.equal(await count(), seeds.length)
+    await resumeLargeJournal(writer, plan, 1)
+    const resumed = await read(); assert(resumed)
+    assert.deepEqual([resumed.state, resumed.stateVersion, resumed.nextOrdinal], ['open', 2, 1])
+
     const race = await Promise.all([writer, observer].map(db => applyLargeJournalPart(db, plan, 1, mutate())))
     assert.deepEqual(race.map(r => r.outcome).sort(), ['alreadyCommitted', 'committed'])
     assert.deepEqual(race[0].receipt, race[1].receipt)
     assert.equal(calls, 2)
     assert.equal(await count(), seeds.length - plan.parts[0].rowCount)
     const receipts = [race[0].receipt]
-    for (const part of plan.parts.slice(1)) {
+    // Actually lose the transport AFTER mysqld confirms COMMIT but BEFORE
+    // Prisma sees the OK. Observe on the other direct socket; do not retry.
+    const relay = await dropCommitAck(dir), uncertain = makeClient(relay.path)
+    try {
+        const part = plan.parts[1], before = calls
+        await uncertain.$connect()
+        relay.arm()
+        await assert.rejects(applyLargeJournalPart(uncertain, plan, part.ordinal, mutate()),
+            (e: unknown) => e instanceof JournalCommitUnknown && e.ordinal === part.ordinal && e.planSha256 === plan.planSha256)
+        relay.assertDropped(); assert.equal(calls, before + 1)
+        const stored = await read()
+        assert(stored); assert.equal(stored.receipts.length, 2); assert.equal(stored.nextOrdinal, 3)
+        assert.deepEqual(stored.receipts[0], receipts[0]); assert.equal(stored.receipts[1].partSha256, part.partSha256)
+        assert.equal(await count(), seeds.length - plan.parts[0].rowCount - part.rowCount)
+        receipts.push(stored.receipts[1])
+        console.log('PASS: COMMIT accepted, real server OK withheld, receipt observed without replay')
+    } finally { try { await uncertain.$disconnect() } finally { await relay.close() } }
+    for (const part of plan.parts.slice(2)) {
         const result = await applyLargeJournalPart(writer, plan, part.ordinal, mutate())
         assert.equal(result.outcome, 'committed')
         receipts.push(result.receipt)
@@ -112,12 +177,16 @@ async function exercise(writer: PrismaClient, observer: PrismaClient, databaseNa
         assert.equal(receipt.partSha256, plan.parts[i].partSha256)
     }
     assert.equal(calls, plan.parts.length + 1)
-    assert.deepEqual(await read(), { plan, receipts, nextOrdinal: null })
+    const final = await read(); assert(final)
+    assert.equal(final.state, 'open', 'all receipts alone must not close a campaign'); assert.equal(final.finalEvidence, null)
+    assert.deepEqual(final.plan, plan); assert.deepEqual(final.receipts, receipts); assert.equal(final.nextOrdinal, null)
     assert.deepEqual(await observer.$queryRaw`SELECT parentId, kind, id FROM FixtureKey`, [sentinel])
 }
 
 async function run() {
-    assert.deepEqual(process.argv.slice(2), ['--disposable-mysql84'], 'explicit disposable fixture opt-in required')
+    const collation = process.argv[3] as typeof collations[number]
+    assert.deepEqual(process.argv.slice(2), ['--disposable-mysql84', collation], 'explicit disposable fixture opt-in required')
+    assert(collations.includes(collation), 'explicit supported connection collation required')
     assert.equal(process.platform, 'linux')
     assert.notEqual(process.getuid!(), 0)
     assert.deepEqual(readdirSync('/sys/class/net'), ['lo'], '--network none required')
@@ -129,16 +198,21 @@ async function run() {
     const data = join(dir, 'data'), socketPath = join(dir, 'mysql.sock'), pid = join(dir, 'pid')
     const init = join(dir, 'bootstrap.sql'), log = join(dir, 'server.log')
     const database = `j${hex(12)}`, user = `u${hex(10)}`, password = hex(32)
+    const preapplied = `d${hex(12)}`
     const args = ['--no-defaults', `--datadir=${data}`, `--socket=${socketPath}`, `--pid-file=${pid}`, `--tmpdir=${dir}`,
+        '--character-set-server=utf8mb4', '--collation-server=utf8mb4_0900_ai_ci',
         '--skip-networking', '--mysqlx=OFF', '--skip-log-bin', '--secure-file-priv=NULL', '--persisted-globals-load=OFF']
     const opts = { cwd: dir, env: { HOME: dir, TMPDIR: dir, TZ: 'UTC', PATH: '/usr/bin:/bin', NODE_ENV: 'test' as const } }
     try {
-        assert.match(execFileSync(mysqld, ['--no-defaults', '--version'], { ...opts, encoding: 'utf8' }), /\b8\.4\.\d+\b/)
+        assert.match(execFileSync(mysqld, ['--no-defaults', '--version'], { ...opts, encoding: 'utf8' }), /\b8\.4\.7\b/)
         execFileSync(mysqld, [...args, '--initialize', `--log-error=${join(dir, 'init.log')}`],
             { ...opts, timeout: 120_000, killSignal: 'SIGKILL', stdio: 'ignore' })
         // Never log bootstrap SQL or use the generated, expired root credential.
-        writeFileSync(init, `CREATE DATABASE ${database};\nCREATE USER '${user}'@'localhost' IDENTIFIED BY '${password}';\n` +
-            `GRANT CREATE, SELECT, INSERT, UPDATE, DELETE ON ${database}.* TO '${user}'@'localhost';\n`, { flag: 'wx', mode: 0o600 })
+        const bootstrap = [ `CREATE USER '${user}'@'localhost' IDENTIFIED BY '${password}';`, ...[database, preapplied].flatMap(name => [
+            `CREATE DATABASE ${name} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;`,
+            `GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON ${name}.* TO '${user}'@'localhost';`
+        ]), `GRANT SELECT ON performance_schema.data_locks TO '${user}'@'localhost';` ]
+        writeFileSync(init, bootstrap.join('\n') + '\n', { flag: 'wx', mode: 0o600 })
         const child = spawn(mysqld, [...args, `--init-file=${init}`, `--log-error=${log}`], { ...opts, stdio: 'ignore' })
         const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
         let spawnError: Error | undefined
@@ -155,19 +229,33 @@ async function run() {
             assert(lstatSync(socketPath).isSocket())
             const uuid = /^server-uuid=([0-9a-f-]{36})$/m.exec(readFileSync(join(data, 'auto.cnf'), 'utf8'))?.[1]
             assert(uuid, 'missing private datadir UUID')
-            const client = () => new PrismaClient({ adapter: new PrismaMariaDb({ socketPath, database, user, password,
-                cachingRsaPublicKey: join(data, 'public_key.pem'), allowPublicKeyRetrieval: false, connectionLimit: 2,
+            const client = (path = socketPath, schema = database) => new PrismaClient({ adapter: new PrismaMariaDb({ socketPath: path, database: schema, user, password, collation,
+                cachingRsaPublicKey: join(data, 'public_key.pem'), allowPublicKeyRetrieval: false, connectionLimit: 1,
                 connectTimeout: 5000, acquireTimeout: 10000 }), transactionOptions: { timeout: 60_000, maxWait: 15_000 } })
-            const writer = client(), observer = client()
+            const writer = client(), observer = client(), migrated = client(socketPath, preapplied)
             try {
                 for (const db of [writer, observer]) {
-                    const [id] = await db.$queryRaw<{ v: string; db: string; uuid: string; sock: string; acct: string }[]>`
-                        SELECT VERSION() AS v, DATABASE() AS db, @@server_uuid AS uuid, @@socket AS sock, CURRENT_USER() AS acct`
-                    assert.match(id.v, /^8\.4\.\d+/)
+                    const [id] = await db.$queryRaw<{ v: string; db: string; uuid: string; sock: string; acct: string; serverColl: string; dbColl: string; connColl: string }[]>`
+                        SELECT VERSION() AS v, DATABASE() AS db, @@server_uuid AS uuid, @@socket AS sock, CURRENT_USER() AS acct,
+                            @@collation_server AS serverColl, @@collation_database AS dbColl, @@collation_connection AS connColl`
+                    assert.match(id.v, /^8\.4\.7(?:-|$)/)
+                    assert.deepEqual([id.serverColl, id.dbColl, id.connColl], [collations[0], collations[0], collation])
                     assert.deepEqual([id.db, id.uuid, id.sock, id.acct], [database, uuid, socketPath, `${user}@localhost`])
                 }
-                await exercise(writer, observer, database, uuid)
-            } finally { await Promise.all([writer.$disconnect(), observer.$disconnect()]) }
+                const fixture = { dir, socketPath, uuid, user }
+                const target = { db: writer, database }
+                await exerciseLargeMigrations({ ...fixture, clean: target, preapplied: { db: migrated, database: preapplied },
+                    password, nodeBinary: '/usr/local/bin/node', schemaEngine: '/fixture/node_modules/@prisma/engines/schema-engine-rhel-openssl-3.0.x' })
+                console.log('PASS: clean deploy / preapplied resolve / migration drift')
+                await exerciseLargeSnapshot({ ...fixture, ...target, observer })
+                console.log('PASS: large snapshot / live drift / source isolation')
+                await exercise(writer, observer, database, uuid, dir, client)
+                const tables = await observer.$queryRaw<{ name: string; coll: string }[]>`SELECT TABLE_NAME AS name, TABLE_COLLATION AS coll
+                    FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND (TABLE_NAME LIKE 'Newsletter%' OR TABLE_NAME = 'FixtureKey')`
+                assert(tables.some(t => t.name === 'FixtureKey') && ['NewsletterBatch','NewsletterMessages','NewsletterErrors','NewsletterNotifications',
+                    'NewsletterNotificationOrphan','NewsletterRetentionLargeJournal'].every(name => tables.some(t => t.name === name)))
+                assert(tables.every(t => t.coll === 'utf8mb4_unicode_ci'))
+            } finally { await Promise.all([writer.$disconnect(), observer.$disconnect(), migrated.$disconnect()]) }
         } finally {
             child.kill('SIGTERM')
             const kill = setTimeout(() => child.kill('SIGKILL'), 10_000)
@@ -176,9 +264,9 @@ async function run() {
     } finally { rmSync(dir, { recursive: true, force: true }) }
 }
 
-void run().then(() => console.log('PASS: disposable MySQL 8.4 large journal')).catch(error => {
+void run().then(() => console.log(`PASS: MySQL 8.4.7 journal, connection ${process.argv[3]}`)).catch(error => {
     // Print the failure location, not a driver/assertion message containing inputs.
-    const location = error instanceof Error && error.stack?.match(/retention-large-journal-mysql84\.integration\.ts:\d+(?::\d+)?/)?.[0]
+    const location = error instanceof Error && error.stack?.match(/(?:retention-large-journal-mysql84\.integration|large-(?:migrations|snapshot)-mysql84|large-mysql84-fixture|commit-ack)\.ts:\d+(?::\d+)?/)?.[0]
     console.error(`FAIL: disposable MySQL 8.4 large journal (${location || 'setup'}); SQL and credentials withheld`)
     process.exitCode = 1
 })

@@ -158,6 +158,7 @@ test.each(['SystemMails', 'NewsletterNotificationOrphan'] as const)('%s source c
             try {
                 const denied = source === 'SystemMails' ? [
                     ['SELECT contents FROM SystemMails WHERE id = ?', id],
+                    ['DELETE FROM NewsletterRetentionLargeJournal WHERE planSha256 = ? AND ordinal = 0', hash(id)],
                     ['DELETE FROM SystemMails WHERE id = ?', id],
                     ['SELECT id FROM SystemMailNotifications WHERE messageId = ?', messageId],
                     ['UPDATE NewsletterBatch SET batchId = batchId WHERE id = ?', target.id],

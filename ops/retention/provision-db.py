@@ -12,7 +12,7 @@ BASE = Path('/etc/nucleo-retention')
 KEY = BASE / 'proxy-rsa-public.pem'
 PW = BASE / 'secrets/proxy-password'
 TEMPLATE = Path(__file__).with_name('mysql-user.sql')
-TEMPLATE_SHA = '0e221a158590ef6f9c7d6118eea9d8668ba30eecfb3236128a337d72983f002c'
+TEMPLATE_SHA = '78436da504b4347f8763e6b9c91749133d4e834886d27d57181f76e4628db65b'
 
 
 def require(ok):

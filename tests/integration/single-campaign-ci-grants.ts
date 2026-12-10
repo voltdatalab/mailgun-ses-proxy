@@ -17,6 +17,7 @@ export function assertExactCiGrants(rows: string[], principal: string) {
         'GRANT SELECT, DELETE ON mailgun_ci.NewsletterMessages',
         'GRANT SELECT, DELETE ON mailgun_ci.NewsletterErrors',
         'GRANT SELECT, DELETE ON mailgun_ci.NewsletterNotifications',
+        'GRANT SELECT, INSERT, UPDATE ON mailgun_ci.NewsletterRetentionLargeJournal',
         'GRANT SELECT ON mailgun_ci.NewsletterNotificationOrphan',
         'GRANT SELECT (id, messageId) ON mailgun_ci.SystemMails',
     ].sort())

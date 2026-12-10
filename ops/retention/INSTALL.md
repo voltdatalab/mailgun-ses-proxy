@@ -31,7 +31,7 @@ Felippe informou que a política `nucleo-retention-read-six` já existe na conta
 | §§1–2 · rota administrativa | Fixar tarefa, imagem e cliente antes da sessão DBA por socket. Sem rota DBA já provisionada, o `option_file` temporário está **pendente**: incluir no mesmo pedido da fase 3 o bloco de janela abaixo. Ele se aplica apenas à cópia temporária, nunca a um arquivo já provisionado. |
 | §3 · identidade e logs | Confirmar principal administrativo, schema/UUID, tabelas, ausência prévia da conta em qualquer host e mascaramento nos coletores. Sem essas confirmações ou pin RSA independente, não gerar senha nem enviar DDL. |
 | §§4–5 · diretórios e RSA | Conferir donos/modos; exportar do alvo a chave **pública** de autenticação e publicar somente após comparar o SHA-256 do DER SPKI com o pin independente. Confirmar também o arquivo instalado. |
-| §§6–7 · conta e primeiro login | Criar a senha no N02 em `secrets/proxy-password`; distinguir arquivo criado de CREATE reconhecido. Conferir os seis grants exatos, primeiro login com cache frio no loopback da tarefa, principal/schema/UUID e ausência de role; reler conta e grants pela sessão administrativa. |
+| §§6–7 · conta e primeiro login | Criar a senha no N02 em `secrets/proxy-password`; distinguir arquivo criado de CREATE reconhecido. Conferir os sete grants exatos após a [janela DBA isolada do journal](journal-promotion.md), primeiro login com cache frio no loopback da tarefa, principal/schema/UUID e ausência de role; reler conta e grants pela sessão administrativa. |
 
 **Janela do `option_file` temporário — parte da aprovação da fase 3, sem aprovações intermediárias:**
 

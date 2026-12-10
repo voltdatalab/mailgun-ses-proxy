@@ -43,7 +43,7 @@ function fixture(opts: Options = {}) {
         newsletterErrors: errors, newsletterNotifications: events, systemMails: [], newsletterNotificationOrphan: [] })
     const calls: { reader: boolean; timeout: number }[] = [], deletedParents: string[] = []
     const proofs = { writer: [] as string[], reader: [] as string[] }
-    let dml = 0
+    let dml = 0, reserved = false
     const client = (reader: boolean) => ({ async $transaction(cb: (tx: object) => Promise<unknown>, txOpts: { timeout: number; maxWait: number; isolationLevel: string }) {
         expect(txOpts).toMatchObject({ isolationLevel: 'Serializable', maxWait: 5000 })
         calls.push({reader, timeout: txOpts.timeout}); const draft = structuredClone(committed); let elapsed = 0
@@ -73,20 +73,36 @@ function fixture(opts: Options = {}) {
                 return { count: opts.wrongCount && k === 'newsletterNotifications' && deletedParents.length === 2 ? count + 1 : count }
             },
         }]))
-        const result = await cb({ ...tables, $queryRaw(parts: TemplateStringsArray) {
+        let draftReserved = reserved
+        const result = await cb({ ...tables, $executeRaw(parts: TemplateStringsArray) {
+            expect(parts.join('?')).toContain("'small_done'"); expect(reader).toBe(false)
+            if (draftReserved) throw Error('duplicate key')
+            draftReserved = true; return 1
+        }, $queryRaw(parts: TemplateStringsArray) {
             const sql = parts.join('?')
             if (sql.includes('CONNECTION_ID()')) return [{db: 'fixture', version: '8.4.7', sessionId: reader ? 2 : 1, cutoffMs: Date.UTC(2025,0,1)}]
             if (sql.includes('@@server_uuid')) return [{identity: 'fixture-server'}]
-            if (sql.includes('information_schema.TABLES')) return Array.from({length:5}, () => ({engine:'InnoDB'}))
+            if (sql.includes('information_schema.TABLES')) return Array.from({length:6}, () => ({engine:'InnoDB'}))
+            if (sql.includes('SELECT status, siteId, batchId, entrySha256, bodyJson')) {
+                const bodyJson = JSON.stringify(['newsletter-retention/small/v1',scope.siteId,'campaign'])
+                return reserved ? [{status:'small_done',siteId:scope.siteId,batchId:'campaign',entrySha256:sha(bodyJson),bodyJson}] : []
+            }
+            if (sql.includes('SELECT ordinal FROM NewsletterRetentionLargeJournal')) return reserved ? [{ordinal:0}] : []
             if (sql.includes('SELECT batchId')) return [{batchId: 'campaign'}]
             throw new Error('unsupported fixture query')
         } })
-        if (!reader) { committed = draft; opts.afterCommit?.() }
+        if (!reader) { reserved = draftReserved; committed = draft; opts.afterCommit?.() }
         return result
     } }) as unknown as PrismaClient
-    return { calls, deletedParents, proofs, mutations: () => dml, rows: () => committed,
+    return { calls, deletedParents, proofs, claimed: () => reserved, simulateCompetingSeal: () => { reserved = true }, mutations: () => dml, rows: () => committed,
         run: (override = expected, apply = true) => runSingleCampaign({scope:{...scope, expected:override}, proxy:client(false), readback:client(true), readGhost:async () => { opts.atGhost?.(); return snapshot }, apply, ghostSource:'snapshot-file'}) }
 }
+
+test('small path refuses a competing seal for both preflight and apply without deleting a row', async () => {
+    const f = fixture({small:true}), before = structuredClone(f.rows()); f.simulateCompetingSeal()
+    await expect(f.run(undefined,false)).rejects.toThrow(); await expect(f.run()).rejects.toThrow()
+    expect(f.mutations()).toBe(0); expect(f.rows()).toEqual(before)
+})
 
 test('budget admits only the bounded apply and keeps the small floor and large cap', () => {
     const small = { batches: 1, messages: 480, errors: 0, notifications: 1311 }
@@ -114,10 +130,10 @@ test.each(['newsletterMessages','newsletterErrors','systemMails','newsletterNoti
 test('same interleaved four-parent campaign: legacy budget expires after DML; scoped budget allows commit and independent readback', async () => {
     const before = fixture({perDeleteMs:2500, legacy:true}), original = structuredClone(before.rows())
     await expect(before.run()).rejects.toMatchObject({message:'delete_failed',diagnostic:{phase:'delete',parent:3,code:'P2028'}})
-    expect(before.deletedParents).toEqual(['p0','p1']); expect(before.rows()).toEqual(original); expect(before.calls).toHaveLength(1)
+    expect(before.claimed()).toBe(false); expect(before.deletedParents).toEqual(['p0','p1']); expect(before.rows()).toEqual(original); expect(before.calls).toHaveLength(1)
     const after = fixture({perDeleteMs:2500})
     await expect(after.run()).resolves.toEqual({state:'committed_proxy_verified_ghost_pending', counts})
-    expect(after.deletedParents).toEqual(['p0','p1','p2','p3'])
+    expect(after.claimed()).toBe(true); expect(after.deletedParents).toEqual(['p0','p1','p2','p3'])
     expect(after.calls).toEqual([{reader:false, timeout:45_000},{reader:true, timeout:45_000}])
     expect(after.proofs.writer).toEqual(after.proofs.reader)
     expect(new Set(after.proofs.writer).size).toBe(after.proofs.writer.length)

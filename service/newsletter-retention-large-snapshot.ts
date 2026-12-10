@@ -27,7 +27,8 @@ const pageSize = 512, keyLimit = 128
 const tables = ['NewsletterBatch', 'NewsletterMessages', 'NewsletterErrors', 'NewsletterNotifications',
     'NewsletterNotificationOrphan', 'SystemMails'] as const
 type Table = typeof tables[number]
-// Only compile-time identifiers go through raw(). Scope, cursors, and every IN key are binds.
+// Only fixed identifiers and the validated I_S collation name go through raw().
+// Scope, cursors and every IN key remain binds.
 const ident = (name: string) => Prisma.raw('`' + name + '`')
 const tableList = Prisma.join([...tables])
 const datetime = (col: 'created' | 'timestamp') => Prisma.sql`DATE_FORMAT(${ident(col)}, '%Y-%m-%dT%H:%i:%s.%fZ')`
@@ -49,12 +50,12 @@ const access = <T extends Table>(table: T, key: keyof typeof index[T]) =>
     Prisma.sql`${ident(table)} FORCE INDEX (${ident(index[table][key] as string)})`
 
 async function verifySource(tx: Tx, scope: LargePlanScope, cutoff: Date) {
-    const identity = await tx.$queryRaw<{ db: string; uuid: string; version: string; vendor: string; zone: string; systemZone: string; nowUtc: string }[]>`
-        SELECT DATABASE() AS db, @@server_uuid AS uuid, VERSION() AS version, @@version_comment AS vendor,
+    const identity = await tx.$queryRaw<{ dbHex: string; uuid: string; version: string; vendor: string; zone: string; systemZone: string; nowUtc: string }[]>`
+        SELECT HEX(CONVERT(DATABASE() USING utf8mb4)) AS dbHex, @@server_uuid AS uuid, VERSION() AS version, @@version_comment AS vendor,
         @@session.time_zone AS zone, @@system_time_zone AS systemZone,
         DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%dT%H:%i:%s.%fZ') AS nowUtc`
     const [s] = identity
-    check(identity.length === 1 && s.db === scope.databaseName && s.uuid === scope.serverUuid &&
+    check(identity.length === 1 && decodeHex(s.dbHex) === scope.databaseName && s.uuid === scope.serverUuid &&
         /^8\.\d+\.\d+(?:$|-)/.test(s.version) && /^MySQL (?:Community|Enterprise) Server\b/.test(s.vendor))
     check(['+00:00','UTC','Etc/UTC'].includes(s.zone) || (s.zone === 'SYSTEM' && ['UTC','Etc/UTC'].includes(s.systemZone)))
     check(s.nowUtc.length === 27 && s.nowUtc.endsWith('000Z'))
@@ -96,7 +97,7 @@ async function verifySource(tx: Tx, scope: LargePlanScope, cutoff: Date) {
         FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (${tableList})
         AND COLUMN_NAME IN ('id','siteId','batchId','newsletterBatchId','messageId','notificationId','created','timestamp')`)
     const coll = columns.find(c => c.tbl === 'NewsletterBatch' && c.col === 'id')?.coll
-    check(typeof coll === 'string' && coll.startsWith('utf8mb4_'))
+    check(typeof coll === 'string' && /^utf8mb4_[a-z0-9_]+$/.test(coll))
     for (const t of tables) {
         for (const col of ['id', ...Object.keys(index[t]), ...(t === 'NewsletterBatch' ? ['siteId', 'batchId'] : [])]) {
             check(columns.some(c => c.tbl === t && c.col === col && c.dtype === 'varchar' && c.coll === coll))
@@ -107,18 +108,38 @@ async function verifySource(tx: Tx, scope: LargePlanScope, cutoff: Date) {
             }
         }
     }
-    return { now, batchIndex }
+    return { now, batchIndex, coll }
 }
 
 type Wire = { id: string; created: string }
 type Parent = Wire & { siteId: string; batchId: string }
 type Child = Wire & { newsletterBatchId: string; messageId: string; digest: string }
 type Event = Wire & { notificationId: string; messageId: string; timestamp: string; type: string }
+// Transport keys as ASCII hex so even a latin1 result connection cannot turn a
+// recovery key into '?'. Never ORDER BY these aliases: cursors use the source index collation.
+const parentKeys = ['id','siteId','batchId'] as const, childKeys = ['id','newsletterBatchId','messageId'] as const
+const eventKeys = ['id','messageId','notificationId','type'] as const
+const hexColumns = (cols: readonly string[]) => Prisma.join(cols.map(c => {
+    // Unlike the actual keys, event type does not participate in indexed joins
+    // and is not required by verifySource to have a utf8mb4 backing column.
+    const text = c === 'type' ? Prisma.sql`CONVERT(\`type\` USING utf8mb4)` : ident(c)
+    return Prisma.sql`HEX(${text}) AS ${ident(c + 'Hex')}`
+}))
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+function decodeHex(value: unknown) {
+    check(typeof value === 'string' && value.length <= 2 * 768 && value.length % 2 === 0 && !/[^0-9A-F]/.test(value))
+    return utf8.decode(Buffer.from(value, 'hex'))
+}
+// On the reverse path send non-ASCII keys as ASCII hex. Keep the indexed column
+// bare and the reconstructed bound value in the verified *column* collation so
+// SQL still finds aliases, which the byte-exact JS ownership check must refuse.
+const bindKey = (s: string, coll: string) => /^[\x20-\x7e]*$/.test(s) ? s :
+    Prisma.sql`CONVERT(UNHEX(${Buffer.from(s, 'utf8').toString('hex')}) USING utf8mb4) COLLATE ${ident(coll)}`
 const key = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 764
 function* slices<T>(keys: T[]) { for (let i = 0; i < keys.length; i += keyLimit) yield keys.slice(i, i + keyLimit) }
 // Page the filtering index, not an OFFSET or a global PK walk. No age or event-type
 // predicate: extra, young, and collation-only matches must be observed and refused.
-async function pages<R extends Wire>(tx: Tx, expected: number, groups: Iterable<string[]>,
+async function pages<R extends Wire>(tx: Tx, expected: number, groups: Iterable<string[]>, cols: readonly string[],
     sql: (keys: string[], last: R | undefined, limit: number) => Prisma.Sql, validate: (r: R, keys: Set<string>) => void) {
     const rows: R[] = [], seen = new Set<string>()
     for (const group of groups) {
@@ -126,63 +147,65 @@ async function pages<R extends Wire>(tx: Tx, expected: number, groups: Iterable<
         let last: R | undefined
         for (;;) {
             const limit = Math.min(pageSize, expected - rows.length + 1)
-            const page: R[] = await tx.$queryRaw(sql(group, last, limit))
+            const page = await tx.$queryRaw<Record<string, unknown>[]>(sql(group, last, limit))
             check(page.length <= limit && rows.length + page.length <= expected)
-            for (const row of page) {
+            for (const wire of page) {
+                for (const c of cols) { wire[c] = decodeHex(wire[c + 'Hex']); delete wire[c + 'Hex'] }
+                const row = wire as R
                 check(key(row.id) && !seen.has(row.id)); seen.add(row.id)
                 validate(row, keys); rows.push(row)
             }
             if (page.length < limit) break
-            last = page[page.length - 1]
+            last = rows[rows.length - 1]
         }
     }
     check(rows.length === expected); return rows
 }
-const after = (col: 'newsletterBatchId' | 'messageId', last?: { id: string } & Partial<Record<typeof col, string>>) =>
-    last ? Prisma.sql`AND (${ident(col)} > ${last[col]} OR (${ident(col)} = ${last[col]} AND id > ${last.id}))` : Prisma.empty
-async function absent<T extends Table>(tx: Tx, table: T, col: keyof typeof index[T] & string, keys: string[]) {
+const after = <K extends 'newsletterBatchId' | 'messageId'>(col: K, last: ({ id: string } & Record<K,string>) | undefined, coll: string) =>
+    last ? Prisma.sql`AND (${ident(col)} > ${bindKey(last[col], coll)} OR (${ident(col)} = ${bindKey(last[col], coll)} AND id > ${bindKey(last.id, coll)}))` : Prisma.empty
+async function absent<T extends Table>(tx: Tx, coll: string, table: T, col: keyof typeof index[T] & string, keys: string[]) {
     for (const group of slices(keys)) {
-        const rows = await tx.$queryRaw<unknown[]>(Prisma.sql`SELECT 1 FROM ${access(table, col)} WHERE ${ident(col)} IN (${Prisma.join(group)}) LIMIT 1`)
+        const rows = await tx.$queryRaw<unknown[]>(Prisma.sql`SELECT 1 FROM ${access(table, col)} WHERE ${ident(col)} IN (${Prisma.join(group.map(k => bindKey(k, coll)))}) LIMIT 1`)
         check(rows.length === 0)
     }
 }
-async function selectAndSeal(tx: Tx, scope: LargePlanScope, cutoff: Date, ghost: Ghost, batchIndex: typeof batchSiteIndexes[number]) {
+async function selectAndSeal(tx: Tx, scope: LargePlanScope, cutoff: Date, ghost: Ghost, batchIndex: typeof batchSiteIndexes[number], coll: string) {
     // The existing schema has a leading siteId index but no (siteId, batchId)
     // index. Bound the worst-case tenant scan in this same read view. Only a
     // constant leaves this covering probe; no unrelated campaign key is projected.
     const batchAccess = Prisma.sql`\`NewsletterBatch\` FORCE INDEX (${ident(batchIndex)})`
     const excess = await tx.$queryRaw<unknown[]>(Prisma.sql`SELECT 1 AS excess FROM ${batchAccess}
-        WHERE siteId = ${scope.siteId} LIMIT 1 OFFSET 100000`)
+        WHERE siteId = ${bindKey(scope.siteId, coll)} LIMIT 1 OFFSET 100000`)
     check(excess.length === 0)
-    const parents = await pages<Parent>(tx, scope.expected.B, [[scope.siteId]], (_, last, limit) => Prisma.sql`
-        SELECT id, siteId, batchId, ${datetime('created')} AS created FROM ${batchAccess}
-        WHERE siteId = ${scope.siteId} AND batchId = ${scope.batchId} ${last ? Prisma.sql`AND id > ${last.id}` : Prisma.empty}
+    const parents = await pages<Parent>(tx, scope.expected.B, [[scope.siteId]], parentKeys, (_, last, limit) => Prisma.sql`
+        SELECT ${hexColumns(parentKeys)}, ${datetime('created')} AS created FROM ${batchAccess}
+        WHERE siteId = ${bindKey(scope.siteId, coll)} AND batchId = ${bindKey(scope.batchId, coll)} ${last ? Prisma.sql`AND id > ${bindKey(last.id, coll)}` : Prisma.empty}
         ORDER BY id LIMIT ${limit}`, r => check(r.siteId === scope.siteId && r.batchId === scope.batchId))
     const B = parents.map(r => ({ ...r, created: oldDate(r.created, cutoff) }))
     const parentIds = B.map(r => r.id)
     const children = (table: 'NewsletterMessages' | 'NewsletterErrors', expected: number) => pages<Child>(tx, expected,
-        slices(parentIds), (keys, last, limit) => Prisma.sql`SELECT id, newsletterBatchId, messageId,
+        slices(parentIds), childKeys, (keys, last, limit) => Prisma.sql`SELECT ${hexColumns(childKeys)},
         SHA2(LOWER(TRIM(toEmail)), 256) AS digest, ${datetime('created')} AS created FROM ${access(table, 'newsletterBatchId')}
-        WHERE newsletterBatchId IN (${Prisma.join(keys)}) ${after('newsletterBatchId', last)} ORDER BY newsletterBatchId, id LIMIT ${limit}`,
+        WHERE newsletterBatchId IN (${Prisma.join(keys.map(k => bindKey(k, coll)))}) ${after('newsletterBatchId', last, coll)} ORDER BY newsletterBatchId, id LIMIT ${limit}`,
         (r, keys) => check(keys.has(r.newsletterBatchId) && key(r.messageId) && digest(r.digest) && r.digest !== emptyDigest))
     const messages = await children('NewsletterMessages', scope.expected.M), errors = await children('NewsletterErrors', scope.expected.E)
     const project = (r: Child) => ({ id: r.id, newsletterBatchId: r.newsletterBatchId, messageId: r.messageId, created: oldDate(r.created, cutoff) })
     const M = messages.map(project), E = errors.map(project)
     const mids = M.map(r => r.messageId), eids = E.map(r => r.messageId), ids = [...mids, ...eids]
     check(new Set(ids).size === ids.length)
-    await absent(tx, 'NewsletterMessages', 'messageId', eids)
-    await absent(tx, 'NewsletterErrors', 'messageId', mids)
-    await absent(tx, 'SystemMails', 'messageId', ids)
-    await absent(tx, 'NewsletterNotificationOrphan', 'messageId', ids)
-    await absent(tx, 'NewsletterNotifications', 'messageId', eids)
-    const events = await pages<Event>(tx, scope.expected.N, slices(mids), (keys, last, limit) => Prisma.sql`
-        SELECT id, notificationId, messageId, type, ${datetime('timestamp')} AS timestamp, ${datetime('created')} AS created
-        FROM ${access('NewsletterNotifications', 'messageId')} WHERE messageId IN (${Prisma.join(keys)}) ${after('messageId', last)}
+    await absent(tx, coll, 'NewsletterMessages', 'messageId', eids)
+    await absent(tx, coll, 'NewsletterErrors', 'messageId', mids)
+    await absent(tx, coll, 'SystemMails', 'messageId', ids)
+    await absent(tx, coll, 'NewsletterNotificationOrphan', 'messageId', ids)
+    await absent(tx, coll, 'NewsletterNotifications', 'messageId', eids)
+    const events = await pages<Event>(tx, scope.expected.N, slices(mids), eventKeys, (keys, last, limit) => Prisma.sql`
+        SELECT ${hexColumns(eventKeys)}, ${datetime('timestamp')} AS timestamp, ${datetime('created')} AS created
+        FROM ${access('NewsletterNotifications', 'messageId')} WHERE messageId IN (${Prisma.join(keys.map(k => bindKey(k, coll)))}) ${after('messageId', last, coll)}
         ORDER BY messageId, id LIMIT ${limit}`, (r, keys) => check(keys.has(r.messageId) && key(r.notificationId) && key(r.type)))
     const N = events.map(r => ({ id: r.id, notificationId: r.notificationId, messageId: r.messageId,
         created: oldDate(r.created, cutoff), timestamp: oldDate(r.timestamp, cutoff) }))
     const nids = N.map(r => r.notificationId); check(new Set(nids).size === nids.length)
-    await absent(tx, 'NewsletterNotificationOrphan', 'notificationId', nids)
+    await absent(tx, coll, 'NewsletterNotificationOrphan', 'notificationId', nids)
 
     // #34 recipient parity: distinct recipient membership plus both final-state times at
     // common (second) precision. Neither repeated opens nor provider-only history is a veto.
@@ -217,10 +240,10 @@ export async function loadLargeCampaignPlan({ proxy, scope: supplied, ghost: sup
         check(priorPlanSha256 === undefined || digest(priorPlanSha256))
         const cutoff = utc(scope.cutoffUtc)
         return await proxy.$transaction(async tx => {
-            const { now, batchIndex } = await verifySource(tx, scope, cutoff)
+            const { now, batchIndex, coll } = await verifySource(tx, scope, cutoff)
             const { snapshot } = await readGhostSnapshotFile(ghost.path, ghost.pins, now)
             check(ghostStateSha256(ghost.pins, snapshot) === scope.ghostStateSha256)
-            const plan = await selectAndSeal(tx, scope, cutoff, snapshot, batchIndex)
+            const plan = await selectAndSeal(tx, scope, cutoff, snapshot, batchIndex, coll)
             check(priorPlanSha256 === undefined || plan.planSha256 === priorPlanSha256)
             return plan
         }, { isolationLevel: 'RepeatableRead', maxWait: 5_000, timeout: 120_000 })

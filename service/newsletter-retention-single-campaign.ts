@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { Prisma, PrismaClient } from '../lib/generated/index.js'
 import { deleteNewsletterBatchCheckingAffectedRows } from './newsletter-retention-applier.js'
 import { campaignFits, writerTimeoutMs } from './newsletter-retention-campaign-budget.mjs'
+import { assertCampaignUnclaimed, claimSmallCampaign, verifySmallCampaignClaim } from './newsletter-retention-campaign-claim.js'
 import { diagnosticError } from './newsletter-retention-diagnostic.mjs'
 
 export type GhostSnapshot = {
@@ -191,10 +192,12 @@ export async function runSingleCampaign(input: {
             failure = 'preflight_failed: database identity or schema'
             const { cutoff, sessionId } = await identify(tx, scope)
             const engines = await tx.$queryRaw<Array<{ engine: string }>>`SELECT ENGINE AS engine FROM information_schema.TABLES
-                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('NewsletterBatch','NewsletterMessages','NewsletterErrors','NewsletterNotifications','NewsletterNotificationOrphan')`
-            check(engines.length === 5 && engines.every(row => row.engine === 'InnoDB'))
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('NewsletterBatch','NewsletterMessages','NewsletterErrors','NewsletterNotifications','NewsletterNotificationOrphan','NewsletterRetentionLargeJournal')`
+            check(engines.length === 6 && engines.every(row => row.engine === 'InnoDB'))
             failure = 'preflight_failed: scope, count, age or correlation'
             const data = await selectCampaign(tx, scope, cutoff)
+            const { siteId, batchId } = data.parents[0]
+            if (!apply) await assertCampaignUnclaimed(tx, siteId, batchId)
 
             failure = 'preflight_failed: Ghost parity'
             const ghost = normalizeGhost(await readGhost())
@@ -211,6 +214,7 @@ export async function runSingleCampaign(input: {
                 // A callback failure never requests commit; don't report it as
                 // independently confirmed rollback. Never retry either outcome.
                 failure = 'delete_failed'
+                await claimSmallCampaign(tx, siteId, batchId)
                 for (const [i, parent] of data.parents.entries()) {
                     enter('delete', i + 1)
                     const { messageIds, errorCount, notificationCount } = data.groups.get(parent.id)!
@@ -229,6 +233,8 @@ export async function runSingleCampaign(input: {
         await readback.$transaction(async tx => {
             const identity = await identify(tx, scope)
             check(identity.sessionId !== proof.sessionId)
+            const { siteId, batchId } = proof.data.parents[0]
+            await verifySmallCampaignClaim(tx, siteId, batchId)
             await requireAbsent(tx, proof.data)
         }, serializable)
         // The pre-delete file cannot prove post-delete state, even if reread.

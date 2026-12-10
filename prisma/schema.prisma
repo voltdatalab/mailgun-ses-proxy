@@ -119,7 +119,7 @@ model DashboardSettings {
   updated DateTime @updatedAt
 }
 
-/// Ordinal 0 is an immutable campaign reservation and sealed header. Positive
+/// Ordinal 0 permanently reserves the campaign (small tombstone or large header). Positive
 /// ordinals carry sealed parts; only their pending -> committed receipt changes.
 model NewsletterRetentionLargeJournal {
   planSha256     String    @db.Char(64)
@@ -133,6 +133,8 @@ model NewsletterRetentionLargeJournal {
   createdAtUtc   DateTime  @db.DateTime(3)
   committedAtUtc DateTime? @db.DateTime(3)
   affectedRows   Int?
+  stateVersion   Int       @default(0)
+  finalEvidenceJson String? @db.Text
 
   @@id([planSha256, ordinal])
   @@unique([siteId, batchId], map: "uq_retention_large_campaign")

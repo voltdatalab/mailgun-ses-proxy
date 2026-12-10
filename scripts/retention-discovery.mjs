@@ -95,7 +95,8 @@ async function parentGroups(query, source, siteId, cutoff) {
         // InnoDB's siteId secondary index includes the primary id. No age predicate here:
         // a newer sibling, even on the last page, disqualifies the entire logical campaign.
         const rows = await query(`SELECT id, siteId, SHA2(NULLIF(batchId,''),256) campaign, SHA2(WEIGHT_STRING(batchId AS CHAR(191)),256) logicalKey,
-            (created < ?) isOld FROM ${source} WHERE siteId=? ${cursor === undefined ? '' : 'AND id > ?'} ORDER BY id LIMIT ${PAGE}`,
+            (created < ?) isOld, EXISTS (SELECT 1 FROM NewsletterRetentionLargeJournal j
+                WHERE j.siteId = NewsletterBatch.siteId AND j.batchId = NewsletterBatch.batchId) AS reserved FROM ${source} WHERE siteId=? ${cursor === undefined ? '' : 'AND id > ?'} ORDER BY id LIMIT ${PAGE}`,
             cursor === undefined ? [cutoff,siteId] : [cutoff,siteId,cursor])
         valid(Array.isArray(rows) && rows.length <= PAGE)
         for (const row of rows) {
@@ -104,6 +105,7 @@ async function parentGroups(query, source, siteId, cutoff) {
             const g = groups.get(row.logicalKey) ?? {campaign:row.campaign, ids:[], reason:null}
             // Executor resolves batchId using DB collation, not binary SHA equality.
             if (g.campaign !== row.campaign) g.reason = 'ambiguous_scope'
+            if (flag(row.reserved)) g.reason ??= 'not_eligible'
             if (!old(row)) g.reason ??= 'too_recent'
             g.ids.push(row.id); if (g.ids.length > CAP) g.reason ??= 'oversize'
             groups.set(row.logicalKey,g); budget(groups.size <= GROUPS)

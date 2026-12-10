@@ -12,6 +12,8 @@ CREATE TABLE `NewsletterRetentionLargeJournal` (
     `createdAtUtc` DATETIME(3) NOT NULL,
     `committedAtUtc` DATETIME(3) NULL,
     `affectedRows` INTEGER NULL,
+    `stateVersion` INTEGER NOT NULL DEFAULT 0,
+    `finalEvidenceJson` TEXT NULL,
 
     PRIMARY KEY (`planSha256`, `ordinal`),
     -- Only the header has non-NULL campaign keys. A competing seal, even with a
@@ -19,9 +21,12 @@ CREATE TABLE `NewsletterRetentionLargeJournal` (
     UNIQUE INDEX `uq_retention_large_campaign` (`siteId`, `batchId`),
     CONSTRAINT `ck_retention_large_shape` CHECK (
         (`ordinal` = 0 AND `siteId` IS NOT NULL AND `batchId` IS NOT NULL
-            AND `entrySha256` = `planSha256` AND `rowCount` = 0 AND `status` = 'sealed'
-            AND `committedAtUtc` IS NULL AND `affectedRows` IS NULL)
-        OR (`ordinal` > 0 AND `siteId` IS NULL AND `batchId` IS NULL AND `rowCount` BETWEEN 1 AND 500 AND (
+            AND `entrySha256` = `planSha256` AND `rowCount` = 0 AND `affectedRows` IS NULL AND (
+                (`status` IN ('open','suspended') AND `stateVersion` >= 0 AND `committedAtUtc` IS NULL AND `finalEvidenceJson` IS NULL)
+                OR (`status` = 'small_done' AND `stateVersion` = 0 AND `committedAtUtc` IS NULL AND `finalEvidenceJson` IS NULL)
+                OR (`status` = 'closed' AND `stateVersion` > 0 AND `committedAtUtc` IS NOT NULL AND `finalEvidenceJson` IS NOT NULL)
+            ))
+        OR (`ordinal` > 0 AND `stateVersion` = 0 AND `finalEvidenceJson` IS NULL AND `siteId` IS NULL AND `batchId` IS NULL AND `rowCount` BETWEEN 1 AND 500 AND (
             (`status` = 'pending' AND `committedAtUtc` IS NULL AND `affectedRows` IS NULL)
             OR (`status` = 'committed' AND `committedAtUtc` IS NOT NULL
                 AND `affectedRows` IS NOT NULL AND `affectedRows` = `rowCount`)

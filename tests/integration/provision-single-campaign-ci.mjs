@@ -21,6 +21,7 @@ async function provision() {
         for (const table of ['NewsletterBatch', 'NewsletterMessages', 'NewsletterErrors', 'NewsletterNotifications']) {
             await db.query(`GRANT SELECT, DELETE ON mailgun_ci.${table} TO ${principal}`)
         }
+        await db.query(`GRANT SELECT, INSERT, UPDATE ON mailgun_ci.NewsletterRetentionLargeJournal TO ${principal}`)
         await db.query(`GRANT SELECT ON mailgun_ci.NewsletterNotificationOrphan TO ${principal}`)
         await db.query(`GRANT SELECT (id, messageId) ON mailgun_ci.SystemMails TO ${principal}`)
     } finally { await db.end() }

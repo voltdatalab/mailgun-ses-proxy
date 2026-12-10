@@ -58,9 +58,14 @@ async function fixture() {
     }
     const calls: Sql[] = []
     const transaction = vi.fn(async (fn: (tx: object) => Promise<unknown>) => fn({ $queryRaw: async (q: Sql | TemplateStringsArray) => {
-        const { sql, values } = 'sql' in q ? q : { sql: q.join('?'), values: [] }
-        const text = sql.replace(/\s+/g,' ').trim(); calls.push({ sql: text, values })
-        if (text.startsWith('SELECT DATABASE()')) return [id]
+        const { sql, values: binds } = 'sql' in q ? q : { sql: q.join('?'), values: [] }
+        const raw = sql.replace(/\s+/g,' ').trim(); calls.push({ sql: raw, values: binds })
+        const values = [...binds]; let slot = 0
+        const text = raw.replace(/CONVERT\(UNHEX\(\?\) USING utf8mb4\) COLLATE `utf8mb4_unicode_ci`|\?/g, token => {
+            if (token !== '?') values[slot] = Buffer.from(String(binds[slot]), 'hex').toString('utf8')
+            slot++; return '?'
+        })
+        if (text.startsWith('SELECT HEX(CONVERT(DATABASE()')) return [{ ...id, dbHex: Buffer.from(id.db).toString('hex').toUpperCase() }]
         if (text.endsWith(' LIMIT 0')) return []
         if (text.includes('information_schema.TABLES')) return meta.engines
         if (text.includes('information_schema.STATISTICS')) return meta.stats.filter(r =>
@@ -83,7 +88,14 @@ async function fixture() {
             : rows[tbl].filter(r => values.slice(0, filter[2].split(',').length).some(v => same(r[col], v)))
         const ordered = matches.sort((a,b) => a[col].localeCompare(b[col]) || a.id.localeCompare(b.id))
         const offset = text.includes('id > ?') ? ordered.findIndex(r => r.id === values.at(-2)) + 1 : 0
-        return ordered.slice(offset, offset + limit)
+        return ordered.slice(offset, offset + limit).map(r => {
+            const wire = { ...r }
+            const projection = text.replace('CONVERT(`type` USING utf8mb4)', '`type`')
+            for (const [, col] of projection.matchAll(/HEX\(`(\w+)`\) AS `\1Hex`/g)) {
+                wire[col + 'Hex'] = Buffer.from(r[col]).toString('hex').toUpperCase(); delete wire[col]
+            }
+            return wire
+        })
     } }))
     const input: LargeSnapshotInput = { proxy: { $transaction: transaction } as unknown as LargeSnapshotInput['proxy'], scope,
         ghost: { path, pins: { campaignSha256, serverUuid: snap.serverUuid, databaseName: snap.databaseName, expected: snap.totals } } }
@@ -109,6 +121,16 @@ describe('large campaign snapshot loader (injected proxy, synthetic Ghost file)'
         expect(sql).not.toMatch(/WHERE (?:created|timestamp)\s*</)
         expect(JSON.stringify(plan)).not.toContain(f.snap.recipients[0].digest)
         await expect(f.run(plan.planSha256)).resolves.toEqual(plan)
+    })
+    it('transports Unicode key bytes and binds them under the verified indexed collation', async () => {
+        const f = await fixture(), nid = '\uFEFF東京 ' // preserve an actual leading BOM and trailing space
+        f.rows[N][0].notificationId = nid
+        const plan = await f.run(); verifySealedPlan(plan)
+        expect(plan.parts.some(p => JSON.parse(p.bodyJson).rows.some((r: string[]) => r[2] === nid))).toBe(true)
+        const q = f.calls.find(q => q.sql.includes('`notificationId` IN (CONVERT(UNHEX(?) USING utf8mb4) COLLATE `utf8mb4_unicode_ci`)'))
+        expect(q?.values).toEqual([Buffer.from(nid).toString('hex')])
+        f.rows[O].push({ id: 'outside', messageId: 'unrelated', notificationId: nid })
+        await expect(f.run()).rejects.toThrow(denied)
     })
     it('binds replay to the selected part size even when no part crosses either limit', async () => {
         const f = await fixture(), pilot = await f.run()
