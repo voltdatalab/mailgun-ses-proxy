@@ -23,8 +23,21 @@ async function journalDdl({ db }: Target) {
     assert.equal(typeof row['Create Table'], 'string')
     return row['Create Table']
 }
-async function assertDdl(target: Target, reference: string) {
-    assert(await journalDdl(target) === reference, 'journal DDL drift')
+async function assertDdl(target: Target, reference: string, context?: string) {
+    const actual = await journalDdl(target)
+    if (context && actual !== reference) {
+        // Fixed, empty fixture DDL only. Never print SQL, generated schema names or inputs.
+        let i = 0
+        while (i < Math.min(reference.length, actual.length) && reference[i] === actual[i]) i++
+        const detail = (s: string) => {
+            const begin = s.slice(0, i).search(/[\w]+$/), start = begin < 0 ? i : begin
+            const token = s.slice(start).match(/^[\w]+/)?.[0]
+            return token && /^_?(?:utf8mb[34]|utf8|ascii|latin1)(?:_[a-z0-9_]+)?$/i.test(token) ? token :
+                `${s.charCodeAt(i)} at byte ${i}, line ${s.slice(0, i).split('\n').length}`
+        }
+        console.error(`DDL comparison (${context}): deployed ${detail(reference)}, fixture ${detail(actual)}; lengths ${reference.length}/${actual.length}`)
+    }
+    assert(actual === reference, 'journal DDL drift')
 }
 async function assertLedger({ db }: Target, names: string[], fileFor = sqlFile) {
     const rows = await db.$queryRaw<{ id: string; name: string; checksum: string; finished: number | bigint; rolled: number | bigint }[]>`
@@ -82,13 +95,14 @@ export async function exerciseLargeMigrations(f: Input) {
 
         // Apply only the checked-in DDL. Later, only Prisma resolve writes the journal's ledger entry.
         await f.preapplied.db.$executeRawUnsafe(readFileSync(sqlFile(journal), 'utf8'))
+        await assertDdl(f.preapplied, reference, 'immediate preapply')
         const addDrift = () => f.preapplied.db.$executeRaw`ALTER TABLE NewsletterRetentionLargeJournal ALTER CHECK ck_retention_large_shape NOT ENFORCED`
         const removeDrift = () => f.preapplied.db.$executeRaw`ALTER TABLE NewsletterRetentionLargeJournal ALTER CHECK ck_retention_large_shape ENFORCED`
         await addDrift()
         await assert.rejects(assertDdl(f.preapplied, reference), { message: 'journal DDL drift' })
         await assertLedger(f.preapplied, prefix) // no journal recorded on mismatch
         await removeDrift()
-        await assertDdl(f.preapplied, reference)
+        await assertDdl(f.preapplied, reference, 'restored enforcement before resolve')
         migrate(f.preapplied, 'resolve', '--applied', journal)
         const resolvedIds = await assertLedger(f.preapplied, [...prefix, journal])
         migrate(f.preapplied, 'deploy')
