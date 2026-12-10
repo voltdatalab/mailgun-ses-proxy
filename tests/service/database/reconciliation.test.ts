@@ -69,7 +69,10 @@ describe('reconcileNewsletterNotificationOrphan', () => {
         expect(orphanUpdate).not.toHaveBeenCalled()
     })
 
-    it('upserts one notification then marks the orphan reconciled without deleting its audit row', async () => {
+    it.each([
+        ['legacy', '{ "eventType": "Delivery", "mail": {"messageId":"fixture-message-1"} }'],
+        ['compact', '{}'],
+    ])('copies a %s orphan verbatim on create, never overwriting an existing target', async (_format, rawEvent) => {
         const timestamp = new Date('2026-08-26T00:00:00.000Z')
         orphanFindUnique.mockResolvedValue({
             id: 'orphan-row-1',
@@ -77,7 +80,7 @@ describe('reconcileNewsletterNotificationOrphan', () => {
             messageId: 'fixture-message-1',
             type: 'delivered',
             timestamp,
-            rawEvent: '{"fixture":true}',
+            rawEvent,
             reconciledAt: null,
         })
         messageFindUnique.mockResolvedValue({ id: 'message-row-1' })
@@ -93,15 +96,9 @@ describe('reconcileNewsletterNotificationOrphan', () => {
                 messageId: 'fixture-message-1',
                 type: 'delivered',
                 timestamp,
-                rawEvent: '{"fixture":true}',
+                rawEvent,
             },
-            update: {
-                notificationId: 'orphan-notification-1',
-                messageId: 'fixture-message-1',
-                type: 'delivered',
-                timestamp,
-                rawEvent: '{"fixture":true}',
-            },
+            update: {},
         })
         expect(orphanUpdate).toHaveBeenCalledWith({
             where: { id: 'orphan-row-1' },

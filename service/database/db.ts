@@ -70,38 +70,35 @@ export function shouldPersistNewsletterFormattedContents() {
     return PERSIST_NEWSLETTER_FORMATTED_CONTENTS
 }
 
-function prepareNotificationData(event: NotificationEvent) {
+function prepareNotificationData(event: NotificationEvent, rawEvent: string) {
     return {
         messageId: event.messageId,
-        rawEvent: event.raw,
+        rawEvent,
         type: event.type,
         notificationId: event.notificationId,
         timestamp: event.timestamp,
     }
 }
 
-function prepareNotificationOrphanData(event: NotificationEvent) {
-    return {
-        ...prepareNotificationData(event),
-        reason: "missing_parent",
-    }
+function prepareNewsletterNotificationData(event: NotificationEvent) {
+    // The Mailgun formatter (including on rollback) only inspects eventType
+    // for Bounce. Neither representation contains provider-controlled strings.
+    return prepareNotificationData(event, event.isBounce ? '{"eventType":"Bounce"}' : "{}")
 }
 
 export function saveNewsletterNotification(event: NotificationEvent) {
-    const data = prepareNotificationData(event)
     return prisma.newsletterNotifications.upsert({
         where: { notificationId: event.notificationId },
-        create: data,
-        update: data,
+        create: prepareNewsletterNotificationData(event),
+        update: {}, // Redelivery must not overwrite an existing full notification.
     })
 }
 
 export function saveNewsletterNotificationOrphan(event: NotificationEvent) {
-    const data = prepareNotificationOrphanData(event)
     return prisma.newsletterNotificationOrphan.upsert({
         where: { notificationId: event.notificationId },
-        create: data,
-        update: data,
+        create: { ...prepareNewsletterNotificationData(event), reason: "missing_parent" },
+        update: {},
     })
 }
 
@@ -138,8 +135,8 @@ export async function reconcileNewsletterNotificationOrphan(
         }
         await tx.newsletterNotifications.upsert({
             where: { notificationId: orphan.notificationId },
-            create: data,
-            update: data,
+            create: data, // Copy even a pre-compaction orphan verbatim.
+            update: {}, // An existing target owns its original payload.
         })
         await tx.newsletterNotificationOrphan.update({
             where: { id: orphan.id },
@@ -189,7 +186,7 @@ export async function getNewsletterContent(newsletterBatchId: string) {
 }
 
 export function saveSystemEmailEvent(event: NotificationEvent) {
-    const data = prepareNotificationData(event)
+    const data = prepareNotificationData(event, event.raw)
     return prisma.systemMailNotifications.upsert({
         where: { notificationId: event.notificationId },
         create: data,

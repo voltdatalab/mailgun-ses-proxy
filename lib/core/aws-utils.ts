@@ -93,7 +93,8 @@ export interface NotificationEvent {
     isTransactionalEmailEvent: boolean
     messageId: string
     timestamp: Date
-    raw: any
+    isBounce: boolean
+    raw: string
 }
 
 function normalizeEventTimestamp(value: string | Date | undefined, fallback = new Date()) {
@@ -104,15 +105,13 @@ function normalizeEventTimestamp(value: string | Date | undefined, fallback = ne
     return Number.isNaN(parsed.getTime()) ? fallback : parsed
 }
 
+function parseSESBody(raw: string) {
+    const body = JSON.parse(raw)
+    return body.Type === "Notification" ? JSON.parse(body.Message) : body
+}
+
 export function parseNotificationEvent(messageId: string, inputEvent: string): NotificationEvent {
-    let parsed = JSON.parse(inputEvent)
-
-    // Handle SNS wrapped notifications
-    if (parsed.Type === "Notification") {
-        parsed = JSON.parse(parsed.Message)
-    }
-
-    const event = parsed as {
+    const event = parseSESBody(inputEvent) as {
         eventType: keyof typeof awsToMailgunType
         mail: {
             messageId: string,
@@ -135,6 +134,7 @@ export function parseNotificationEvent(messageId: string, inputEvent: string): N
         isNewsletterEmailEvent: event.mail.tags?.["ghost-email"]?.length > 0,
         isTransactionalEmailEvent: event.mail.tags?.["transactional-email"]?.length > 0,
         timestamp: normalizeEventTimestamp(event.open?.timestamp || event.mail.timestamp, new Date()),
+        isBounce: event.eventType === "Bounce",
         raw: inputEvent,
     }
 }
@@ -146,7 +146,9 @@ type MailgunEventPayload = Prisma.NewsletterNotificationsGetPayload<{
 export function formatAsMailgunEvent(event: MailgunEventPayload[], url: string) {
     const format = (event: MailgunEventPayload) => {
         const eventTimestamp = (event.timestamp || event.created).getTime()
-        const originalSESEvent = JSON.parse(event.rawEvent)
+        // Compact and full SES rows expose eventType directly. Older full SNS
+        // rows kept the envelope, so inspecting only the top level missed bounces.
+        const originalSESEvent = parseSESBody(event.rawEvent)
         const out = {
             event: event.type,
             id: `${event.id}-${event.messageId}`,
@@ -160,7 +162,7 @@ export function formatAsMailgunEvent(event: MailgunEventPayload[], url: string) 
             },
         } as MailgunEvents
 
-        if (originalSESEvent.eventType == "Bounce") {
+        if (originalSESEvent.eventType === "Bounce") {
             out["severity"] = "permanent"
             out["reason"] = "suppress-bounce"
         }
