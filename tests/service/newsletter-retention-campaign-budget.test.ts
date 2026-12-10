@@ -76,6 +76,7 @@ function fixture(opts: Options = {}) {
         let draftReserved = reserved
         const result = await cb({ ...tables, $executeRaw(parts: TemplateStringsArray, ...values: unknown[]) {
             expect(parts.join('?')).toContain('INSERT INTO NewsletterRetentionLargeJournal'); expect(values.at(-1)).toBe('small_done'); expect(reader).toBe(false)
+            expect(JSON.parse(String(values[4]))).toEqual({format:'newsletter-retention/small/v2',siteId:scope.siteId,batchId:'campaign',origin:'small'})
             if (opts.claimFailure) throw opts.claimFailure
             if (draftReserved) throw Object.assign(Error('private key'), {errno:1062})
             draftReserved = true; return 1
@@ -85,10 +86,13 @@ function fixture(opts: Options = {}) {
             if (sql.includes('@@server_uuid')) return [{identity: 'fixture-server'}]
             if (sql.includes('information_schema.TABLES')) return Array.from({length:6}, () => ({engine:'InnoDB'}))
             if (sql.includes('SELECT status, siteId, batchId, entrySha256, bodyJson')) {
-                const bodyJson = JSON.stringify(['newsletter-retention/small/v1',scope.siteId,'campaign'])
+                const bodyJson = JSON.stringify({format:'newsletter-retention/small/v2',siteId:scope.siteId,batchId:'campaign',origin:'small'})
                 return reserved ? [{status:'small_done',siteId:scope.siteId,batchId:'campaign',entrySha256:sha(bodyJson),bodyJson}] : []
             }
-            if (sql.includes('SELECT ordinal FROM NewsletterRetentionLargeJournal')) return reserved ? [{ordinal:0}] : []
+            if (sql.includes('SELECT ordinal FROM NewsletterRetentionLargeJournal')) {
+                if (opts.claimFailure) throw opts.claimFailure
+                return reserved ? [{ordinal:0}] : []
+            }
             if (sql.includes('SELECT batchId')) return [{batchId: 'campaign'}]
             throw new Error('unsupported fixture query')
         } })
@@ -118,6 +122,12 @@ test.each([
     const f = fixture({small:true, claimFailure:Object.assign(Error('private SQL'), driver)}), before = structuredClone(f.rows())
     await expect(f.run()).rejects.toMatchObject({message:state,diagnostic:{phase:'reservation',parent:0}})
     expect(f.claimed()).toBe(false); expect(f.rows()).toEqual(before); expect(f.mutations()).toBe(0); expect(f.calls).toHaveLength(1)
+})
+
+test('an unreadable reservation in simulate is a hard failure, not a scope skip', async () => {
+    const f = fixture({small:true, claimFailure:new Error('private driver error')})
+    await expect(f.run(undefined,false)).rejects.toMatchObject({message:'reservation_write_failed'})
+    expect(f.mutations()).toBe(0)
 })
 
 test('budget admits only the bounded apply and keeps the small floor and large cap', () => {

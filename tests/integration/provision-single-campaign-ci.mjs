@@ -16,6 +16,12 @@ async function provision() {
         // Published service ports can NAT loopback to the runner's bridge address.
         // Grant to that exact peer (no %); reconnects must take the same route.
         assert.match(row.peer, /^[a-zA-Z0-9.:-]+$/)
+        if (process.env.GITHUB_JOB === 'single-campaign-mysql84') {
+            // Disposable fixture observer only; never grant monitoring to the executor.
+            for (const table of ['data_locks', 'data_lock_waits', 'events_transactions_current']) {
+                await db.query(`GRANT SELECT ON performance_schema.${table} TO 'ci'@'%'`)
+            }
+        }
         const principal = `'retention_ci'@'${row.peer}'`
         await db.query(`CREATE USER ${principal} IDENTIFIED BY ?`, [secret])
         for (const table of ['NewsletterBatch', 'NewsletterMessages', 'NewsletterErrors', 'NewsletterNotifications']) {

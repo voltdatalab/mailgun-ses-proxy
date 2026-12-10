@@ -54,16 +54,26 @@ export type ScopedPartMutation<Tx extends JournalTx> = (tx: Tx, part: Readonly<P
     planSha256: string; headerJson: string
 }>) => Promise<number>
 
-// Only our own constant refusal reasons may cross the driver/adapter boundary.
-// Rebuild the error rather than forwarding even an annotated journal error.
+// The header INSERT was the InnoDB deadlock victim (1213): its whole
+// transaction rolled back. This does NOT prove anyone owns the campaign.
+// Surface a distinct non-skip; do not retry or continue on that transaction.
+export class JournalHeaderDeadlock extends Error {
+    constructor() { super('retention journal: header deadlock; transaction rolled back') }
+}
+// Only internal refusal objects carry provenance. Never trust a public error
+// returned by an earlier call if a driver/adapter throws it in another phase.
 const safeReasons = new WeakMap<Error, string>()
+function publicRefusal(reason: string) {
+    return reason === 'header deadlock' ? new JournalHeaderDeadlock()
+        : reason === 'campaign_reserved' ? Object.assign(new Error(reason), { code: reason }) : new Error(`retention journal: ${reason}`)
+}
 function refusal(reason: string) {
-    const error = reason === 'campaign_reserved' ? Object.assign(new Error(reason), { code: reason }) : new Error(`retention journal: ${reason}`)
+    const error = publicRefusal(reason)
     safeReasons.set(error, reason)
     return error
 }
 function sanitized(error: unknown, fallback: string) {
-    return refusal(error instanceof Error ? safeReasons.get(error) ?? fallback : fallback)
+    return publicRefusal(error instanceof Error ? safeReasons.get(error) ?? fallback : fallback)
 }
 function check(ok: unknown, reason: string): asserts ok {
     if (!ok) throw refusal(reason)
@@ -194,14 +204,41 @@ async function writeOnce<Tx extends JournalTx, T>(db: JournalDatabase<Tx>, sha: 
     }
 }
 
+// The shared claim API intentionally discards driver objects. Observe only its
+// raw header statement, before sanitization: diagnostic codes from arbitrary
+// nested causes (or P2034/SQLSTATE alone) are not server rollback evidence.
+function headerErrno(error: unknown) {
+    const own = (e: unknown, key: string): unknown => e && typeof e === 'object' ? Object.getOwnPropertyDescriptor(e, key)?.value : undefined
+    try {
+        const candidates = [own(error, 'errno')]
+        if (own(error, 'code') === 'P2010') {
+            const meta = own(error, 'meta')
+            candidates.push(own(meta, 'code'), own(own(own(meta, 'driverAdapterError'), 'cause'), 'originalCode'))
+        }
+        const supplied = candidates.filter(v => v !== undefined)
+        // Conflicting fields are not evidence of either a duplicate or a victim.
+        if (supplied.length) return ([1062, 1213] as const).find(n => supplied.every(v => v === n || v === String(n)))
+    } catch { /* malformed or revoked proxy */ }
+}
+
 /** Insert-only. Duplicate plan/campaign is a conflict, not an upsert. All
  * rows and the exact seal must read back before this one transaction commits. */
 export async function persistLargePlan(db: JournalDatabase, input: SealedPlan): Promise<void> {
     const plan = pin(input), { planSha256: sha, headerJson } = plan, { siteId, batchId } = binding(plan)
     await writeOnce(db, sha, 0, async tx => {
         await verifyInstance(tx, plan)
-        try { await insertCampaignHeader(tx, sha, siteId, batchId, headerJson, 'open') }
-        catch (error) { throw refusal(reservationFailure(error) === 'campaign_reserved' ? 'campaign_reserved' : 'write failed') }
+        check(!('$connect' in tx), 'write failed') // do not hide the claim's root-client guard
+        let errno: ReturnType<typeof headerErrno>
+        try {
+            await insertCampaignHeader({ $executeRaw: async (sql, ...values) => {
+                try { return await tx.$executeRaw(sql, ...values) }
+                catch (error) { errno = headerErrno(error); throw error }
+            } }, sha, siteId, batchId, headerJson, 'open')
+        } catch (error) {
+            const claim = reservationFailure(error)
+            if (errno === 1213 && claim === 'reservation_write_failed') throw refusal('header deadlock')
+            throw refusal(errno === 1062 && claim === 'campaign_reserved' ? 'campaign_reserved' : 'write failed')
+        }
         for (const p of plan.parts) {
             check(await tx.$executeRaw`INSERT INTO NewsletterRetentionLargeJournal
                 (planSha256, ordinal, entrySha256, bodyJson, rowCount, status, createdAtUtc)

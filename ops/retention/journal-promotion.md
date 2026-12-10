@@ -62,7 +62,7 @@ GRANT SELECT, INSERT, UPDATE ON `PROXY_SCHEMA`.`NewsletterRetentionLargeJournal`
 SHOW GRANTS FOR 'newsletter_retention'@'127.0.0.1';
 ```
 
-Em conexão nova, comparar o conjunto **inteiro** com [as sete concessões exatas](mysql-user.sql) mais USAGE. SELECT lê o plano/recibos; INSERT sela a reserva e as partes (ou a reserva permanente da campanha pequena); UPDATE registra o recibo da parte e as transições condicionais do cabeçalho. **Nunca DELETE no journal**, nem privilégio de schema, DDL, `_prisma_migrations`, grant option ou role. Não usar writes como sondas em produção. Para retirada autorizada, sem consumidor nem transação em voo, verificar o estado pós-grant e a propriedade do delta; executar somente:
+Em conexão nova, comparar o conjunto **inteiro** com [as sete concessões exatas](mysql-user.sql) mais USAGE. SELECT lê o plano/recibos; INSERT sela a reserva e as partes (ou a reserva permanente de campanha inteira, inclusive no aplicador histórico); UPDATE registra o recibo da parte e as transições condicionais do cabeçalho. **Nunca DELETE no journal**, nem privilégio de schema, DDL, `_prisma_migrations`, grant option ou role. Não usar writes como sondas em produção. Para retirada autorizada, sem consumidor nem transação em voo, verificar o estado pós-grant e a propriedade do delta; executar somente:
 
 ```sql
 REVOKE SELECT, INSERT, UPDATE ON `PROXY_SCHEMA`.`NewsletterRetentionLargeJournal` FROM 'newsletter_retention'@'127.0.0.1';
@@ -70,6 +70,12 @@ SHOW GRANTS FOR 'newsletter_retention'@'127.0.0.1';
 ```
 
 Reler em conexão nova: igualdade exata aos seis grants anteriores mais USAGE. Preservar conta, schema, planos e recibos; não fazer `REVOKE ALL` nem `DROP USER` para desfazer o delta.
+
+### Auditoria do `small_done`
+
+Tanto `runSingleCampaign` como o aplicador de escrow/histórico fazem um **INSERT** em `NewsletterRetentionLargeJournal`, ordinal 0, antes do primeiro DELETE de campanha, na mesma transação InnoDB. O histórico também depende da tabela e do grant de INSERT: não é um executor limitado a SELECT/DELETE nas tabelas de campanha. Nenhum desses dois caminhos atualiza ou apaga a reserva. A releitura de uma transação confirmada deve encontrar a reserva; rollback após DELETE de filho deve restaurar o filho e não deixar reserva. Ausência sozinha não prova rollback; commit incerto exige reconciliação, não retry.
+
+O `bodyJson` novo é o objeto `{format:"newsletter-retention/small/v2",siteId,batchId,origin}`, com `origin:"small"` (campanha única) ou `origin:"historical"` (escrow/histórico); ambos os digests do cabeçalho são SHA-256 dos bytes UTF-8 desse JSON. A origem vem do código, não do arquivo, do operador ou do destinatário. O formato v1, sem origem, continua reservando a campanha: classificar a origem como **desconhecida**, sem inferência, backfill, UPDATE ou liberação. `small_done` não é recibo de parte nem evidência de fechamento de plano grande. Para auditar, conferir privadamente o cabeçalho/digests e registrar apenas a origem e os totais necessários, não o corpo.
 
 ### Drift, interrupção e rollback
 

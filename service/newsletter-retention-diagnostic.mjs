@@ -20,6 +20,9 @@ const codes = new Map([
     [45026, 'ER_SOCKET_TIMEOUT'], ['45026', 'ER_SOCKET_TIMEOUT'], ['ER_SOCKET_TIMEOUT', 'ER_SOCKET_TIMEOUT'],
 ])
 const wireCodes = new Set([...codes.values(), 'UNKNOWN'])
+// A reservation refusal can authorize continuing the batch. Do not project away a
+// secondary failure (e.g. lockReleaseFailed, a cause, or partial-commit counts).
+const refusalKeys = new Set([...Reflect.ownKeys(new Error('')), 'diagnostic'])
 export function campaignDriverCode(caught) {
     // Never stringify the exception, invoke getters, or search text/SQL. Follow
     // only known Prisma/adapter wrapper slots, with a work bound for bad input.
@@ -46,6 +49,8 @@ function projectDiagnostic(state, value, parentLimit) {
     const phase = own(value, 'phase'), parent = own(value, 'parent'), elapsedMs = own(value, 'elapsedMs'), code = own(value, 'code')
     if (!statePhases.get(state)?.includes(phase) || !integer(parentLimit, maxParents) || !integer(parent, parentLimit) ||
         (parent > 0) !== (phase === 'delete' || phase === 'postcondition') || !integer(elapsedMs, maxElapsedMs) || !wireCodes.has(code)) return null
+    // A verified duplicate/read of an existing claim carries no timeout/deadlock code.
+    if (state === 'campaign_reserved' && code !== 'UNKNOWN') return null
     return {phase, parent, elapsedMs, code}
 }
 
@@ -77,6 +82,8 @@ export function campaignFailure(error, parentLimit = maxParents) {
         if (!(error instanceof Error)) return null
         const state = own(error, 'message')
         if (!statePhases.has(state)) return null
+        if (state === 'campaign_reserved' && (Object.getPrototypeOf(error) !== Error.prototype ||
+            !Reflect.ownKeys(error).every(key => refusalKeys.has(key)))) return null
         if (!('diagnostic' in error)) return {state}
         const diagnostic = projectDiagnostic(state, own(error, 'diagnostic'), parentLimit)
         return diagnostic ? {state, diagnostic} : null

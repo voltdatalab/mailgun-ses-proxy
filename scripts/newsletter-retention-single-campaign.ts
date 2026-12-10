@@ -67,16 +67,20 @@ async function main() {
     }
     const client = () => new PrismaClient({ adapter:new PrismaMariaDb(p) })
     const proxy = client(), readback = client()
-    let failed = false
+    let failed = false, reserved = false
     try {
         const receipt = await runSingleCampaign({proxy, readback, readGhost, scope:{siteId,campaignSha256,databaseName,serverUuid,expected:{batches,messages,errors,notifications}},apply, ghostSource: file ? 'snapshot-file' : undefined})
         console.log(JSON.stringify({...receipt, ...evidence}))
-    } catch (err) { failed = true; throw err }
+    } catch (err) {
+        failed = true
+        reserved = campaignFailure(err)?.state === 'campaign_reserved'
+        throw err
+    }
     finally {
         // A broken socket may fail teardown too. Preserve the executor's
-        // original state/phase; a disconnect failure alone is never a skip.
+        // primary halt; do not emit a skippable refusal after failed teardown.
         const closed = await Promise.allSettled([proxy, readback].map(async c => c.$disconnect()))
-        if (!failed && closed.some(c => c.status === 'rejected')) throw new Error('execution_failed')
+        if ((!failed || reserved) && closed.some(c => c.status === 'rejected')) throw new Error('execution_failed')
     }
 }
 void main().catch((err: unknown) => {

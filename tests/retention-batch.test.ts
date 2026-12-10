@@ -113,6 +113,21 @@ describe('bounded sequential retention batch', () => {
             skipped: 1, skips: { campaign_budget_exceeded: 1 }, stoppedCampaignSha256: digest(2) })
         expect(f.execute).toHaveBeenCalledTimes(2); expect(existsSync(f.pausePath)).toBe(true)
     })
+    it.each(['simulate', 'apply'])('never ignores secondary failures attached to a reservation refusal: %s', async mode => {
+        const f = fixture(undefined, mode)
+        f.execute.mockRejectedValueOnce(Object.assign(Error('campaign_reserved'), {lockReleaseFailed:true}))
+        const s = await runBatch(f)
+        expect(s).toMatchObject({status:'halted',reason:'execution_failed',attempted:1,succeeded:0,skipped:0,receipts:[]})
+        expect(f.execute).toHaveBeenCalledOnce(); expect(f.postVerify).not.toHaveBeenCalled(); expect(existsSync(f.pausePath)).toBe(mode === 'apply')
+    })
+    it.each(['simulate', 'apply'].flatMap(mode => [
+        [mode, 'reservation_write_failed', 'reservation_write_failed'], [mode, 'private failure', 'execution_failed'],
+    ]))('%s stops later candidates on %s', async (mode, message, reason) => {
+        const f = fixture(undefined,mode)
+        f.execute.mockRejectedValueOnce(Error(message))
+        expect(await runBatch(f)).toMatchObject({status:'halted',reason,attempted:1,succeeded:0,skipped:0,receipts:[]})
+        expect(f.execute).toHaveBeenCalledOnce(); expect(f.postVerify).not.toHaveBeenCalled(); expect(existsSync(f.pausePath)).toBe(mode === 'apply')
+    })
     it('never classifies a worker timeout reported by execute as a pre-dispatch skip', async () => {
         const f = fixture(); f.execute.mockRejectedValueOnce(Error('worker_budget_exceeded'))
         expect(await runBatch(f)).toMatchObject({ status: 'halted', reason: 'execution_failed', attempted: 1, skipped: 0 })

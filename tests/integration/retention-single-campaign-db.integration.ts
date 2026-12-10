@@ -3,12 +3,17 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { PrismaMariaDb } from '@prisma/adapter-mariadb'
 import { createConnection, createPool, type Connection, type Pool } from 'mariadb'
 import { discover } from '../../scripts/retention-discovery.mjs'
 import { afterAll, beforeAll, test } from 'vitest'
 import { PrismaClient } from '../../lib/generated'
 import { runSingleCampaign } from '../../service/newsletter-retention-single-campaign'
+import { verifySmallCampaignClaim } from '../../service/newsletter-retention-campaign-claim'
+import { persistLargePlan, readLargeJournal, type JournalDatabase } from '../../service/newsletter-retention-large-journal'
+import { sealPlan } from '../../service/newsletter-retention-large-plan'
+import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
 import { singleCampaignCiTarget } from './single-campaign-ci-target'
 import { assertExactCiGrants } from './single-campaign-ci-grants'
 import { readGhostSnapshotFile } from '../../service/newsletter-retention-ghost-snapshot'
@@ -130,6 +135,89 @@ test('preflight preserves all rows; apply commits and verifies only the selected
         assert.deepEqual(await target.snapshot(), before)
         assert.deepEqual(await run(target, true), { state: 'committed_readback_ok', counts: expected })
         assert.deepEqual(await target.snapshot(), empty)
+        const { siteId, batchId } = before.batches[0]
+        const headers = await probe.query('SELECT ordinal, status, bodyJson FROM NewsletterRetentionLargeJournal WHERE siteId = ? AND batchId = ?', [siteId, batchId])
+        assert.equal(headers.length, 1); assert.equal(headers[0].ordinal, 0); assert.equal(headers[0].status, 'small_done')
+        assert.deepEqual(JSON.parse(headers[0].bodyJson), {format:'newsletter-retention/small/v2',siteId,batchId,origin:'small'})
+    })
+})
+
+// One connection per pool. Only the fixture reader can inspect both actors.
+// Match the blocking transaction via its own table IX: a duplicate-key probe
+// can materialize the blocker's implicit record lock on the requester's thread.
+async function waitForCampaignLock(small: bigint, large: bigint, smallFirst: boolean) {
+    const deadline = performance.now() + 5000
+    do {
+        const rows = await fixture.$queryRaw<{ isolationLevel: string }[]>`SELECT /*+ MAX_EXECUTION_TIME(1000) */ t.ISOLATION_LEVEL AS isolationLevel
+            FROM performance_schema.data_lock_waits w
+            JOIN performance_schema.data_locks l ON l.ENGINE = w.ENGINE AND l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+            JOIN performance_schema.data_locks h ON h.ENGINE = w.ENGINE AND h.ENGINE_TRANSACTION_ID = w.BLOCKING_ENGINE_TRANSACTION_ID
+            JOIN performance_schema.events_transactions_current t ON t.THREAD_ID = ${small} AND t.STATE = 'ACTIVE'
+            WHERE w.REQUESTING_THREAD_ID = ${smallFirst ? large : small} AND h.THREAD_ID = ${smallFirst ? small : large}
+              AND h.LOCK_TYPE = 'TABLE' AND h.LOCK_MODE = 'IX' AND h.LOCK_STATUS = 'GRANTED'
+              AND h.OBJECT_SCHEMA = l.OBJECT_SCHEMA AND h.OBJECT_NAME = l.OBJECT_NAME
+              AND l.OBJECT_SCHEMA = DATABASE() AND l.OBJECT_NAME = 'NewsletterRetentionLargeJournal'
+              AND l.INDEX_NAME = 'uq_retention_large_campaign' AND l.LOCK_STATUS = 'WAITING'`
+        if (rows.length) { assert.equal(rows[0].isolationLevel, 'SERIALIZABLE'); return }
+        await sleep(25)
+    } while (performance.now() < deadline)
+    assert.fail('did not observe the expected InnoDB campaign-key wait')
+}
+
+test.runIf(process.env.GITHUB_JOB === 'single-campaign-mysql84').each(['runSingleCampaign', 'persistLargePlan'] as const)(
+    'campaign-key race: %s commits', async winner => {
+    await withFixtures(async target => {
+        const before = await target.snapshot(), { siteId, batchId } = before.batches[0]
+        const plan = sealPlan({ ...target.scope, batchId, expected: { B: 1, M: 1, E: 1, N: 1 },
+            manifestSha256: hash('reservation race fixture'), cutoffUtc: '2021-01-01T00:00:00.000Z',
+            ghostStateSha256: ghostStateSha256({ campaignSha256: target.scope.campaignSha256,
+                databaseName: 'fixture_ghost', serverUuid: 'fixture-ghost' }, await target.readGhost()) },
+        { B: before.batches, M: before.messages, E: before.errors, N: before.notifications })
+        const [smallId, largeId] = await Promise.all([proxy, readback].map(async db =>
+            (await db.$queryRaw<{ id: bigint }[]>`SELECT PS_CURRENT_THREAD_ID() AS id`)[0].id))
+        assert.notEqual(smallId, largeId)
+
+        const smallFirst = winner === 'runSingleCampaign', holding = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const hold = async () => {
+            const timer = setTimeout(() => release.reject(new Error('race barrier expired')), 8000)
+            holding.resolve()
+            try { await release.promise } finally { clearTimeout(timer) }
+        }
+        // Pause only after the actual parent DELETE / complete journal callback.
+        // Forward all operations, affected counts and transaction options unchanged.
+        const heldSmall = proxy.$extends({ query: { newsletterBatch: { async deleteMany({ args, query }) {
+            const result = await query(args); assert.equal(result.count, 1); await hold(); return result
+        } } } })
+        const heldLarge: JournalDatabase = { $transaction: (fn, opts) => readback.$transaction(async tx => {
+            const result = await fn(tx); await hold(); return result
+        }, opts) }
+        const small = () => run(target, true, smallFirst ? heldSmall as unknown as PrismaClient : proxy)
+        const large = () => persistLargePlan(smallFirst ? readback : heldLarge, plan)
+        const first = smallFirst ? small() : large()
+        await Promise.race([holding.promise, first.then(() => assert.fail('winner bypassed barrier'))])
+        const attempts = Promise.allSettled([first, smallFirst ? large() : small()])
+        try { await waitForCampaignLock(smallId, largeId, smallFirst) }
+        finally { release.resolve(); await attempts } // no transaction outlives fixture cleanup
+        const [won, lost] = await attempts
+        if (won.status === 'rejected') throw won.reason
+        assert(lost.status === 'rejected' && lost.reason instanceof Error)
+        assert.equal(lost.reason.message, 'campaign_reserved')
+
+        const headers = await fixture.$queryRaw`SELECT ordinal, status FROM NewsletterRetentionLargeJournal
+            WHERE siteId = ${siteId} AND batchId = ${batchId}`
+        assert.deepEqual(headers, [{ ordinal: 0, status: smallFirst ? 'small_done' : 'open' }])
+        const stored = await readLargeJournal(fixture, plan.planSha256)
+        if (smallFirst) {
+            assert('code' in lost.reason && lost.reason.code === 'campaign_reserved')
+            assert.deepEqual(won.value, { state: 'committed_readback_ok', counts: expected })
+            await fixture.$transaction(tx => verifySmallCampaignClaim(tx, siteId, batchId, 'small'))
+            assert.equal(stored, null); assert.deepEqual(await target.snapshot(), empty)
+        } else {
+            assert('diagnostic' in lost.reason && (lost.reason.diagnostic as {phase: string}).phase === 'reservation')
+            assert.deepEqual(stored, { plan, receipts: [], nextOrdinal: 1, state: 'open', stateVersion: 0, finalEvidence: null })
+            assert.deepEqual(await target.snapshot(), before)
+        }
     })
 })
 
@@ -229,6 +317,8 @@ test('a divergent affected-row count after real child DML rolls back the transac
         } } } })
         await assert.rejects(run(target, true, writer as unknown as PrismaClient), { message: 'delete_failed' })
         assert.equal(deleted, 1, 'must reach and execute the child DELETE before refusal')
+        const { siteId, batchId } = before.batches[0]
+        assert.equal((await probe.query('SELECT ordinal FROM NewsletterRetentionLargeJournal WHERE siteId = ? AND batchId = ?', [siteId, batchId])).length, 0)
         assert.deepEqual(await target.snapshot(), before, 'independent reader must see the original full rows')
     })
 })

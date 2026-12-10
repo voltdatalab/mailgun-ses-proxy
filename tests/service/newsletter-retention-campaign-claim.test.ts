@@ -3,6 +3,14 @@ import { expect, test, vi } from 'vitest'
 import { PrismaClient } from '../../lib/generated/index.js'
 import { claimSmallCampaign, reservationFailure } from '../../service/newsletter-retention-campaign-claim.js'
 
+test('unrecognized origin cannot enter the tombstone or issue SQL', async () => {
+    const $executeRaw = vi.fn()
+    for (const invalid of [undefined, 'large', { origin: 'small' }]) {
+        await expect(claimSmallCampaign({ $executeRaw }, 'site', 'batch', invalid as 'small')).rejects.toThrow(/^invalid campaign claim origin$/)
+    }
+    expect($executeRaw).not.toHaveBeenCalled()
+})
+
 // Exercise the installed Prisma raw-error wrapper without a socket or database.
 // The only driver port is a synthetic adapter; it has no connection configuration.
 test('Prisma interactive raw INSERT wraps the MariaDB errno; only the header error survives', async () => {
@@ -12,9 +20,9 @@ test('Prisma interactive raw INSERT wraps the MariaDB errno; only the header err
     factory.connect = async () => ({...base, dispose:async () => {}, startTransaction:async () => ({...base, executeRaw, options:{usePhantomQuery:true}, commit:async () => {}, rollback})})
     const client = new PrismaClient({adapter:factory})
     try {
-        await expect(claimSmallCampaign(client, 'site', 'batch')).rejects.toThrow(/^reservation_write_failed$/)
+        await expect(claimSmallCampaign(client, 'site', 'batch', 'small')).rejects.toThrow(/^reservation_write_failed$/)
         expect(executeRaw).not.toHaveBeenCalled()
-        const attempt = client.$transaction(tx => claimSmallCampaign(tx, 'site', 'batch'))
+        const attempt = client.$transaction(tx => claimSmallCampaign(tx, 'site', 'batch', 'small'))
         const error = await attempt.catch((e: unknown) => e)
         expect(reservationFailure(error)).toBe('campaign_reserved'); expect(error).toMatchObject({message:'campaign_reserved'})
         expect(error).not.toHaveProperty('meta'); expect(error).not.toHaveProperty('cause'); expect(JSON.stringify(error)).not.toContain('private')

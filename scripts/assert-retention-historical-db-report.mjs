@@ -13,16 +13,16 @@ const attempt = value => typeof value === 'string' && uuid.test(value)
 const id = value => Number.isSafeInteger(value) && value > 0
 export function assertHistoricalDbReport(report, engine) {
     const refuse = () => { throw new Error('historical real-DB evidence incomplete or inconsistent') }
-    if (!['mysql', 'mariadb'].includes(engine) || !record(report) || report.version !== 1 || report.status !== 'passed' || report.stage !== 'complete'
+    if (!['mysql', 'mysql84', 'mariadb'].includes(engine) || !record(report) || report.version !== 1 || report.status !== 'passed' || report.stage !== 'complete'
         || report.engine !== engine || report.expectedCases !== HISTORICAL_DB_MODES.length || !Array.isArray(report.cases) || report.cases.length !== HISTORICAL_DB_MODES.length) refuse()
     const observed = report.observed
-    if (!record(observed) || observed.database !== 'mailgun_ci' || !id(observed.nativeConnectionId) || observed.transactionalTables !== 5 || observed.allInnoDB !== true
+    if (!record(observed) || observed.database !== 'mailgun_ci' || !id(observed.nativeConnectionId) || observed.transactionalTables !== 6 || observed.restrictedGrantsVerified !== true || observed.allInnoDB !== true
         || !hash(observed.sqlSchemaFingerprint) || !hash(observed.prismaFileFingerprint) || observed.sqlSchemaFingerprint === observed.prismaFileFingerprint
-        || typeof observed.serverVersion !== 'string' || (engine === 'mysql' ? !/^8\.0\./.test(observed.serverVersion) || /MariaDB/.test(observed.serverVersion) : !/^11\.4\..*MariaDB/.test(observed.serverVersion))) refuse()
+        || typeof observed.serverVersion !== 'string' || (engine === 'mysql' ? !/^8\.0\./.test(observed.serverVersion) || /MariaDB/.test(observed.serverVersion) : engine === 'mysql84' ? observed.serverVersion !== '8.4.7' : !/^11\.4\..*MariaDB/.test(observed.serverVersion))) refuse()
     for (const [index, mode] of HISTORICAL_DB_MODES.entries()) {
         const row = report.cases[index], refused = ['unsigned', 'gate-refusal'].includes(mode), rollback = ['rollback-after-delete', 'precommit-divergence'].includes(mode)
         const committed = !refused && !rollback && mode !== 'commit-unknown'
-        if (!record(row) || row.mode !== mode || row.state !== states[index] || row.sqlDeletedRows !== deleted[index] || row.preservedUnrelated !== true || row.cleanupVerified !== true
+        if (!record(row) || row.mode !== mode || row.state !== states[index] || row.smallDoneOrigin !== (rollback || refused ? null : 'historical') || row.sqlDeletedRows !== deleted[index] || row.preservedUnrelated !== true || row.cleanupVerified !== true
             || !hash(row.beforeSha256) || !hash(row.afterSha256) || !id(row.nativeConnectionId) || row.nativeConnectionId !== observed.nativeConnectionId || row.postcommitReads !== (committed ? 1 : 0)) refuse()
         if (refused) { if (row.attemptId !== null || row.transactionConnectionId !== null) refuse() }
         else if (!attempt(row.attemptId) || !id(row.transactionConnectionId) || row.transactionConnectionId === row.nativeConnectionId || row.isolation !== 'SERIALIZABLE') refuse()

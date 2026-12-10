@@ -168,6 +168,7 @@ describe('historical streaming adapter -> executor preparation -> admission refu
         const claim = vi.fn(async (tpl: TemplateStringsArray, ...values: unknown[]) => {
             expect(tpl.join('?')).toContain('INSERT INTO NewsletterRetentionLargeJournal'); expect(values.slice(1, 3)).toEqual([parent.siteId, parent.batchId])
             expect(values.at(-1)).toBe('small_done'); expect(order).toEqual([])
+            expect(JSON.parse(String(values[4]))).toEqual({format:'newsletter-retention/small/v2',siteId:parent.siteId,batchId:parent.batchId,origin:'historical'})
             if (mode === 'campaign-reserved') { claimWaiting.resolve(); await largeCommits.promise }
             if (mode === 'campaign-reserved' || mode === 'claim-write-failed') throw Object.assign(Error('private key'), {code:'P2010',meta:{driverAdapterError:{cause:{originalCode:mode === 'campaign-reserved' ? '1062' : '1452'}}}})
             return 1

@@ -101,7 +101,8 @@ jobs:
             [[ $version == 8.4.7 ]]
           done
           ./node_modules/.bin/prisma migrate deploy
-      - name: Prove preflight, apply, refusals and rollback with the exact grants
+      - name: Provision restricted fixture account
+        id: restricted
         shell: bash
         env:
           RETENTION_SINGLE_CAMPAIGN_DB_CI: '1'
@@ -109,17 +110,39 @@ jobs:
           set -euo pipefail
           RETENTION_CI_PASSWORD=$(openssl rand -hex 32)
           echo "::add-mask::$RETENTION_CI_PASSWORD"
+          printf 'password=%s\n' "$RETENTION_CI_PASSWORD" >> "$GITHUB_OUTPUT"
           export RETENTION_CI_PASSWORD
           CI_DB_ROOT_PASSWORD=ci-root-password node --experimental-strip-types tests/integration/provision-single-campaign-ci.mjs
+      - name: Prove preflight, apply, refusals and rollback with the exact grants
+        shell: bash
+        env:
+          RETENTION_SINGLE_CAMPAIGN_DB_CI: '1'
+          RETENTION_CI_PASSWORD: ${{ steps.restricted.outputs.password }}
+        run: |
+          set -euo pipefail
           suite=tests/integration/retention-single-campaign-db.integration.ts
           report=$(mktemp "$RUNNER_TEMP/single-campaign.XXXXXXXX")
           trap 'rm -f -- "$report"' EXIT
           node node_modules/vitest/vitest.mjs run --config vitest.single-campaign-db.config.ts "$suite" \
             --reporter=default --reporter=json --outputFile.json="$report"
-          # Vitest may exit zero with skipped tests. Require the selected file
-          # and at least the eight current cases, all individually passed.
+          # Fail closed if either race ordering is absent or any selected test skipped.
           jq -es --arg suite "$GITHUB_WORKSPACE/$suite" '
             length == 1 and (.[0] | .success == true and (.testResults | length == 1) and
               (.testResults[0] | .name == $suite and .status == "passed" and
-                (.assertionResults | length >= 8 and all(.[]; .status == "passed"))))
+                (.assertionResults | length >= 10 and all(.[]; .status == "passed") and
+                  (map(.title) | index("campaign-key race: runSingleCampaign commits") != null and
+                    index("campaign-key race: persistLargePlan commits") != null))))
           ' "$report" >/dev/null
+      - name: Historical executor — require committed claim and rollback after child DELETE
+        if: ${{ !cancelled() && steps.restricted.outcome == 'success' }}
+        env:
+          RETENTION_HISTORICAL_DB_CI: '1'
+          RETENTION_HISTORICAL_DB_ENGINE: mysql84
+          RETENTION_CI_PASSWORD: ${{ steps.restricted.outputs.password }}
+        run: node scripts/test-retention-historical-db.mjs
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() && hashFiles('artifacts/retention-historical-db-report.json') != '' }}
+        with:
+          name: mysql84-retention-historical-db-report
+          path: artifacts/retention-historical-db-report.json
+          if-no-files-found: error

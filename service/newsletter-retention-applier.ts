@@ -454,7 +454,7 @@ async function applyNewsletterRetentionBatch(
     ))
 
     if (beforeMutation) await beforeMutation()
-    await claimSmallCampaign(tx, parent.siteId, parent.batchId)
+    await claimSmallCampaign(tx, parent.siteId, parent.batchId, 'historical')
     const receipt = await deleteNewsletterBatchCheckingAffectedRows(tx, parent, messageIds, manifestBatch, manifestIndex, beforeMutation)
     await requireBatchPostconditions(tx, parent, messageIds)
     return receipt

@@ -299,6 +299,7 @@ function makeHarness(batch: BatchFixture = DEFAULT_BATCH, overrides: HarnessOver
         $executeRaw: vi.fn(async (sql: TemplateStringsArray, ...values: unknown[]) => {
             expect(sql.join('?')).toMatch(/INSERT INTO NewsletterRetentionLargeJournal/)
             expect(values.slice(1, 3)).toEqual([SITE_ID, batch.batchId]); expect(values.at(-1)).toBe('small_done')
+            expect(JSON.parse(String(values[4]))).toEqual({format:'newsletter-retention/small/v2',siteId:SITE_ID,batchId:batch.batchId,origin:'historical'})
             order.push('claim'); if (overrides.claimFailure) throw overrides.claimFailure
             return 1
         }),

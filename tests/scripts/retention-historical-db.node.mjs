@@ -66,7 +66,7 @@ test('catalog requires a nonempty native row array and exact own data fields on 
 test('real catalogFingerprint hashes pure serializer output from the unchanged ordered native SQL query', async () => {
     const source = await readFile(new URL('../integration/retention-historical-db.integration.ts', import.meta.url), 'utf8')
     assert.match(source, /import \{ serializeHistoricalCatalogRows \} from '..\/..\/scripts\/retention-historical-catalog\.mjs'/)
-    assert.match(source, /async function catalogFingerprint\(native: Connection\) \{\s*const rows = await native\.query\('SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, EXTRA FROM information_schema\.COLUMNS WHERE TABLE_SCHEMA = DATABASE\(\) AND TABLE_NAME IN \(\?, \?, \?, \?, \?\) ORDER BY TABLE_NAME, ORDINAL_POSITION', \[\.\.\.TABLES\]\)\s*assert\.ok\(rows\.length > 0\)\s*return hash\(serializeHistoricalCatalogRows\(rows\)\)/)
+    assert.match(source, /async function catalogFingerprint\(native: Connection\) \{\s*const rows = await native\.query\('SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, EXTRA FROM information_schema\.COLUMNS WHERE TABLE_SCHEMA = DATABASE\(\) AND TABLE_NAME IN \(\?, \?, \?, \?, \?, \?\) ORDER BY TABLE_NAME, ORDINAL_POSITION', TRANSACTIONAL_TABLES\)\s*assert\.ok\(rows\.length > 0\)\s*return hash\(serializeHistoricalCatalogRows\(rows\)\)/)
 })
 import { assertHistoricalCiTarget, historicalNativeConnectionOptions, runHistoricalCi } from '../../scripts/test-retention-historical-db.mjs'
 // Call only the installed driver's session-initialization method: no connection

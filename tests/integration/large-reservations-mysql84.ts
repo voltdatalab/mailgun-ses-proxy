@@ -57,7 +57,7 @@ async function raceClaims(writer: PrismaClient, observer: PrismaClient, f: Seed,
     const rollback = new Error('fixture rollback after scoped child DML')
     let smallDml = 0
     const small = (db: PrismaClient, winsLock: boolean) => db.$transaction(async tx => {
-        await claimSmallCampaign(tx, siteId, parent.batchId)
+        await claimSmallCampaign(tx, siteId, parent.batchId, 'small')
         smallDml += (await tx.newsletterMessages.deleteMany({ where: child })).count
         assert.equal(smallDml, 1)
         if (winsLock) await hold(tx)
@@ -85,7 +85,7 @@ async function raceClaims(writer: PrismaClient, observer: PrismaClient, f: Seed,
     assert.deepEqual(headers, [{ ordinal: 0, status: smallWon ? 'small_done' : 'open' }])
     const stored = await readLargeJournal(observer, plan.planSha256)
     if (smallWon) {
-        await observer.$transaction(tx => verifySmallCampaignClaim(tx, siteId, parent.batchId), options)
+        await observer.$transaction(tx => verifySmallCampaignClaim(tx, siteId, parent.batchId, 'small'), options)
         assert.equal(stored, null) // neither the losing header nor any of its parts survived
     } else {
         assert.deepEqual(stored, { plan, receipts: [], nextOrdinal: 1, state: 'open', stateVersion: 0, finalEvidence: null })
@@ -147,7 +147,7 @@ async function exerciseClose(writer: PrismaClient, reader: PrismaClient, f: Seed
     let callbacks = 0
     await assert.rejects(applyLargeJournalPart(writer, plan, 1, async () => ++callbacks), /not open/); assert.equal(callbacks, 0)
     await assert.rejects(close(), /incomplete or inactive plan/); assert.equal(collections, 2)
-    await assert.rejects(writer.$transaction(tx => claimSmallCampaign(tx, siteId, parent.batchId), options), isSmallReservationConflict)
+    await assert.rejects(writer.$transaction(tx => claimSmallCampaign(tx, siteId, parent.batchId, 'small'), options), isSmallReservationConflict)
     assert.deepEqual(await read(), closed)
     assert.equal(await reader.newsletterBatch.count({ where: sentinel }), 1)
 }

@@ -6,6 +6,7 @@ import mariadb, { type Connection } from 'mariadb'
 import { PrismaMariaDb } from '@prisma/adapter-mariadb'
 import { PrismaClient } from '../../lib/generated'
 import { test } from 'vitest'
+import { assertExactCiGrants } from './single-campaign-ci-grants'
 import { assertHistoricalCiTarget, historicalNativeConnectionOptions } from '../../scripts/test-retention-historical-db.mjs'
 import { serializeHistoricalCatalogRows } from '../../scripts/retention-historical-catalog.mjs'
 import { createInternalHistoricalRetentionExecutor } from '../../service/newsletter-retention-applier'
@@ -14,6 +15,7 @@ import { chunks, fixedRows, signedFixture, frame, hash, type Row, type Tag } fro
 
 const MODES = ['commit', 'rollback-after-delete', 'precommit-divergence', 'postcommit-failure', 'postcommit-mismatch', 'unsigned', 'gate-refusal', 'commit-unknown'] as const
 const TABLES = ['NewsletterBatch', 'NewsletterMessages', 'NewsletterErrors', 'NewsletterNotifications', 'NewsletterNotificationOrphan'] as const
+const TRANSACTIONAL_TABLES = [...TABLES, 'NewsletterRetentionLargeJournal']
 type Table = typeof TABLES[number]
 type Snapshot = Record<Table, Row[]>
 function fixtureTables(rows: ReturnType<typeof fixedRows>): Snapshot {
@@ -41,17 +43,33 @@ async function insert(native: Connection, table: Table, row: Row) {
     const values = keys.map(key => ['created', 'timestamp', 'reconciledAt'].includes(key) && row[key] !== null ? row[key]!.replace('T', ' ').replace('Z', '') : row[key])
     await native.query(`INSERT INTO \`${table}\` (${keys.map(key => `\`${key}\``).join(',')}) VALUES (${keys.map(() => '?').join(',')})`, values)
 }
+// Read by campaign key, not the expected digest: a wrong origin/shape cannot hide.
+const claimSql = `SELECT ordinal, status, bodyJson, planSha256, entrySha256 FROM NewsletterRetentionLargeJournal WHERE siteId = ? AND batchId = ?`
+type Header = { ordinal: number; status: string; bodyJson: string; planSha256: string; entrySha256: string }
+function observedOrigin(headers: Header[], parent: Row) {
+    if (!headers.length) return null
+    assert.equal(headers.length, 1)
+    const [header] = headers
+    assert.equal(header.ordinal, 0); assert.equal(header.status, 'small_done')
+    const body = JSON.parse(header.bodyJson)
+    assert.deepEqual(body, { format: 'newsletter-retention/small/v2', siteId: parent.siteId, batchId: parent.batchId, origin: 'historical' })
+    assert.equal(header.entrySha256, hash(header.bodyJson)); assert.equal(header.planSha256, header.entrySha256)
+    return 'historical' as const
+}
 async function cleanup(native: Connection, fixtures: Snapshot) {
     // Exact finite fixture IDs only. No broad DELETE, truncate or shared test data.
     for (const table of [...TABLES].reverse()) {
         const ids = fixtures[table].map(row => row.id)
         await native.query(`DELETE FROM \`${table}\` WHERE id IN (${ids.map(() => '?').join(',')})`, ids)
     }
+    const parent = fixtures.NewsletterBatch[0], keys = [parent.siteId, parent.batchId]
+    await native.query('DELETE FROM NewsletterRetentionLargeJournal WHERE siteId = ? AND batchId = ? AND ordinal = 0 AND status = ?', [...keys, 'small_done'])
+    assert.equal((await native.query(claimSql, keys)).length, 0, 'owned fixture claim cleanup readback')
     const remaining = await snapshot(native, fixtures)
     assert.equal(Object.values(remaining).flat().length, 0, 'own fixture cleanup readback')
 }
 async function catalogFingerprint(native: Connection) {
-    const rows = await native.query('SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, EXTRA FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (?, ?, ?, ?, ?) ORDER BY TABLE_NAME, ORDINAL_POSITION', [...TABLES])
+    const rows = await native.query('SELECT TABLE_NAME, COLUMN_NAME, ORDINAL_POSITION, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, EXTRA FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (?, ?, ?, ?, ?, ?) ORDER BY TABLE_NAME, ORDINAL_POSITION', TRANSACTIONAL_TABLES)
     assert.ok(rows.length > 0)
     return hash(serializeHistoricalCatalogRows(rows))
 }
@@ -100,22 +118,41 @@ test('mandatory connected historical executor with real Serializable SQL and nat
         const observed = await native.query('SELECT DATABASE() AS db, CURRENT_USER() AS principal, VERSION() AS version, CONNECTION_ID() AS connectionId')
         assert.equal(observed[0].db, 'mailgun_ci'); assert.match(observed[0].principal, /^ci@/)
         if (target.engine === 'mariadb') assert.match(observed[0].version, /^11\.4\..*MariaDB/)
+        else if (target.engine === 'mysql84') assert.equal(observed[0].version, '8.4.7')
         else { assert.match(observed[0].version, /^8\.0\./); assert.doesNotMatch(observed[0].version, /MariaDB/) }
-        const engines = await native.query('SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (?, ?, ?, ?, ?)', [...TABLES])
-        assert.equal(engines.length, TABLES.length)
+        const engines = await native.query('SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (?, ?, ?, ?, ?, ?)', TRANSACTIONAL_TABLES)
+        assert.equal(engines.length, TRANSACTIONAL_TABLES.length)
         assert.ok(engines.every((row: { ENGINE: string }) => row.ENGINE === 'InnoDB'))
         await native.query('SET SESSION innodb_lock_wait_timeout = 1')
-        prisma = new PrismaClient({ adapter: new PrismaMariaDb({ ...connection, connectionLimit: 2, connectTimeout: 5000, acquireTimeout: 5000 }) })
+        const password = process.env.RETENTION_CI_PASSWORD
+        assert.ok(password && /^[0-9a-f]{64}$/.test(password), 'requires the ephemeral restricted CI credential')
+        let cachingRsaPublicKey: string | undefined
+        if (target.engine !== 'mariadb') {
+            const [key] = await native.query("SHOW GLOBAL STATUS LIKE 'Caching_sha2_password_rsa_public_key'")
+            assert.match(key.Value, /^-----BEGIN PUBLIC KEY-----/); cachingRsaPublicKey = key.Value
+        }
+        const restricted = { ...connection, user: 'retention_ci', password, cachingRsaPublicKey, connectionLimit: 2, connectTimeout: 5000, acquireTimeout: 5000 }
+        prisma = new PrismaClient({ adapter: new PrismaMariaDb(restricted) })
         const prismaIdentity = await prisma.$queryRawUnsafe<Array<{ db: string; principal: string }>>('SELECT DATABASE() AS db, CURRENT_USER() AS principal')
-        assert.equal(prismaIdentity[0].db, 'mailgun_ci'); assert.match(prismaIdentity[0].principal, /^ci@/)
+        assert.equal(prismaIdentity[0].db, 'mailgun_ci'); assert.match(prismaIdentity[0].principal, /^retention_ci@[a-zA-Z0-9.:-]+$/)
+        // Native text protocol for SHOW GRANTS, including MariaDB. Never log rows.
+        const probe = await mariadb.createConnection(restricted)
+        try {
+            const [{ principal }] = await probe.query('SELECT CURRENT_USER() AS principal')
+            assert.equal(principal, prismaIdentity[0].principal)
+            const grants: Record<string, string>[] = await probe.query('SHOW GRANTS')
+            assertExactCiGrants(grants.map(row => Object.values(row)[0]), principal)
+        } finally { await probe.end() }
         const prismaFingerprint = hash(await readFile('prisma/schema.prisma'))
         const sqlFingerprint = await catalogFingerprint(native)
         assert.notEqual(sqlFingerprint, prismaFingerprint, 'independent schema domains')
-        artifact.observed = { database: observed[0].db, serverVersion: observed[0].version, nativeConnectionId: Number(observed[0].connectionId), transactionalTables: TABLES.length, allInnoDB: true, sqlSchemaFingerprint: sqlFingerprint, prismaFileFingerprint: prismaFingerprint }
+        artifact.observed = { database: observed[0].db, serverVersion: observed[0].version, nativeConnectionId: Number(observed[0].connectionId), restrictedGrantsVerified: true, transactionalTables: engines.length, allInnoDB: true, sqlSchemaFingerprint: sqlFingerprint, prismaFileFingerprint: prismaFingerprint }
         artifact.stage = 'cases'
         for (const mode of MODES) {
             artifact.stage = mode
             const rows = fixedRows(mode), fixtures = fixtureTables(rows)
+            const claimKeys = [rows.parent.siteId, rows.parent.batchId]
+            assert.equal((await native.query(claimSql, claimKeys)).length, 0, 'refuse pre-existing campaign reservation')
             const absent = await snapshot(native, fixtures)
             assert.equal(Object.values(absent).flat().length, 0, 'refuse collision with any existing fixture ID')
             // Take ownership only after absence is observed. Seed finite rows using
@@ -185,6 +222,8 @@ test('mandatory connected historical executor with real Serializable SQL and nat
                                             assert.equal(deleteCount, 1)
                                             const within = await tx.$queryRawUnsafe<Array<{ n: bigint }>>('SELECT COUNT(*) AS n FROM NewsletterNotifications WHERE id = ?', rows.notification.id)
                                             assert.equal(Number(within[0].n), 0, 'actual SQL DELETE visible inside the real transaction')
+                                            const claims = await tx.$queryRawUnsafe<Header[]>(claimSql, ...claimKeys)
+                                            assert.equal(observedOrigin(claims, rows.parent), 'historical', 'claim and child DELETE share the transaction')
                                             throw injection
                                         }
                                         return deleted
@@ -242,6 +281,8 @@ test('mandatory connected historical executor with real Serializable SQL and nat
             const committed = !rolledBack && !refused && mode !== 'commit-unknown'
             const expectedState = rolledBack ? 'rollback_confirmed' : refused ? 'refused_before_transaction' : mode === 'commit-unknown' ? 'commit_unknown' : mode.startsWith('postcommit') ? 'committed_readback_failed' : 'committed_readback_ok'
             assert.equal(receipt.state, expectedState)
+            const smallDoneOrigin = observedOrigin(await reader.query(claimSql, claimKeys), rows.parent)
+            assert.equal(smallDoneOrigin, rolledBack || refused ? null : 'historical', 'independent committed state')
             if (rolledBack || refused) assert.deepEqual(after, before, 'native before/after full scalar rows equal')
             assert.equal(deleteCount, mode === 'rollback-after-delete' ? 1 : refused || mode === 'precommit-divergence' ? 0 : 4)
             assert.equal(postReads, committed ? 1 : 0)
@@ -250,7 +291,7 @@ test('mandatory connected historical executor with real Serializable SQL and nat
             if (refused) assert.equal(attemptId, '')
             if (committed || mode === 'commit-unknown') assert.deepEqual(finalCounts, { parents: mode === 'postcommit-mismatch' ? 1 : 0, messages: 0, errors: 0, notifications: 0, orphans: 0, lateEvents: 0 })
             await cleanup(reader, fixtures); activeFixtures = undefined
-            artifact.cases.push({ mode, state: receipt.state, attemptId: attemptId || null, rollbackAttemptId: rollbackAttempt || null, transactionConnectionId: txConnectionId || null, isolation: isolation || null, nativeConnectionId: Number(observed[0].connectionId), sqlDeletedRows: deleteCount, beforeSha256: hash(JSON.stringify(before)), afterSha256: hash(JSON.stringify(after)), preservedUnrelated: true, postcommitReads: postReads, committedNativeObservation: committedObservation ?? null, remaining: finalCounts, cleanupVerified: true })
+            artifact.cases.push({ mode, smallDoneOrigin, state: receipt.state, attemptId: attemptId || null, rollbackAttemptId: rollbackAttempt || null, transactionConnectionId: txConnectionId || null, isolation: isolation || null, nativeConnectionId: Number(observed[0].connectionId), sqlDeletedRows: deleteCount, beforeSha256: hash(JSON.stringify(before)), afterSha256: hash(JSON.stringify(after)), preservedUnrelated: true, postcommitReads: postReads, committedNativeObservation: committedObservation ?? null, remaining: finalCounts, cleanupVerified: true })
         }
         assert.equal(artifact.cases.length, MODES.length)
         assert.deepEqual(artifact.cases.map(row => row.mode), [...MODES])

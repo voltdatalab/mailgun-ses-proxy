@@ -156,8 +156,8 @@ function campaignCallbacks({env, config, sql, pool, work, spawn, observe}) {
                         const err = campaignErrorFrom(line(result.stderr), c.counts.batches)
                         if (err) throw err
                     }
-                    // A legacy result on stdout can only supply a terminal reservation
-                    // refusal. Never interpret stdout as a preflight skip or rollback.
+                    // The legacy stdout channel only permits exact reservation refusals,
+                    // never mixed with stderr or a success receipt.
                     if (!result.error && !result.signal && result.status === 1 && result.stderr === '') {
                         const err = campaignErrorFrom(line(result.stdout), c.counts.batches)
                         if (err?.message === 'campaign_reserved' || err?.message === 'reservation_write_failed') throw err
@@ -165,7 +165,7 @@ function campaignCallbacks({env, config, sql, pool, work, spawn, observe}) {
                     throw new Error('execution_failed')
                 }
                 const receipt = line(result.stdout)
-                const valid = exact(receipt,['state','counts','ghostSnapshotSha256','ghostStateSha256']) &&
+                const valid = result.stderr === '' && exact(receipt,['state','counts','ghostSnapshotSha256','ghostStateSha256']) &&
                     receipt.state === (mode === 'apply' ? 'committed_proxy_verified_ghost_pending' : 'preflight_ok') &&
                     exact(receipt.counts,tables) && tables.every(k => receipt.counts[k] === c.counts[k]) &&
                     receipt.ghostStateSha256 === evidence.ghostStateSha256 && receipt.ghostSnapshotSha256 === evidence.ghostSnapshotSha256

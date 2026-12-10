@@ -5,14 +5,14 @@ import { mkdir, writeFile } from 'node:fs/promises'
 // Accidental-use guard, not authentication of hostile hosted PR code. No dotenv.
 export function assertHistoricalCiTarget(env) {
     if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted'
-        || env.RETENTION_HISTORICAL_DB_CI !== '1' || !['mysql', 'mariadb'].includes(env.RETENTION_HISTORICAL_DB_ENGINE)
+        || env.RETENTION_HISTORICAL_DB_CI !== '1' || !['mysql', 'mysql84', 'mariadb'].includes(env.RETENTION_HISTORICAL_DB_ENGINE)
         || env.DATABASE_URL !== 'mysql://ci:ci-password@127.0.0.1:3306/mailgun_ci') {
         throw new Error('historical DB integration requires the explicit isolated hosted CI target')
     }
     return { host: '127.0.0.1', port: 3306, user: 'ci', password: 'ci-password', database: 'mailgun_ci', engine: env.RETENTION_HISTORICAL_DB_ENGINE }
 }
 export function historicalNativeConnectionOptions(target) {
-    if (!['mysql', 'mariadb'].includes(target.engine)) throw new Error('unsupported historical DB engine')
+    if (!['mysql', 'mysql84', 'mariadb'].includes(target.engine)) throw new Error('unsupported historical DB engine')
     return {
         host: target.host, port: target.port, user: target.user, password: target.password, database: target.database,
         timezone: 'Z', dateStrings: true, connectTimeout: 5000, socketTimeout: 10000,
@@ -27,7 +27,7 @@ export function runHistoricalCi(env = process.env, spawn = spawnSync) {
         stdio: 'inherit', timeout: 180000, killSignal: 'SIGKILL', env: {
             PATH: '/usr/bin:/bin', NODE_ENV: 'test', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted',
             RETENTION_HISTORICAL_DB_CI: '1', RETENTION_HISTORICAL_DB_ENGINE: env.RETENTION_HISTORICAL_DB_ENGINE,
-            DATABASE_URL: env.DATABASE_URL,
+            DATABASE_URL: env.DATABASE_URL, RETENTION_CI_PASSWORD: env.RETENTION_CI_PASSWORD,
         },
     })
     const gate = spawn(process.execPath, ['scripts/assert-retention-historical-db-report.mjs'], {

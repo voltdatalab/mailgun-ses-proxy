@@ -50,7 +50,9 @@ async function run(): Promise<void> {
         const message = error instanceof NewsletterRetentionCliError || error instanceof NewsletterRetentionApplyError
             ? error.message
             : 'newsletter retention command failed'
-        process.stderr.write(`${message}\n`)
+        const secondary = error instanceof NewsletterRetentionApplyError && error.lockReleaseFailed === true &&
+            ['commit_unknown', 'campaign_reserved', 'reservation_write_failed'].includes(message) ? ' lockReleaseFailed=true' : ''
+        process.stderr.write(`${message}${secondary}\n`)
         process.exitCode = 1
     }
 

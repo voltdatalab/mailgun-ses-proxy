@@ -8,18 +8,18 @@ import { readFile } from 'node:fs/promises'
 function report() {
     const attemptId = '11111111-1111-4111-8111-111111111111'
     const zero = { parents: 0, messages: 0, errors: 0, notifications: 0, orphans: 0, lateEvents: 0 }
-    return { version: 1, status: 'passed', stage: 'complete', engine: 'mysql', expectedCases: 8, observed: { database: 'mailgun_ci', serverVersion: '8.0.44', nativeConnectionId: 1, transactionalTables: 5, allInnoDB: true, sqlSchemaFingerprint: 'c'.repeat(64), prismaFileFingerprint: 'd'.repeat(64) }, cases: HISTORICAL_DB_MODES.map((mode, i) => {
+    return { version: 1, status: 'passed', stage: 'complete', engine: 'mysql', expectedCases: 8, observed: { database: 'mailgun_ci', serverVersion: '8.0.44', nativeConnectionId: 1, transactionalTables: 6, restrictedGrantsVerified: true, allInnoDB: true, sqlSchemaFingerprint: 'c'.repeat(64), prismaFileFingerprint: 'd'.repeat(64) }, cases: HISTORICAL_DB_MODES.map((mode, i) => {
         const refused = ['unsigned', 'gate-refusal'].includes(mode), rollback = ['rollback-after-delete', 'precommit-divergence'].includes(mode)
         const committed = !refused && !rollback && mode !== 'commit-unknown'
-        return { mode, state: ['committed_readback_ok', 'rollback_confirmed', 'rollback_confirmed', 'committed_readback_failed', 'committed_readback_failed', 'refused_before_transaction', 'refused_before_transaction', 'commit_unknown'][i], sqlDeletedRows: [4, 1, 0, 4, 4, 0, 0, 4][i], preservedUnrelated: true, cleanupVerified: true,
+        return { mode, smallDoneOrigin: rollback || refused ? null : 'historical', state: ['committed_readback_ok', 'rollback_confirmed', 'rollback_confirmed', 'committed_readback_failed', 'committed_readback_failed', 'refused_before_transaction', 'refused_before_transaction', 'commit_unknown'][i], sqlDeletedRows: [4, 1, 0, 4, 4, 0, 0, 4][i], preservedUnrelated: true, cleanupVerified: true,
             attemptId: refused ? null : attemptId, rollbackAttemptId: rollback ? attemptId : null, transactionConnectionId: refused ? null : 2, isolation: refused ? null : 'SERIALIZABLE', nativeConnectionId: 1, postcommitReads: committed ? 1 : 0, beforeSha256: 'a'.repeat(64), afterSha256: (rollback || refused ? 'a' : 'b').repeat(64), committedNativeObservation: committed ? zero : null,
             remaining: { parents: rollback || refused || mode === 'postcommit-mismatch' ? 1 : 0, messages: rollback || refused ? 1 : 0, errors: rollback || refused ? 1 : 0, notifications: rollback || refused ? 1 : 0, orphans: 0, lateEvents: 0 } }
     }) }
 }
-for (const engine of ['mysql', 'mariadb']) test(`synthetic complete ${engine} evidence validates, not real DB certification`, () => {
+for (const engine of ['mysql', 'mysql84', 'mariadb']) test(`synthetic complete ${engine} evidence validates, not real DB certification`, () => {
     const r = report()
     r.engine = engine
-    r.observed.serverVersion = engine === 'mysql' ? '8.0.44' : '11.4.8-MariaDB'
+    r.observed.serverVersion = engine === 'mysql' ? '8.0.44' : engine === 'mysql84' ? '8.4.7' : '11.4.8-MariaDB'
     assert.doesNotThrow(() => assertHistoricalDbReport(JSON.parse(JSON.stringify(r)), engine))
 })
 for (const [index, mode] of HISTORICAL_DB_MODES.entries()) {
@@ -62,6 +62,9 @@ for (const [label, change] of [
     ['failed', r => { r.status = 'failed' }], ['missing-observed', r => { delete r.observed }],
     ['wrong-observed-database', r => { r.observed.database = 'production' }], ['wrong-observed-engine', r => { r.observed.serverVersion = '11.4.8-MariaDB' }],
     ['nontransactional', r => { r.observed.allInnoDB = false }], ['wrong-table-count', r => { r.observed.transactionalTables = 4 }],
+    ['missing-restricted-grants', r => { delete r.observed.restrictedGrantsVerified }],
+    ['commit-without-claim', r => { r.cases[0].smallDoneOrigin = null }], ['commit-wrong-origin', r => { r.cases[0].smallDoneOrigin = 'small' }],
+    ['rollback-kept-claim', r => { r.cases[1].smallDoneOrigin = 'historical' }], ['missing-rollback-observation', r => { delete r.cases[1].smallDoneOrigin }],
     ['collapsed-schema-domains', r => { r.observed.sqlSchemaFingerprint = r.observed.prismaFileFingerprint }],
     ['wrong-native-session', r => { r.cases[0].nativeConnectionId = 3 }], ['startup', r => { r.stage = 'startup' }], ['wrong-engine', r => { r.engine = 'mariadb' }],
     ['missing-case', r => { r.cases.pop() }], ['duplicate-case', r => { r.cases[1] = r.cases[0] }], ['wrong-count', r => { r.expectedCases = 7 }],
@@ -93,6 +96,10 @@ test('connected workflow preserves audit gates, original reports and required is
     assert.match(workflow, /npm audit --omit=dev --audit-level=high/)
     assert.match(workflow, /npm audit --audit-level=high/)
     assert.match(workflow, /run: node --test[^\n]*retention-historical-db-report.node.mjs/)
+    const stacked = await readFile(new URL('../../.github/workflows/retention-mysql84.yaml', import.meta.url), 'utf8')
+    assert.match(stacked, /^  pull_request: *(?:#.*)?\n  workflow_dispatch:/m)
+    assert.match(stacked, /RETENTION_HISTORICAL_DB_ENGINE: mysql84[\s\S]*?run: node scripts\/test-retention-historical-db\.mjs/)
+    assert.match(stacked, /name: mysql84-retention-historical-db-report\n\s+path: artifacts\/retention-historical-db-report.json/)
     const config = await readFile(new URL('../../vitest.historical-db.config.ts', import.meta.url), 'utf8')
     assert.match(config, /setupFiles: \[\]/)
     assert.match(config, /retention-historical-db.integration.ts/)

@@ -206,6 +206,7 @@ export async function runCheckedSingleCampaign(input: SingleCampaignInput, delet
             const data = await selectCampaign(tx, scope, cutoff)
             const { siteId, batchId } = data.parents[0]
             if (!apply) {
+                failure = 'reservation_write_failed' // an unreadable journal never proves a safe skip
                 try { await assertCampaignUnclaimed(tx, siteId, batchId) }
                 catch (error) { failure = reservationFailure(error) ?? failure; throw error }
             }
@@ -226,7 +227,7 @@ export async function runCheckedSingleCampaign(input: SingleCampaignInput, delet
                 // independently confirmed rollback. Never retry either outcome.
                 enter('reservation')
                 failure = 'reservation_write_failed'
-                try { await claimSmallCampaign(tx, siteId, batchId) }
+                try { await claimSmallCampaign(tx, siteId, batchId, 'small') }
                 catch (error) { failure = reservationFailure(error) ?? failure; throw error }
                 failure = 'delete_failed'
                 for (const [i, parent] of data.parents.entries()) {
@@ -248,7 +249,7 @@ export async function runCheckedSingleCampaign(input: SingleCampaignInput, delet
             const identity = await identify(tx, scope)
             check(identity.sessionId !== proof.sessionId)
             const { siteId, batchId } = proof.data.parents[0]
-            await verifySmallCampaignClaim(tx, siteId, batchId)
+            await verifySmallCampaignClaim(tx, siteId, batchId, 'small')
             await requireAbsent(tx, proof.data)
         }, serializable)
         // The pre-delete file cannot prove post-delete state, even if reread.

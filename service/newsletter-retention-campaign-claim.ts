@@ -52,16 +52,18 @@ export async function assertCampaignUnclaimed(tx: JournalTx, siteId: string, bat
 // Strict INSERT in the same InnoDB transaction as ALL the small-path deletes.
 // A competing seal waits for our outcome on the same unique key, even if its
 // plan was computed before this transaction. Never upsert or remove the marker.
-function smallMarker(siteId: string, batchId: string) {
-    const body = JSON.stringify(['newsletter-retention/small/v1', siteId, batchId])
+type ClaimOrigin = 'small' | 'historical'
+function smallMarker(siteId: string, batchId: string, origin: ClaimOrigin) {
+    if (origin !== 'small' && origin !== 'historical') throw new Error('invalid campaign claim origin')
+    const body = JSON.stringify({ format: 'newsletter-retention/small/v2', siteId, batchId, origin })
     return { body, sha:createHash('sha256').update(body).digest('hex') }
 }
-export async function claimSmallCampaign(tx: Pick<JournalTx, '$executeRaw'>, siteId: string, batchId: string) {
-    const { body, sha } = smallMarker(siteId, batchId)
+export async function claimSmallCampaign(tx: Pick<JournalTx, '$executeRaw'>, siteId: string, batchId: string, origin: ClaimOrigin) {
+    const { body, sha } = smallMarker(siteId, batchId, origin)
     await insertCampaignHeader(tx, sha, siteId, batchId, body, 'small_done')
 }
-export async function verifySmallCampaignClaim(tx: JournalTx, siteId: string, batchId: string) {
-    const { body, sha } = smallMarker(siteId, batchId)
+export async function verifySmallCampaignClaim(tx: JournalTx, siteId: string, batchId: string, origin: ClaimOrigin) {
+    const { body, sha } = smallMarker(siteId, batchId, origin)
     const rows = await tx.$queryRaw<{ status: string; siteId: string; batchId: string; entrySha256: string; bodyJson: string }[]>`
         SELECT status, siteId, batchId, entrySha256, bodyJson FROM NewsletterRetentionLargeJournal
         WHERE planSha256 = ${sha} AND ordinal = 0`

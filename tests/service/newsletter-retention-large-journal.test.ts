@@ -7,12 +7,13 @@ import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state
 import { claimSmallCampaign } from '../../service/newsletter-retention-campaign-claim.js'
 import { proveLargeCampaignAbsent, type AbsenceTx } from '../../service/newsletter-retention-large-absence.js'
 import { describe, expect, it, vi } from 'vitest'
-import type { PrismaClient } from '../../lib/generated/index.js'
+import { ColumnTypeEnum, DriverAdapterError, mockAdapter, mockAdapterFactory } from '@prisma/driver-adapter-utils'
+import { PrismaClient } from '../../lib/generated/index.js'
 import { sealPlan } from '../../service/newsletter-retention-large-plan.js'
-import { applyLargeJournalPart, JournalCommitUnknown, persistLargePlan, readLargeJournal, closeLargeJournal, resumeLargeJournal, suspendLargeJournal,
+import { applyLargeJournalPart, JournalCommitUnknown, JournalHeaderDeadlock, persistLargePlan, readLargeJournal, closeLargeJournal, resumeLargeJournal, suspendLargeJournal,
     type JournalDatabase, type JournalTx, type ScopedPartMutation } from '../../service/newsletter-retention-large-journal.js'
 
-// Compile-time compatibility without importing or opening a Prisma client.
+// Compile-time compatibility. The runtime Prisma test below uses only a mock adapter.
 type Compatible<T extends JournalDatabase> = T
 export type PrismaInteractiveJournal = Compatible<PrismaClient>
 
@@ -228,7 +229,7 @@ describe('large journal (offline)', () => {
         const db = new Model(), otherTenant = {siteId:'other-site', batchId}, otherCampaign = {siteId, batchId:'other-campaign'}
         await persistLargePlan(db, fixture())
         await persistLargePlan(db, fixture('tenant', undefined, otherTenant))
-        const small = (s: typeof otherTenant) => db.$transaction(tx => claimSmallCampaign(tx, s.siteId, s.batchId), {isolationLevel:'RepeatableRead',maxWait:1000,timeout:7000})
+        const small = (s: typeof otherTenant) => db.$transaction(tx => claimSmallCampaign(tx, s.siteId, s.batchId, 'small'), {isolationLevel:'RepeatableRead',maxWait:1000,timeout:7000})
         await small(otherCampaign)
         await expect(small(otherTenant)).rejects.toThrow(/^campaign_reserved$/)
         await expect(persistLargePlan(db, fixture('later', undefined, otherCampaign))).rejects.toMatchObject({code:'campaign_reserved'})
@@ -236,17 +237,72 @@ describe('large journal (offline)', () => {
             {siteId,batchId,status:'open'}, {...otherTenant,status:'open'}, {...otherCampaign,status:'small_done'}])
     })
     it.each([
-        ['header', {code:'P2010',meta:{code:'23000'}}], ['header', {errno:1213}], ['header', {code:'P2002'}],
-        ['part', {code:'P2010',meta:{driverAdapterError:{cause:{originalCode:'1062'}}}}],
-    ] as const)('does not classify a non-unique header error or a duplicate outside the header as reserved: %#', async (where, driver) => {
-        const db = new Model(), plan = fixture()
-        const faulty: JournalDatabase = {$transaction: (fn, options) => db.$transaction(tx => fn({$queryRaw:tx.$queryRaw, $executeRaw:(sql,...v) => {
-            if ((where === 'header') === sql.join('?').includes('siteId, batchId')) throw Object.assign(Error('private SQL/1062'), driver)
-            return tx.$executeRaw(sql,...v)
-        }}), options)}
-        const attempt = persistLargePlan(faulty, plan)
-        await expect(attempt).rejects.toThrow(/^retention journal: write failed$/); await expect(attempt).rejects.not.toHaveProperty('meta')
+        ['header', {errno:1213}, true],
+        ['header', {code:'P2010',meta:{code:'1213'}}, true],
+        ['header', {code:'P2010',meta:{driverAdapterError:{cause:{kind:'TransactionWriteConflict',originalCode:'1213'}}}}, true],
+        ['header', {errno:1205}, false], ['header', {code:'1213'}, false],
+        ['header', {code:'P2034'}, false], ['header', {code:'P2002'}, false],
+        ['header', {code:'P2010',meta:{code:'1062',driverAdapterError:{cause:{originalCode:'1213'}}}}, false],
+        ['header', {errno:1213,code:'P2010',meta:{code:'1205'}}, false],
+        ['header', {code:'P2010',meta:{code:'40001'}}, false], ['header', {cause:{errno:1213}}, false],
+        ['part', {errno:1213}, false], ['part', {code:'P2010',meta:{driverAdapterError:{cause:{originalCode:'1062'}}}}, false],
+        ['identity', {errno:1213}, false],
+    ] as const)('reports only a positive server 1213 from the header INSERT as a deadlock: %#', async (where, driver, victim) => {
+        const db = new Model(), plan = fixture(), error = Object.assign(Error('private SQL/1062/1213'), driver)
+        const faulty: JournalDatabase = {$transaction: (fn, options) => db.$transaction(tx => fn({
+            $queryRaw:(sql,...v) => { if (where === 'identity') throw error; return tx.$queryRaw(sql,...v) },
+            $executeRaw:(sql,...v) => {
+                if (where === (sql.join('?').includes('siteId, batchId') ? 'header' : 'part')) throw error
+                return tx.$executeRaw(sql,...v)
+            },
+        }), options)}
+        const result = await persistLargePlan(faulty, plan).catch((e: unknown) => e)
+        if (victim) expect(result).toBeInstanceOf(JournalHeaderDeadlock)
+        else expect(result).toMatchObject({message:'retention journal: write failed'})
+        for (const key of ['code','meta','cause']) expect(result).not.toHaveProperty(key)
         expect(db.transactions).toHaveLength(1); expect(db.state.journal).toEqual([])
+    })
+    it('propagates the installed Prisma raw 1213 wrapper as a distinct failure and rolls back exactly once', async () => {
+        const base = mockAdapter('mysql'), factory = mockAdapterFactory('mysql')
+        const executeRaw = vi.fn(async () => { throw new DriverAdapterError({kind:'TransactionWriteConflict', originalCode:'1213', originalMessage:'private SQL'}) })
+        const queryRaw = vi.fn(async () => ({ columnNames:['databaseName','serverUuid'], columnTypes:[ColumnTypeEnum.Text, ColumnTypeEnum.Text], rows:[['proxy','server']] }))
+        const rollback = vi.fn(async () => {}), commit = vi.fn(async () => {})
+        const startTransaction = vi.fn(async () => ({...base, executeRaw, queryRaw, rollback, commit, options:{usePhantomQuery:true}}))
+        factory.connect = async () => ({...base, dispose:async () => {}, startTransaction})
+        const client = new PrismaClient({adapter:factory})
+        try {
+            await expect(persistLargePlan(client, fixture())).rejects.toBeInstanceOf(JournalHeaderDeadlock)
+            for (const fn of [startTransaction, queryRaw, executeRaw, rollback]) expect(fn).toHaveBeenCalledOnce()
+            expect(commit).not.toHaveBeenCalled()
+        } finally { await client.$disconnect() }
+    })
+    it('never sends the observed header INSERT through a root client', async () => {
+        const db = new Model(), executeRaw = vi.fn(async () => 1)
+        const faulty: JournalDatabase = {$transaction: (fn, options) => db.$transaction(tx => {
+            const root = { ...tx, $connect:async () => {}, $executeRaw:executeRaw }
+            return fn(root)
+        }, options)}
+        await expect(persistLargePlan(faulty, fixture())).rejects.toThrow(/^retention journal: write failed$/)
+        expect(executeRaw).not.toHaveBeenCalled()
+    })
+    it('does not reclassify a previously public reservation error from a different statement', async () => {
+        const db = new Model(), plan = fixture(); await persistLargePlan(db, plan)
+        const reserved = await persistLargePlan(db, plan).catch((e: unknown) => e)
+        expect(reserved).toMatchObject({code:'campaign_reserved'})
+        const faulty: JournalDatabase = {$transaction: (fn, options) => db.$transaction(tx => fn({
+            $queryRaw:() => { throw reserved }, $executeRaw: tx.$executeRaw,
+        }), options)}
+        await expect(persistLargePlan(faulty, plan)).rejects.toThrow(/^retention journal: write failed$/)
+    })
+    it('never classifies or replays 1213 from the transaction provider after the seal callback finishes', async () => {
+        const db = new Model(), plan = fixture()
+        const ambiguous: JournalDatabase = {$transaction: async (fn, options) => {
+            await db.$transaction(fn, options)
+            throw Object.assign(Error('private commit failure'), {errno:1213})
+        }}
+        const error = await persistLargePlan(ambiguous, plan).catch((e: unknown) => e)
+        expect(error).toBeInstanceOf(JournalCommitUnknown); expect(error).toMatchObject({planSha256:plan.planSha256, ordinal:0})
+        expect(db.transactions).toHaveLength(1); expect(db.state.journal).toHaveLength(1 + plan.parts.length)
     })
     it.each(['small_done','open'])('serializes competing small and precomputed large claims: %s wins', async first => {
         const db = new Model(), plan = fixture(), loser = first === 'open' ? 'small_done' : 'open'
@@ -256,7 +312,7 @@ describe('large journal (offline)', () => {
         db.attempted = kind => { if (kind === loser) waiting() }
         db.holdingClaim = async kind => { if (kind === first) { holding(); await gate } }
         const claim = (kind: string) => kind === 'open' ? persistLargePlan(db, plan) : db.$transaction(
-            async tx => { await claimSmallCampaign(tx, siteId, batchId); for (const p of plan.parts) await mark(tx, { ...p, ...plan }) },
+            async tx => { await claimSmallCampaign(tx, siteId, batchId, 'small'); for (const p of plan.parts) await mark(tx, { ...p, ...plan }) },
             { isolationLevel:'RepeatableRead', maxWait:1_000, timeout:7_000 })
         const winner = claim(first); await locked
         const competing = claim(loser); await queued
@@ -273,7 +329,7 @@ describe('large journal (offline)', () => {
         const gate = new Promise<void>(r => { release = r })
         db.attempted = kind => { if (kind === 'open') waiting() }
         const small = db.$transaction(async tx => {
-            await claimSmallCampaign(tx, siteId, batchId); await mark(tx, { ...plan.parts[0], ...plan })
+            await claimSmallCampaign(tx, siteId, batchId, 'small'); await mark(tx, { ...plan.parts[0], ...plan })
             claimed(); await gate; throw Error('after child DML')
         }, { isolationLevel:'RepeatableRead',maxWait:1000,timeout:7000 })
         await locked; const large = persistLargePlan(db, plan); await queued; release()
@@ -283,7 +339,7 @@ describe('large journal (offline)', () => {
     it('suspension holds the reservation and stops both new and receipted parts; only an explicit current-version resume reopens it', async () => {
         const db = new Model(), plan = fixture(), mutate = vi.fn(mark); await persistLargePlan(db, plan)
         await applyLargeJournalPart(db, plan, 1, mutate); await suspendLargeJournal(db, plan, 0)
-        await expect(db.$transaction(tx => claimSmallCampaign(tx,siteId,batchId), {isolationLevel:'RepeatableRead',maxWait:1000,timeout:7000})).rejects.toThrow()
+        await expect(db.$transaction(tx => claimSmallCampaign(tx,siteId,batchId, 'small'), {isolationLevel:'RepeatableRead',maxWait:1000,timeout:7000})).rejects.toThrow()
         expect(await readLargeJournal(db, plan.planSha256)).toMatchObject({state:'suspended', stateVersion:1, nextOrdinal:null, finalEvidence:null})
         for (const ordinal of [1,2]) await expect(applyLargeJournalPart(db, plan, ordinal, mutate)).rejects.toThrow('not open')
         await expect(persistLargePlan(db, fixture('stale'))).rejects.toThrow()
