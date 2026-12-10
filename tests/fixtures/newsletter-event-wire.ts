@@ -13,7 +13,8 @@ const actionTime = '2026-03-12T12:10:33.815Z'
 export const batch = '67d06c1db63e610001d5a840'
 export const site = 'weekly.example.test'
 
-export function wire(kind: Kind, transport: Transport, stream: 'newsletter' | 'transactional' = 'newsletter') {
+export function wire(kind: Kind, transport: Transport, stream: 'newsletter' | 'transactional' = 'newsletter',
+    categories: { bounceType?: unknown; bounceSubType?: unknown } = { bounceType: 'Permanent', bounceSubType: 'General' }) {
     const index = kinds.indexOf(kind) + 1
     const recipient = `reader-${index}@example.test`
     const source = 'dispatch@weekly.example.test'
@@ -24,7 +25,7 @@ export function wire(kind: Kind, transport: Transport, stream: 'newsletter' | 't
     const browser = { ...action, ipAddress: '192.0.2.18', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15' }
     const detail = {
         Delivery: { ...action, processingTimeMillis: Date.parse(actionTime) - Date.parse(mailTime), recipients: [recipient], smtpResponse: '250 2.0.0 OK queued', remoteMtaIp: '192.0.2.42' },
-        Bounce: { ...action, bounceType: 'Permanent', bounceSubType: 'General', feedbackId: `bounce-${messageId}`, bouncedRecipients: [{ emailAddress: recipient, action: 'failed', status: '5.1.1', diagnosticCode: 'smtp; 550 5.1.1 User unknown' }] },
+        Bounce: { ...action, ...categories, feedbackId: `bounce-${messageId}`, bouncedRecipients: [{ emailAddress: recipient, action: 'failed', status: '5.1.1', diagnosticCode: 'smtp; 550 5.1.1 User unknown' }] },
         Complaint: { ...action, feedbackId: `complaint-${messageId}`, complaintFeedbackType: 'abuse', complainedRecipients: [{ emailAddress: recipient }] },
         Open: browser,
         Click: { ...browser, link: 'https://weekly.example.test/articles/ciencia?utm_source=newsletter' },

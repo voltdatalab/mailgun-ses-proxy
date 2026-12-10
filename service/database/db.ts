@@ -1,4 +1,4 @@
-import { NotificationEvent } from "../../lib/core/aws-utils"
+import { compactNewsletterOrphanRaw, type NotificationEvent } from "../../lib/core/aws-utils"
 import type { Prisma } from "../../lib/generated"
 import { safeStringify } from "../../lib/core/common"
 import { prisma } from "../../lib/database"
@@ -80,16 +80,10 @@ function prepareNotificationData(event: NotificationEvent, rawEvent: string) {
     }
 }
 
-function prepareNewsletterNotificationData(event: NotificationEvent) {
-    // The Mailgun formatter (including on rollback) only inspects eventType
-    // for Bounce. Neither representation contains provider-controlled strings.
-    return prepareNotificationData(event, event.isBounce ? '{"eventType":"Bounce"}' : "{}")
-}
-
 export function saveNewsletterNotification(event: NotificationEvent) {
     return prisma.newsletterNotifications.upsert({
         where: { notificationId: event.notificationId },
-        create: prepareNewsletterNotificationData(event),
+        create: prepareNotificationData(event, event.compactNewsletterRaw),
         update: {}, // Redelivery must not overwrite an existing full notification.
     })
 }
@@ -97,7 +91,7 @@ export function saveNewsletterNotification(event: NotificationEvent) {
 export function saveNewsletterNotificationOrphan(event: NotificationEvent) {
     return prisma.newsletterNotificationOrphan.upsert({
         where: { notificationId: event.notificationId },
-        create: { ...prepareNewsletterNotificationData(event), reason: "missing_parent" },
+        create: { ...prepareNotificationData(event, event.raw), reason: "missing_parent" },
         update: {},
     })
 }
@@ -129,13 +123,13 @@ export async function reconcileNewsletterNotificationOrphan(
         const data = {
             messageId: orphan.messageId,
             notificationId: orphan.notificationId,
-            rawEvent: orphan.rawEvent,
+            rawEvent: compactNewsletterOrphanRaw(orphan.rawEvent),
             timestamp: orphan.timestamp,
             type: orphan.type,
         }
         await tx.newsletterNotifications.upsert({
             where: { notificationId: orphan.notificationId },
-            create: data, // Copy even a pre-compaction orphan verbatim.
+            create: data,
             update: {}, // An existing target owns its original payload.
         })
         await tx.newsletterNotificationOrphan.update({

@@ -12,8 +12,6 @@ vi.mock('@/lib/database', () => ({
     },
 }))
 
-vi.mock('@/lib/core/aws-utils', () => ({}))
-
 import { reconcileNewsletterNotificationOrphan } from '@/service/database/db'
 
 const transactionClient = {
@@ -69,16 +67,33 @@ describe('reconcileNewsletterNotificationOrphan', () => {
         expect(orphanUpdate).not.toHaveBeenCalled()
     })
 
+    it.each(['invalid json', '{"unexpected":true}', '[]', '{"Type":"Notification","Message":"bad"}'])(
+        'refuses an unrecognizable ledger payload without a write (case %#)', async rawEvent => {
+            orphanFindUnique.mockResolvedValue({ messageId: 'fixture-message-1', rawEvent })
+            messageFindUnique.mockResolvedValue({ id: 'message-row-1' })
+            await expect(reconcileNewsletterNotificationOrphan('orphan-notification-1')).rejects.toThrow()
+            expect(notificationUpsert).not.toHaveBeenCalled()
+            expect(orphanUpdate).not.toHaveBeenCalled()
+        },
+    )
+
+    const bounce = { eventType: 'Bounce', bounce: { bounceType: 'Transient', bounceSubType: 'MailboxFull' } }
+    const fullBounce = JSON.stringify({ ...bounce, mail: { messageId: 'fixture-message-1' } })
+    const sns = (message: string) => JSON.stringify({ Type: 'Notification', Message: message })
     it.each([
-        ['legacy', '{ "eventType": "Delivery", "mail": {"messageId":"fixture-message-1"} }'],
-        ['compact', '{}'],
-    ])('copies a %s orphan verbatim on create, never overwriting an existing target', async (_format, rawEvent) => {
+        ['full delivery', 'delivered', '{ "eventType": "Delivery", "mail": {"messageId":"fixture-message-1"} }', '{}'],
+        ['full direct bounce', 'failed', fullBounce, JSON.stringify(bounce)],
+        ['full SNS bounce', 'failed', sns(fullBounce), sns(JSON.stringify(bounce))],
+        ['old compact non-bounce', 'delivered', '{}', '{}'],
+        ['old compact bounce', 'failed', '{"eventType":"Bounce"}', '{"eventType":"Bounce"}'],
+        ['new compact SNS bounce', 'failed', sns(JSON.stringify(bounce)), sns(JSON.stringify(bounce))],
+    ])('compacts %s only on insert and leaves the diagnostic orphan in place', async (_format, type, rawEvent, compact) => {
         const timestamp = new Date('2026-08-26T00:00:00.000Z')
         orphanFindUnique.mockResolvedValue({
             id: 'orphan-row-1',
             notificationId: 'orphan-notification-1',
             messageId: 'fixture-message-1',
-            type: 'delivered',
+            type,
             timestamp,
             rawEvent,
             reconciledAt: null,
@@ -94,9 +109,9 @@ describe('reconcileNewsletterNotificationOrphan', () => {
             create: {
                 notificationId: 'orphan-notification-1',
                 messageId: 'fixture-message-1',
-                type: 'delivered',
+                type,
                 timestamp,
-                rawEvent,
+                rawEvent: compact,
             },
             update: {},
         })
