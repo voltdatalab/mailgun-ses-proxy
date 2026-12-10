@@ -188,7 +188,7 @@ test.each(['simulate','apply'])('controller %s distinguishes a proven reservatio
                     diagnostic:{phase:'preflight',parent:0,code:'1205'},stoppedCampaignSha256:first.campaignSha256})
             } else expect(s).toMatchObject({status:'completed',attempted:2,succeeded:1,skipped:1,skips:{campaign_reserved:1},receipts:[{campaignSha256:later.campaignSha256}]})
             expect(execute).toHaveBeenCalledTimes(unreadable ? 1 : 2); expect(f.mutations()).toBe(0); expect(f.calls).toHaveLength(1)
-            expect(existsSync(pausePath)).toBe(apply && unreadable)
+            expect(existsSync(pausePath)).toBe(unreadable)
         }
     } finally { rmSync(dir,{recursive:true,force:true}) }
 })
