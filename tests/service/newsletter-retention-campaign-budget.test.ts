@@ -28,7 +28,7 @@ function predicate(where: Where): (row: Row) => boolean {
 type Table = 'newsletterBatch' | 'newsletterMessages' | 'newsletterErrors' | 'newsletterNotifications' | 'systemMails' | 'newsletterNotificationOrphan'
 type State = Record<Table, Row[]>
 type Options = {
-    small?: boolean; perDeleteMs?: number; legacy?: boolean; wrongCount?: boolean
+    claimFailure?: unknown; small?: boolean; perDeleteMs?: number; legacy?: boolean; wrongCount?: boolean
     beforeProof?: (draft: State, reader: boolean) => void; afterCommit?: () => void; atGhost?: () => void
 }
 // Publish only a resolved writer callback. Virtual DML cost is not a MySQL measurement.
@@ -74,9 +74,10 @@ function fixture(opts: Options = {}) {
             },
         }]))
         let draftReserved = reserved
-        const result = await cb({ ...tables, $executeRaw(parts: TemplateStringsArray) {
-            expect(parts.join('?')).toContain("'small_done'"); expect(reader).toBe(false)
-            if (draftReserved) throw Error('duplicate key')
+        const result = await cb({ ...tables, $executeRaw(parts: TemplateStringsArray, ...values: unknown[]) {
+            expect(parts.join('?')).toContain('INSERT INTO NewsletterRetentionLargeJournal'); expect(values.at(-1)).toBe('small_done'); expect(reader).toBe(false)
+            if (opts.claimFailure) throw opts.claimFailure
+            if (draftReserved) throw Object.assign(Error('private key'), {errno:1062})
             draftReserved = true; return 1
         }, $queryRaw(parts: TemplateStringsArray) {
             const sql = parts.join('?')
@@ -100,8 +101,23 @@ function fixture(opts: Options = {}) {
 
 test('small path refuses a competing seal for both preflight and apply without deleting a row', async () => {
     const f = fixture({small:true}), before = structuredClone(f.rows()); f.simulateCompetingSeal()
-    await expect(f.run(undefined,false)).rejects.toThrow(); await expect(f.run()).rejects.toThrow()
+    await expect(f.run(undefined,false)).rejects.toMatchObject({message:'campaign_reserved',diagnostic:{phase:'preflight',parent:0}})
+    await expect(f.run()).rejects.toMatchObject({message:'campaign_reserved',diagnostic:{phase:'reservation',parent:0}})
     expect(f.mutations()).toBe(0); expect(f.rows()).toEqual(before)
+})
+
+test.each([
+    [{code:'P2010',meta:{code:'1062'}}, 'campaign_reserved'],
+    [{code:'P2010',meta:{driverAdapterError:{cause:{originalCode:'1062'}}}}, 'campaign_reserved'],
+    [{code:'P2010',meta:{code:'23000'}}, 'reservation_write_failed'],
+    [{errno:1452,sqlState:'23000'}, 'reservation_write_failed'],
+    [{code:'P2002'}, 'reservation_write_failed'],
+    [{code:'P2010',meta:{message:'Duplicate entry, errno 1062'}}, 'reservation_write_failed'],
+    [{errno:1213}, 'reservation_write_failed'],
+] as const)('reports only an exact header duplicate as reserved: %#', async (driver, state) => {
+    const f = fixture({small:true, claimFailure:Object.assign(Error('private SQL'), driver)}), before = structuredClone(f.rows())
+    await expect(f.run()).rejects.toMatchObject({message:state,diagnostic:{phase:'reservation',parent:0}})
+    expect(f.claimed()).toBe(false); expect(f.rows()).toEqual(before); expect(f.mutations()).toBe(0); expect(f.calls).toHaveLength(1)
 })
 
 test('budget admits only the bounded apply and keeps the small floor and large cap', () => {

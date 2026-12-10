@@ -123,7 +123,7 @@ function environment() {
 }
 
 describe('historical streaming adapter -> executor preparation -> admission refusal', () => {
-    it.each([...['before', 'inside', 'precommit'].flatMap(phase => ['ghost', 'queues', 'proxy', 'pressure', 'schema', 'correlation'].flatMap(collector => ['unsafe-safe', 'safe-unsafe'].map(direction => `snapshot-${phase}-${collector}-${direction}`))), ...Object.keys(failedReadbacks), 'distinct-schema', 'empty-flags', 'swap-schema', 'wrong-prisma', 'missing-sql-root', 'missing-prisma-root', 'missing-sql-approval', 'missing-prisma-approval', 'malformed-sql', 'malformed-prisma', 'unapproved-sql', 'unapproved-prisma', 'missing-ledger', 'ledger-scope-drift', 'ledger-id', 'process-replay', 'claim-deadline-late-success', 'claim-deadline-late-reject', 'claim-abort-late-success', 'claim-abort-late-reject', 'capture-once', 'capture-scope-mismatch', 'ledger-unavailable', 'ledger-refused', 'freshness-aftergates', 'substitution-aftergates', 'poison-aftergates', 'concurrent-newfactory-success', 'concurrent-newfactory-ghost', 'root-gate-substitution', 'malformed-bytes', 'concurrent-ghost', 'concurrent-success', 'concurrent-unsigned', 'concurrent-overlap-ghost', 'success', 'unsigned', 'wrong-key', 'wrapper', 'schema-attestation', 'prisma-attestation', 'policy', 'ghost', 'duplicate-ghost', 'dlq', 'missing-queue', 'unknown-queue', 'stale', 'future', 'pressure', 'live-schema', 'late', 'parent', 'content', 'count', 'postcommit', 'postcommit-throw', 'commit-unknown', 'rollback-confirmed', 'release', 'stall-prefix', 'stall-base', 'stall-delta', 'stall-trailer', 'abort', 'cleanup-stall', 'stale-afterstream', 'scope', 'null-dlq', 'precommit-late', 'postconditions', 'abort-beforemutation', 'clone-capability', 'self-attestation', 'acquisition-digest', 'binding-artifact', 'root-mutation', 'skip-callback', 'result-clone', 'wrong-rollback', 'live-cap'] as const)('integrated authenticated historical executor: %s', async (mode) => {
+    it.each([...['before', 'inside', 'precommit'].flatMap(phase => ['ghost', 'queues', 'proxy', 'pressure', 'schema', 'correlation'].flatMap(collector => ['unsafe-safe', 'safe-unsafe'].map(direction => `snapshot-${phase}-${collector}-${direction}`))), ...Object.keys(failedReadbacks), 'distinct-schema', 'empty-flags', 'swap-schema', 'wrong-prisma', 'missing-sql-root', 'missing-prisma-root', 'missing-sql-approval', 'missing-prisma-approval', 'malformed-sql', 'malformed-prisma', 'unapproved-sql', 'unapproved-prisma', 'missing-ledger', 'ledger-scope-drift', 'ledger-id', 'process-replay', 'claim-deadline-late-success', 'claim-deadline-late-reject', 'claim-abort-late-success', 'claim-abort-late-reject', 'capture-once', 'capture-scope-mismatch', 'ledger-unavailable', 'ledger-refused', 'freshness-aftergates', 'substitution-aftergates', 'poison-aftergates', 'concurrent-newfactory-success', 'concurrent-newfactory-ghost', 'root-gate-substitution', 'malformed-bytes', 'concurrent-ghost', 'concurrent-success', 'concurrent-unsigned', 'concurrent-overlap-ghost', 'success', 'unsigned', 'wrong-key', 'wrapper', 'schema-attestation', 'prisma-attestation', 'policy', 'ghost', 'duplicate-ghost', 'dlq', 'missing-queue', 'unknown-queue', 'stale', 'future', 'pressure', 'live-schema', 'late', 'parent', 'content', 'count', 'postcommit', 'postcommit-throw', 'campaign-reserved', 'claim-write-failed', 'commit-unknown', 'rollback-confirmed', 'release', 'stall-prefix', 'stall-base', 'stall-delta', 'stall-trailer', 'abort', 'cleanup-stall', 'stale-afterstream', 'scope', 'null-dlq', 'precommit-late', 'postconditions', 'abort-beforemutation', 'clone-capability', 'self-attestation', 'acquisition-digest', 'binding-artifact', 'root-mutation', 'skip-callback', 'result-clone', 'wrong-rollback', 'live-cap'] as const)('integrated authenticated historical executor: %s', async (mode) => {
         const f = fixture(), env = environment()
         // Test-only random principal. Never provision these keys in application/runtime.
         const childDirectory = mode === 'process-replay' ? process.env.RETENTION_SYNTHETIC_REPLAY_DIRECTORY : undefined
@@ -162,6 +162,17 @@ describe('historical streaming adapter -> executor preparation -> admission refu
         const baseObservation = { checkedAt: stamp, scopeHash: mode === 'scope' ? SCHEMA : selected.artifact.hash }
         const controller = new AbortController()
         if (mode === 'live-cap') env.tx.newsletterBatch.findFirst.mockResolvedValue(databaseRow({ ...parent, contents: 'x'.repeat(8 * 1024 ** 2) }))
+        // The modeled large owner keeps the unique header until the admitted historical
+        // writer is waiting; no business DML or receipt may advance in the meantime.
+        const claimWaiting = Promise.withResolvers<void>(), largeCommits = Promise.withResolvers<void>()
+        const claim = vi.fn(async (tpl: TemplateStringsArray, ...values: unknown[]) => {
+            expect(tpl.join('?')).toContain('INSERT INTO NewsletterRetentionLargeJournal'); expect(values.slice(1, 3)).toEqual([parent.siteId, parent.batchId])
+            expect(values.at(-1)).toBe('small_done'); expect(order).toEqual([])
+            if (mode === 'campaign-reserved') { claimWaiting.resolve(); await largeCommits.promise }
+            if (mode === 'campaign-reserved' || mode === 'claim-write-failed') throw Object.assign(Error('private key'), {code:'P2010',meta:{driverAdapterError:{cause:{originalCode:mode === 'campaign-reserved' ? '1062' : '1452'}}}})
+            return 1
+        })
+        Object.assign(env.tx, { $executeRaw: claim })
         const release = vi.fn(async () => { if (mode === 'release') throw new Error('private lock failure') })
         let gateCalls = 0
         let transactionAttempt = ''
@@ -444,7 +455,12 @@ describe('historical streaming adapter -> executor preparation -> admission refu
         if (mode === 'clone-capability') Object.assign(request, { capability: JSON.parse(JSON.stringify({ authenticated: true, artifactHash: selected.artifact.hash })) })
         if (mode === 'self-attestation') Object.assign(request, { trusted: true, collectionAuthenticated: true })
         if (mode === 'malformed-bytes') request.acquisition = { ...acquisition, reportBytes: Array.from(acquisition.reportBytes) as never }
-        const result = await executor(request)
+        const attempt = executor(request)
+        if (mode === 'campaign-reserved') {
+            await claimWaiting.promise
+            expect(order).toEqual([]); expect(readback).not.toHaveBeenCalled(); largeCommits.resolve()
+        }
+        const result = await attempt
         if (timeout) clearTimeout(timeout)
         if (mode === 'process-replay') {
             if (childDirectory) {
@@ -469,13 +485,18 @@ describe('historical streaming adapter -> executor preparation -> admission refu
             return
         }
         const committed = ['distinct-schema', 'empty-flags', 'success', 'postcommit', 'postcommit-throw', 'release', 'cleanup-stall', 'root-mutation', 'poison-aftergates', 'root-gate-substitution'].includes(mode)
-        expect(result.state).toBe(committed ? (mode.startsWith('postcommit') ? 'committed_readback_failed' : 'committed_readback_ok') : mode === 'rollback-confirmed' ? 'rollback_confirmed' : ['count', 'content', 'parent', 'commit-unknown', 'precommit-late', 'postconditions', 'abort-beforemutation', 'skip-callback', 'result-clone', 'wrong-rollback', 'live-cap'].includes(mode) ? 'commit_unknown' : 'refused_before_transaction')
+        expect(result.state).toBe(committed ? (mode.startsWith('postcommit') ? 'committed_readback_failed' : 'committed_readback_ok') : mode === 'rollback-confirmed' ? 'rollback_confirmed' : ['count', 'content', 'parent', 'campaign-reserved', 'claim-write-failed', 'commit-unknown', 'precommit-late', 'postconditions', 'abort-beforemutation', 'skip-callback', 'result-clone', 'wrong-rollback', 'live-cap'].includes(mode) ? 'commit_unknown' : 'refused_before_transaction')
         expect(readback).toHaveBeenCalledTimes(committed ? 1 : 0)
         if (Object.hasOwn(failedReadbacks, mode) || ['schema-attestation', 'prisma-attestation', 'swap-schema', 'wrong-prisma', 'unsigned'].includes(mode)) {
             expect(env.transaction).not.toHaveBeenCalled(); expect(order).toEqual([])
             expect(sourceClosed).toBe(true)
             if (Object.hasOwn(failedReadbacks, mode)) { expect(result.stage).toBe('admission'); expect(gateCalls).toBe(0) }
         }
+        if (mode === 'campaign-reserved' || mode === 'claim-write-failed') {
+            expect(result.reason).toBe(mode === 'campaign-reserved' ? 'campaign_reserved' : 'reservation_write_failed')
+            expect(claim).toHaveBeenCalledOnce(); expect(order).toEqual([])
+        } else expect(result.reason).toBeUndefined()
+        if (committed) expect(claim).toHaveBeenCalledOnce()
         if (committed) expect(order).toEqual(['newsletterNotifications', 'newsletterErrors', 'newsletterMessages', 'newsletterBatch'])
         if (mode === 'release') expect(result.cleanupFailures).toContain('lock_release_failed')
         expect(release).toHaveBeenCalledTimes(['clone-capability', 'self-attestation', 'malformed-bytes'].includes(mode) ? 0 : 1)
@@ -483,7 +504,7 @@ describe('historical streaming adapter -> executor preparation -> admission refu
         if (mode.startsWith('stall-') || mode === 'abort' || mode === 'cleanup-stall') expect(cleanup).toHaveBeenCalledOnce()
         if (mode === 'cleanup-stall') expect(result.cleanupFailures).toContain('source_cleanup_failed')
         expect(JSON.stringify(result)).not.toMatch(/example\.invalid|synthetic-parent|private .*failure|synthetic-group/)
-        if (['success', 'ghost', 'rollback-confirmed', 'commit-unknown', 'abort-beforemutation', 'precommit-late', 'postcommit'].includes(mode)) {
+        if (['success', 'ghost', 'campaign-reserved', 'claim-write-failed', 'rollback-confirmed', 'commit-unknown', 'abort-beforemutation', 'precommit-late', 'postcommit'].includes(mode)) {
             const callsBeforeReplay = gateCalls
             const transactionsBeforeReplay = env.transaction.mock.calls.length
             root.authorization = openHistoricalAuthorizationLedger(ledgerDirectory, 'synthetic-approval', scope)
@@ -782,6 +803,7 @@ describe('historical streaming adapter -> executor preparation -> admission refu
             if (name === 'newsletterNotificationOrphan') continue
             Object.assign(delegate, { deleteMany: async () => { order.push(name); return { count: mode === 'count' ? 2 : 1 } }, count: async () => 0 })
         }
+        Object.assign(env.tx, { $executeRaw: vi.fn(async () => 1) })
         const lease = await env.deps.createLockProvider().tryAcquire('newsletter-retention-apply')
         const run = async () => {
             try {

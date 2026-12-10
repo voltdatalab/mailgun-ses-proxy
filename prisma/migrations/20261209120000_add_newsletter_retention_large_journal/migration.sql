@@ -22,7 +22,8 @@ CREATE TABLE `NewsletterRetentionLargeJournal` (
     CONSTRAINT `ck_retention_large_shape` CHECK (
         (`ordinal` = 0 AND `siteId` IS NOT NULL AND `batchId` IS NOT NULL
             AND `entrySha256` = `planSha256` AND `rowCount` = 0 AND `affectedRows` IS NULL AND (
-                (`status` IN ('open','suspended') AND `stateVersion` >= 0 AND `committedAtUtc` IS NULL AND `finalEvidenceJson` IS NULL)
+                (((`status` = 'open' AND `stateVersion` >= 0) OR (`status` = 'suspended' AND `stateVersion` > 0))
+                    AND `committedAtUtc` IS NULL AND `finalEvidenceJson` IS NULL)
                 OR (`status` = 'small_done' AND `stateVersion` = 0 AND `committedAtUtc` IS NULL AND `finalEvidenceJson` IS NULL)
                 OR (`status` = 'closed' AND `stateVersion` > 0 AND `committedAtUtc` IS NOT NULL AND `finalEvidenceJson` IS NOT NULL)
             ))

@@ -139,7 +139,9 @@ function makeEscrowBatchRecords(manifestIndex: number) {
 
 function makeDatabase() {
     const tx = {
+        $executeRaw: vi.fn(async () => 1),
         newsletterBatch: {
+            findMany: vi.fn(async () => [{ id: privateRecord.batchRecordId }]),
             findFirst: vi.fn(async () => persistedRows.batch),
             deleteMany: vi.fn(async () => ({ count: 1 })),
             count: vi.fn(async () => 0),

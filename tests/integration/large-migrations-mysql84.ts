@@ -16,28 +16,32 @@ type Input = Fixture & { clean: Target; preapplied: Target; password: string; no
 const sqlFile = (name: string) => join(source, 'migrations', name, 'migration.sql')
 const checksum = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex')
 
-// A successful deploy is NOT a schema equivalence check. Compare the server's canonical DDL
-// with that from the same migration on the clean schema, including the enforced CHECK.
-async function journalDdl({ db }: Target) {
-    const [row] = await db.$queryRaw<{ 'Create Table': string }[]>`SHOW CREATE TABLE NewsletterRetentionLargeJournal`
-    assert.equal(typeof row['Create Table'], 'string')
-    return row['Create Table']
-}
-async function assertDdl(target: Target, reference: string, context?: string) {
-    const actual = await journalDdl(target)
-    if (context && actual !== reference) {
-        // Fixed, empty fixture DDL only. Never print SQL, generated schema names or inputs.
-        let i = 0
-        while (i < Math.min(reference.length, actual.length) && reference[i] === actual[i]) i++
-        const detail = (s: string) => {
-            const begin = s.slice(0, i).search(/[\w]+$/), start = begin < 0 ? i : begin
-            const token = s.slice(start).match(/^[\w]+/)?.[0]
-            return token && /^_?(?:utf8mb[34]|utf8|ascii|latin1)(?:_[a-z0-9_]+)?$/i.test(token) ? token :
-                `${s.charCodeAt(i)} at byte ${i}, line ${s.slice(0, i).split('\n').length}`
-        }
-        console.error(`DDL comparison (${context}): deployed ${detail(reference)}, fixture ${detail(actual)}; lengths ${reference.length}/${actual.length}`)
+// DBA promotion contract: a fresh Oracle mysql process for each operation. Private socket,
+// no inherited options/environment, no password in argv, and fixed SHOW CREATE output bytes.
+function promotionClient(f: Input, project: string) {
+    const cnf = join(project, 'mysql-client.cnf')
+    assert(/^[a-f0-9]+$/.test(f.password), 'unsupported fixture credential format')
+    writeFileSync(cnf, `[client]\npassword="${f.password}"\n`, { flag: 'wx', mode: 0o600 })
+    const mysql = (t: Target, input: Buffer, charset: 'utf8mb4' | 'latin1' = 'utf8mb4') => {
+        // A mismatch makes the scalar subquery return two rows, aborting batch input BEFORE DDL.
+        const guard = `SET @guard = (SELECT n FROM (SELECT 1 n UNION ALL SELECT 2) g WHERE n=1 OR NOT COALESCE((
+            DATABASE()='${t.database}' AND @@server_uuid='${f.uuid}' AND CURRENT_USER()='${f.user}@localhost'
+            AND @@character_set_client='${charset}' AND @@character_set_connection='${charset}'
+            AND @@character_set_results='${charset}' AND @@sql_quote_show_create=1),0));\nSET SESSION lock_wait_timeout=3;\n`
+        const charsetOption = charset === 'utf8mb4' ? '--default-character-set=utf8mb4' : '--default-character-set=latin1'
+        const p = spawnSync('/usr/bin/mysql', [`--defaults-file=${cnf}`, charsetOption,
+            '--protocol=SOCKET', `--socket=${f.socketPath}`, `--user=${f.user}`, `--database=${t.database}`,
+            '--batch', '--raw', '--skip-column-names', '--skip-reconnect'], {
+            input: Buffer.concat([Buffer.from(guard), input]), timeout: 30_000, killSignal: 'SIGKILL',
+            env: { HOME: project, TMPDIR: project, LC_ALL: 'C', NODE_ENV: 'test' }, cwd: project,
+        })
+        assert.equal(p.status, 0, 'fixture mysql promotion client failed')
+        return p.stdout
     }
-    assert(actual === reference, 'journal DDL drift')
+    const ddl = readFileSync(sqlFile(journal))
+    const show = (t: Target) => mysql(t, Buffer.from('SHOW CREATE TABLE NewsletterRetentionLargeJournal;\n'))
+    const apply = (t: Target, charset: 'utf8mb4' | 'latin1' = 'utf8mb4') => mysql(t, ddl, charset)
+    return { show, apply }
 }
 async function assertLedger({ db }: Target, names: string[], fileFor = sqlFile) {
     const rows = await db.$queryRaw<{ id: string; name: string; checksum: string; finished: number | bigint; rolled: number | bigint }[]>`
@@ -87,34 +91,49 @@ export async function exerciseLargeMigrations(f: Input) {
         migrate(f.preapplied, 'deploy')
         await assertLedger(f.preapplied, prefix)
         for (const n of names.filter(n => n >= journal)) stage(n)
+        const client = promotionClient(f, project)
+        const dropEmptyFixture = async (t: Target) => {
+            // Exclusively owned throwaway schema only. Never repair production drift by rebuilding.
+            await assertFixture(f, t)
+            const [{ n }] = await t.db.$queryRaw<{ n: bigint }[]>`SELECT COUNT(*) AS n FROM NewsletterRetentionLargeJournal`
+            assert.equal(Number(n), 0)
+            await t.db.$executeRaw`DROP TABLE NewsletterRetentionLargeJournal`
+        }
+        // Independent DBA reference, before exercising clean Prisma deploy in this schema.
+        client.apply(f.clean)
+        const reference = client.show(f.clean)
+        assert.match(reference.toString(), /CONSTRAINT `ck_retention_large_shape` CHECK/i)
+        assert.match(reference.toString(), /_utf8mb4\s*'(?:open|suspended|small_done|closed|pending|committed)'/i)
+        const assertDdl = (t: Target) => assert(client.show(t).equals(reference), 'journal DDL drift')
+        await dropEmptyFixture(f.clean)
         migrate(f.clean, 'deploy')
-        const reference = await journalDdl(f.clean)
-        assert.match(reference, /CONSTRAINT `ck_retention_large_shape` CHECK/i)
+        assertDdl(f.clean)
         const deployedIds = await assertLedger(f.clean, names)
         migrate(f.clean, 'deploy')
         assert.deepEqual(await assertLedger(f.clean, names), deployedIds)
 
-        // Apply only the checked-in DDL. Later, only Prisma resolve writes the journal's ledger entry.
-        // Use the same DDL client/character set in all three runtime-collation cases.
-        // db execute runs the file verbatim and (unlike migrate deploy) never records it.
-        const preapply = () => prisma(f.preapplied, 'db', 'execute', '--file', sqlFile(journal))
-        preapply()
-        await assertDdl(f.preapplied, reference, 'immediate preapply')
+        // Same migration bytes, WRONG input charset: prove the literal introducer survives an
+        // independent utf8mb4 read and is rejected before recording anything in Prisma.
+        client.apply(f.preapplied, 'latin1')
+        assert.match(client.show(f.preapplied).toString(), /_latin1\s*'(?:open|suspended|small_done|closed|pending|committed)'/i)
+        assert.throws(() => assertDdl(f.preapplied), { message: 'journal DDL drift' })
+        await assertLedger(f.preapplied, prefix)
+        await dropEmptyFixture(f.preapplied)
+        client.apply(f.preapplied)
+        assertDdl(f.preapplied)
+        await assert.rejects(f.preapplied.db.$executeRaw`INSERT INTO NewsletterRetentionLargeJournal
+            (planSha256, ordinal, siteId, batchId, entrySha256, bodyJson, rowCount, status, createdAtUtc, stateVersion)
+            VALUES (REPEAT('a',64), 0, 'fixture', 'fixture', REPEAT('a',64), '{}', 0, 'suspended', UTC_TIMESTAMP(3), 0)`,
+        /ck_retention_large_shape/i)
         const addDrift = () => f.preapplied.db.$executeRaw`ALTER TABLE NewsletterRetentionLargeJournal ALTER CHECK ck_retention_large_shape NOT ENFORCED`
         const restoreEmptyFixture = async () => {
-            // MySQL 8.4.7 reserializes the CHECK with _ascii (not _utf8mb4)
-            // literal introducers on ALTER CHECK. Merely toggling ENFORCED back
-            // is NOT a byte-exact restoration. Rebuild only this empty throwaway
-            // fixture; never use this as a repair for a deployed journal.
-            await assertFixture(f, f.preapplied)
-            const [{ n }] = await f.preapplied.db.$queryRaw<{ n: bigint }[]>`SELECT COUNT(*) AS n FROM NewsletterRetentionLargeJournal`
-            assert.equal(Number(n), 0)
-            await f.preapplied.db.$executeRaw`DROP TABLE NewsletterRetentionLargeJournal`
-            preapply()
-            await assertDdl(f.preapplied, reference, 'reconstructed empty fixture')
+            // ALTER CHECK can reserialize literal introducers; toggling ENFORCED back is not a restoration.
+            await dropEmptyFixture(f.preapplied)
+            client.apply(f.preapplied)
+            assertDdl(f.preapplied)
         }
         await addDrift()
-        await assert.rejects(assertDdl(f.preapplied, reference), { message: 'journal DDL drift' })
+        assert.throws(() => assertDdl(f.preapplied), { message: 'journal DDL drift' })
         await assertLedger(f.preapplied, prefix) // no journal recorded on mismatch
         await restoreEmptyFixture()
         await assertLedger(f.preapplied, prefix)
@@ -124,7 +143,7 @@ export async function exerciseLargeMigrations(f: Input) {
         migrate(f.preapplied, 'status')
         const finalIds = await assertLedger(f.preapplied, names)
         assert.deepEqual(finalIds.slice(0, resolvedIds.length), resolvedIds)
-        await assertDdl(f.preapplied, reference)
+        assertDdl(f.preapplied)
 
         // A byte-only artifact change has identical SQL semantics but must fail the checksum gate.
         // Do not touch the live ledger, the checked-in source, or the CLI's actual migration tree.
@@ -136,7 +155,7 @@ export async function exerciseLargeMigrations(f: Input) {
         await addDrift()
         migrate(f.preapplied, 'deploy') // no pending history; does not detect this drift
         assert.deepEqual(await assertLedger(f.preapplied, names), finalIds)
-        await assert.rejects(assertDdl(f.preapplied, reference), { message: 'journal DDL drift' })
+        assert.throws(() => assertDdl(f.preapplied), { message: 'journal DDL drift' })
         await restoreEmptyFixture()
         assert.deepEqual(await assertLedger(f.preapplied, names), finalIds)
     } finally { rmSync(project, { recursive: true, force: true }) }

@@ -3,6 +3,7 @@
 const statePhases = new Map([
     ...['preflight_failed', 'preflight_failed: Ghost parity', 'preflight_failed: database identity or schema',
         'preflight_failed: scope, count, age or correlation', 'campaign_budget_exceeded'].map(s => [s, ['preflight']]),
+    ['campaign_reserved', ['preflight', 'reservation']], ['reservation_write_failed', ['reservation']],
     ['delete_failed', ['delete', 'postcondition', 'requireAbsent']], ['commit_unknown', ['commit']],
     ['committed_readback_failed', ['readback']],
 ])
@@ -19,7 +20,7 @@ const codes = new Map([
     [45026, 'ER_SOCKET_TIMEOUT'], ['45026', 'ER_SOCKET_TIMEOUT'], ['ER_SOCKET_TIMEOUT', 'ER_SOCKET_TIMEOUT'],
 ])
 const wireCodes = new Set([...codes.values(), 'UNKNOWN'])
-function classify(caught) {
+export function campaignDriverCode(caught) {
     // Never stringify the exception, invoke getters, or search text/SQL. Follow
     // only known Prisma/adapter wrapper slots, with a work bound for bad input.
     try {
@@ -51,7 +52,7 @@ function projectDiagnostic(state, value, parentLimit) {
 // Fresh errors only: no cause, raw driver fields, message text, IDs or SQL.
 export function diagnosticError(state, phase, parent, elapsedMs, caught) {
     const ms = Number.isFinite(elapsedMs) ? Math.floor(elapsedMs) : NaN
-    const diagnostic = projectDiagnostic(state, {phase, parent, elapsedMs: ms, code: classify(caught)}, maxParents)
+    const diagnostic = projectDiagnostic(state, {phase, parent, elapsedMs: ms, code: campaignDriverCode(caught)}, maxParents)
     return diagnostic ? Object.assign(new Error(state), {diagnostic}) : new Error('execution_failed')
 }
 

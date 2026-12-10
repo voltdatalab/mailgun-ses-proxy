@@ -18,11 +18,11 @@ export type PrismaInteractiveJournal = Compatible<PrismaClient>
 
 const hash = (s: string) => createHash('sha256').update(s).digest('hex')
 const created = new Date('2024-01-01T00:00:00Z'), siteId = 'site', batchId = 'campaign'
-function fixture(manifest = 'manifest', ghost = hash('ghost-state')) {
-    return sealPlan({ siteId, batchId, campaignSha256: hash(batchId), manifestSha256: hash(manifest),
+function fixture(manifest = 'manifest', ghost = hash('ghost-state'), scope = {siteId, batchId}) {
+    return sealPlan({ ...scope, campaignSha256: hash(scope.batchId), manifestSha256: hash(manifest),
         ghostStateSha256: ghost, databaseName: 'proxy', serverUuid: 'server', cutoffUtc: '2025-01-01T00:00:00.000Z',
         expected: { B: 1, M: 2, E: 0, N: 0 } }, {
-        B: [{ id: 'b', siteId, batchId, created }], M: ['m1', 'm2'].map(id => ({ id, messageId: `ses:${id}`, newsletterBatchId: 'b', created })), E: [], N: []
+        B: [{ id: 'b', ...scope, created }], M: ['m1', 'm2'].map(id => ({ id, messageId: `ses:${id}`, newsletterBatchId: 'b', created })), E: [], N: []
     })
 }
 
@@ -109,14 +109,14 @@ class Model implements JournalDatabase<FakeTx> {
                 sql.push(q)
                 if (q.startsWith('INSERT INTO NewsletterRetentionLargeJournal')) {
                     expect(q).toContain('UTC_TIMESTAMP(3)')
-                    const status = q.includes("'small_done'") ? 'small_done' : q.includes("'open'") ? 'open' : 'pending'
+                    const status = q.includes('siteId, batchId') ? String(v[5]) : 'pending'
                     const header = status !== 'pending'
                     if (header) { this.attempted?.(status); await lock(); await this.holdingClaim?.(status) }
                     const rows = writable().journal
                     const row = { planSha256: String(v[0]), ordinal: header ? 0 : Number(v[1]), siteId: header ? String(v[1]) : null,
                         batchId: header ? String(v[2]) : null, entrySha256: String(v[header ? 3 : 2]), bodyJson: String(v[header ? 4 : 3]),
                         rowCount: header ? 0 : Number(v[4]), status, stateVersion: 0, finalEvidenceJson: null, createdAtUtc: created, committedAtUtc: null, affectedRows: null }
-                    if (rows.some(r => r.planSha256 === row.planSha256 && r.ordinal === row.ordinal || header && r.siteId === row.siteId && r.batchId === row.batchId)) throw Error('duplicate key')
+                    if (rows.some(r => r.planSha256 === row.planSha256 && r.ordinal === row.ordinal || header && r.siteId === row.siteId && r.batchId === row.batchId)) throw Object.assign(Error('private duplicate key'), { code:'P2010', meta:{driverAdapterError:{cause:{originalCode:'1062'}}} })
                     if (row.ordinal === 2 && this.fault === 'lateInsert') throw Error('insert rejected')
                     rows.push(row); return 1
                 }
@@ -220,9 +220,33 @@ describe('large journal (offline)', () => {
         expect(await readLargeJournal(db, plan.planSha256)).toBeNull()
         const race = await Promise.allSettled([persistLargePlan(db, plan), persistLargePlan(db, other)])
         expect(race.map(r => r.status)).toEqual(['fulfilled', 'rejected'])
-        await expect(persistLargePlan(db, plan)).rejects.toThrow('write failed')
+        await expect(persistLargePlan(db, plan)).rejects.toMatchObject({code:'campaign_reserved',message:'campaign_reserved'})
         expect(await readLargeJournal(db, plan.planSha256)).toEqual({ plan, receipts: [], nextOrdinal: 1, state:'open', stateVersion:0, finalEvidence:null })
         expect(await readLargeJournal(db, other.planSha256)).toBeNull()
+    })
+    it('reservations conflict only on the same tenant and campaign pair', async () => {
+        const db = new Model(), otherTenant = {siteId:'other-site', batchId}, otherCampaign = {siteId, batchId:'other-campaign'}
+        await persistLargePlan(db, fixture())
+        await persistLargePlan(db, fixture('tenant', undefined, otherTenant))
+        const small = (s: typeof otherTenant) => db.$transaction(tx => claimSmallCampaign(tx, s.siteId, s.batchId), {isolationLevel:'RepeatableRead',maxWait:1000,timeout:7000})
+        await small(otherCampaign)
+        await expect(small(otherTenant)).rejects.toThrow(/^campaign_reserved$/)
+        await expect(persistLargePlan(db, fixture('later', undefined, otherCampaign))).rejects.toMatchObject({code:'campaign_reserved'})
+        expect(db.state.journal.filter(row => row.ordinal === 0).map(({siteId,batchId,status}) => ({siteId,batchId,status}))).toEqual([
+            {siteId,batchId,status:'open'}, {...otherTenant,status:'open'}, {...otherCampaign,status:'small_done'}])
+    })
+    it.each([
+        ['header', {code:'P2010',meta:{code:'23000'}}], ['header', {errno:1213}], ['header', {code:'P2002'}],
+        ['part', {code:'P2010',meta:{driverAdapterError:{cause:{originalCode:'1062'}}}}],
+    ] as const)('does not classify a non-unique header error or a duplicate outside the header as reserved: %#', async (where, driver) => {
+        const db = new Model(), plan = fixture()
+        const faulty: JournalDatabase = {$transaction: (fn, options) => db.$transaction(tx => fn({$queryRaw:tx.$queryRaw, $executeRaw:(sql,...v) => {
+            if ((where === 'header') === sql.join('?').includes('siteId, batchId')) throw Object.assign(Error('private SQL/1062'), driver)
+            return tx.$executeRaw(sql,...v)
+        }}), options)}
+        const attempt = persistLargePlan(faulty, plan)
+        await expect(attempt).rejects.toThrow(/^retention journal: write failed$/); await expect(attempt).rejects.not.toHaveProperty('meta')
+        expect(db.transactions).toHaveLength(1); expect(db.state.journal).toEqual([])
     })
     it.each(['small_done','open'])('serializes competing small and precomputed large claims: %s wins', async first => {
         const db = new Model(), plan = fixture(), loser = first === 'open' ? 'small_done' : 'open'
@@ -236,11 +260,11 @@ describe('large journal (offline)', () => {
             { isolationLevel:'RepeatableRead', maxWait:1_000, timeout:7_000 })
         const winner = claim(first); await locked
         const competing = claim(loser); await queued
-        expect(db.state.journal).toEqual([]); release(); await winner; await expect(competing).rejects.toThrow()
+        expect(db.state.journal).toEqual([]); release(); await winner; await expect(competing).rejects.toThrow(/^campaign_reserved$/)
         expect(db.state.journal[0]).toMatchObject({ status:first, siteId, batchId })
         if (first === 'small_done') {
             expect(db.state.journal).toHaveLength(1); expect(db.state.present).toEqual(new Set([unrelated]))
-            await expect(persistLargePlan(db, fixture('late seal'))).rejects.toThrow('write failed')
+            await expect(persistLargePlan(db, fixture('late seal'))).rejects.toThrow('campaign_reserved')
         } else expect(db.state.present.size).toBe(4)
     })
     it('rolls back a failed small-path claim and its row changes before admitting a waiting large seal', async () => {
@@ -359,7 +383,7 @@ describe('large journal (offline)', () => {
         const final = await applyLargeJournalPart(db, plan, 2, fn)
         expect(await readLargeJournal(db, plan.planSha256)).toEqual({ plan, nextOrdinal: null, receipts: [first.receipt, final.receipt], state:'open', stateVersion:0, finalEvidence:null })
         expect(db.state.present).toEqual(new Set([unrelated]))
-        await expect(persistLargePlan(db, fixture('after-completion'))).rejects.toThrow('write failed')
+        await expect(persistLargePlan(db, fixture('after-completion'))).rejects.toThrow('campaign_reserved')
     })
     it.each(['badCount', 'receiptWrite', 'receiptReadback', 'exception'] as const)('rolls back scoped mutations and receipt on %s', async fault => {
         const db = new Model(), plan = fixture(); await persistLargePlan(db, plan)

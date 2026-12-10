@@ -13,6 +13,7 @@ import { Prisma, PrismaClient } from '../../lib/generated/index.js'
 import { applyLargeJournalPart, persistLargePlan, readLargeJournal, suspendLargeJournal, resumeLargeJournal, JournalCommitUnknown, type JournalDatabase, type ScopedPartMutation } from '../../service/newsletter-retention-large-journal.js'
 import { sealPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
 import { exerciseLargeMigrations } from './large-migrations-mysql84.js'
+import { exerciseReservations, isLargeReservationConflict } from './large-reservations-mysql84.js'
 import { exerciseLargeSnapshot } from './large-snapshot-mysql84.js'
 import { dropCommitAck } from './mysql84/commit-ack.js'
 
@@ -59,6 +60,7 @@ async function exercise(writer: PrismaClient, observer: PrismaClient, databaseNa
     const attempts = await Promise.allSettled([writer, observer].map((db, i) => persistLargePlan(meet(db), plans[i])))
     assert.deepEqual(attempts.map(x => x.status).sort(), ['fulfilled', 'rejected'])
     const winner = attempts.findIndex(x => x.status === 'fulfilled'), plan = plans[winner]
+    const loser = attempts[1 - winner]; assert(loser.status === 'rejected' && isLargeReservationConflict(loser.reason))
     const read = () => readLargeJournal(observer, plan.planSha256)
     const initial = await read()
     assert(initial); assert.equal(initial.state, 'open'); assert.equal(initial.stateVersion, 0); assert.equal(initial.finalEvidence, null)
@@ -129,7 +131,13 @@ async function exercise(writer: PrismaClient, observer: PrismaClient, databaseNa
     const started = performance.now()
     await Promise.all([holder, assert.rejects(applyLargeJournalPart(observer, plan, 1, mutate()),
         (e: unknown) => e instanceof Error && !(e instanceof JournalCommitUnknown)).then(() => {
-        console.log(`Header contention: API rejected after ${Math.round(performance.now() - started)} ms`)
+        // 7 s is the interactive transaction budget, NOT an end-to-end ceiling:
+        // the adapter can await the blocked statement and rollback after expiry.
+        // Allow the 10 s holder, plan verification and CI jitter, but not a full
+        // default InnoDB lock timeout. Measure the API, not the holder's Promise.
+        const elapsed = performance.now() - started
+        assert(elapsed < 20_000, 'header contention exceeded 20 s fixture bound')
+        console.log(`Header contention: API rejected after ${Math.round(elapsed)} ms (fixture bound 20 s; transaction budget 7 s)`)
     })])
     assert.equal(calls, 1); assert.equal(await count(), seeds.length); assert.deepEqual(await read(), initial)
 
@@ -249,6 +257,7 @@ async function run() {
                 console.log('PASS: clean deploy / preapplied resolve / migration drift')
                 await exerciseLargeSnapshot({ ...fixture, ...target, observer })
                 console.log('PASS: large snapshot / live drift / source isolation')
+                await exerciseReservations({ ...fixture, ...target, observer })
                 await exercise(writer, observer, database, uuid, dir, client)
                 const tables = await observer.$queryRaw<{ name: string; coll: string }[]>`SELECT TABLE_NAME AS name, TABLE_COLLATION AS coll
                     FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND (TABLE_NAME LIKE 'Newsletter%' OR TABLE_NAME = 'FixtureKey')`
@@ -266,7 +275,7 @@ async function run() {
 
 void run().then(() => console.log(`PASS: MySQL 8.4.7 journal, connection ${process.argv[3]}`)).catch(error => {
     // Print the failure location, not a driver/assertion message containing inputs.
-    const location = error instanceof Error && error.stack?.match(/(?:retention-large-journal-mysql84\.integration|large-(?:migrations|snapshot)-mysql84|large-mysql84-fixture|commit-ack)\.ts:\d+(?::\d+)?/)?.[0]
+    const location = error instanceof Error && error.stack?.match(/(?:retention-large-journal-mysql84\.integration|large-(?:migrations|reservations|snapshot)-mysql84|large-mysql84-fixture|commit-ack)\.ts:\d+(?::\d+)?/)?.[0]
     console.error(`FAIL: disposable MySQL 8.4 large journal (${location || 'setup'}); SQL and credentials withheld`)
     process.exitCode = 1
 })

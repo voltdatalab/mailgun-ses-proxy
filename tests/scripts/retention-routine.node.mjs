@@ -117,6 +117,12 @@ test('exact gate reason skips before dispatch and cleans up',async t => {
 test('typed pre-DML skip vs uncertain result: no stderr forwarding, retries, or automatic unpause',async t => {
     for (const [failed,reason] of [[{status:1,stdout:'',stderr:json({state:'preflight_failed: Ghost parity'})},'ghost_parity'],
         [{status:1,stdout:'',stderr:json({state:'campaign_budget_exceeded'})},'campaign_budget_exceeded'],
+        [{status:1,stdout:'',stderr:json({state:'campaign_reserved'})},'campaign_reserved'],
+        [{status:1,stdout:'',stderr:json({state:'reservation_write_failed'})},'reservation_write_failed'],
+        [{status:1,stdout:json({state:'campaign_reserved',diagnostic:{phase:'reservation',parent:0,elapsedMs:1,code:'UNKNOWN'}}),stderr:''},'campaign_reserved'],
+        [{status:1,stdout:json({state:'campaign_reserved',sql:'private diagnostic'}),stderr:''},'execution_failed'],
+        [{status:1,stdout:json({state:'campaign_reserved'}),stderr:'private diagnostic'},'execution_failed'],
+        [{status:1,stdout:json({state:'campaign_budget_exceeded'}),stderr:''},'execution_failed'],
         [{status:1,stdout:'',stderr:json({state:'commit_unknown'})},'commit_unknown'],
         [{status:1,stdout:'',stderr:`private diagnostic\n${json({state:'preflight_failed'})}`},'execution_failed'],
         [{status:0,stdout:json({state:'committed_proxy_verified_ghost_pending',counts,ghostSnapshotSha256:'f'.repeat(64),ghostStateSha256:'e'.repeat(64)}),stderr:''},'invalid_receipt']]) {

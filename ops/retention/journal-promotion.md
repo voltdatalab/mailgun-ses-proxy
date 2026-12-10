@@ -1,6 +1,6 @@
 # Journal de retenção: janela DBA antes da aplicação
 
-Procedimento futuro, não autorização. `start` e `start:bun` executam `prisma migrate deploy` antes do servidor: **não promover a imagem, iniciar um canário ou usar o startup para criar a tabela**. Impedir rollouts e qualquer executor de retenção durante a janela. Não mudar pins, unidades, timer ou PAUSE. A conta de retenção nunca recebe DDL nem acesso ao ledger do Prisma.
+Procedimento futuro, não autorização. `start` e `start:bun` executam `prisma migrate deploy` antes do servidor: **não promover a imagem, iniciar um canário ou usar o startup para criar a tabela**. Impedir rollouts e qualquer executor de retenção durante a janela. Não mudar pins, unidades, timer ou PAUSE. A conta de retenção nunca recebe DDL nem acesso ao ledger do Prisma. **Ordem também para a rotina:** primeiro a janela DBA separada (DDL, comparação e ledger), depois os grants verificados do §3; só então uma promoção separadamente aprovada da rotina. A descoberta, inclusive em simulação, lê reservas e falha sem a tabela ou sem SELECT. Não interpretar essa falha como “nenhuma campanha”, nem instalar a nova rotina como teste do DDL.
 
 ### 1. Fixar artefato e estado anterior
 
@@ -10,10 +10,26 @@ Procedimento futuro, não autorização. `start` e `start:bun` executam `prisma 
 ```bash
 migration=20261209120000_add_newsletter_retention_large_journal
 file="prisma/migrations/$migration/migration.sql"
-printf '%s  %s\n' 6b0cd46418c61fed5d691d918ed2cf1b28c3c62a11625163d0dccf3217f85bae "$file" | sha256sum --check --strict - || exit 1
+printf '%s  %s\n' 901e330a2c26d575e674f98210fab38e62fc0ce52935257273f23d0e2e4b0330 "$file" | sha256sum --check --strict - || exit 1
 ```
 
-- Em fixture isolada, **antes da janela**, obter da execução desse arquivo na mesma versão MySQL o `SHOW CREATE TABLE NewsletterRetentionLargeJournal` revisado. Preservar essa referência independente com o mesmo `sql_mode`, `sql_quote_show_create=1`, charset de saída e formato de cliente para comparação exata. Sem referência não prosseguir. Guardar também os grants anteriores do principal dedicado (`SHOW GRANTS` privado).
+- Em fixture isolada **antes da janela**, criar a referência com os bytes verificados e o cliente Oracle `mysql --default-character-set=utf8mb4` da mesma versão/imagem aprovada. Usar esse mesmo cliente e as mesmas opções abaixo para **criar a referência, aplicar no primário e comparar em conexões novas**. Só variam a rota privada, credencial e identidade do alvo. `DEFAULT CHARACTER SET` da tabela não fixa o charset dos literais do CHECK: uma criação em latin1 pode persistir `_latin1'open'` em vez de `_utf8mb4'open'`, mesmo que a leitura posterior seja utf8mb4. Não usar `prisma db execute` como substituto, nem normalizar/remover os introducers.
+- Contrato Bash em cada alvo: `X`, `MYSQL_BIN`, `opts`, `SOCK`, `SCHEMA` e `guard` vêm da rota validada ([DBA §3](install-database.md); na fixture, guarda da respectiva identidade independente). `opts` só seleciona a autenticação aprovada; nenhum `--force` ou defaults implícitos. Fixar também o `SQL_MODE` e a `CONNECTION_COLLATION` da referência na aprovação; recusar diferenças antes de enviar SQL. O cliente abre **outra sessão a cada chamada**:
+
+```bash
+set -euo pipefail
+[[ ${SQL_MODE?} =~ ^[A-Z0-9_,]*$ && ${CONNECTION_COLLATION:?} =~ ^utf8mb4_[a-z0-9_]+$ ]] || exit 1
+client=("${X[@]}" "$MYSQL_BIN" "${opts[@]}" --default-character-set=utf8mb4
+        --protocol=SOCKET "--socket=$SOCK" --user=root "--database=$SCHEMA"
+        --batch --raw --skip-column-names --skip-reconnect)
+session_guard="SET @charset_guard = (SELECT n FROM (SELECT 1 n UNION ALL SELECT 2) g WHERE n=1 OR NOT COALESCE((@@character_set_client='utf8mb4' AND @@character_set_connection='utf8mb4' AND @@character_set_results='utf8mb4' AND BINARY @@collation_connection=BINARY '$CONNECTION_COLLATION' AND BINARY @@sql_mode=BINARY '$SQL_MODE' AND @@sql_quote_show_create=1),0));"
+journal_mysql() {
+    { printf '%s\n' "$guard" "$session_guard" 'SET SESSION lock_wait_timeout=3;' && cat; } | "${client[@]}"
+}
+show_journal() { journal_mysql <<< 'SHOW CREATE TABLE NewsletterRetentionLargeJournal;'; }
+```
+
+- **Somente na fixture vazia**: `journal_mysql < "$file"` e, após ACK, `show_journal > "$reference"`. Revisar o resultado inteiro e preservar esses bytes brutos (incluindo o LF final) com digest independente, em arquivo privado imutável. Sem referência não prosseguir. Guardar também os grants anteriores do principal dedicado (`SHOW GRANTS` privado).
 - No primário pinado, conferir todas as linhas do ledger contra os diretórios/checksums do artefato. Cada migration anterior deve ter exatamente uma aplicação concluída, sem falhas, duplicatas, reversões ou divergências pendentes de análise; nenhuma migration desconhecida. Só o journal pode estar pendente. Para a primeira aplicação, exigir **zero** objetos do nome e **zero** linhas do ledger para ele. Não fazer baseline de uma instalação não reconhecida.
 
 ```sql
@@ -26,8 +42,8 @@ SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES
 
 ### 2. Aplicar, verificar, só então registrar
 
-1. O DBA envia somente os bytes de `"$file"` ao cliente MySQL autenticado no primário/schema aprovados, precedidos na **mesma conexão** pela guarda de identidade ([DBA §3](install-database.md)). Modo batch sem `--force`/reconexão automática; limitar espera por metadata lock na sessão e abortar em contenção. Não usar `db push`, `migrate deploy`, `CREATE IF NOT EXISTS`, nem o workflow de inicialização para esta etapa. Registrar ACK: DDL MySQL tem commit próprio; retorno local ambíguo não autoriza repetir.
-2. Em **conexão DBA nova**, conferir nome/case, `BASE TABLE` InnoDB e comparar `SHOW CREATE TABLE` completo com a referência do passo 1: todas as colunas, ordem, tipos/precisão, defaults, nulabilidade, charset/collations, PK, UNIQUE da reserva, expressões e enforcement de todos os CHECKs, índices/opções. Não basta `DESCRIBE`, o modelo Prisma ou o nome da constraint. Exigir zero triggers em `information_schema.TRIGGERS` para o schema/tabela e zero linhas no journal recém-criado (`SELECT COUNT(*)`, nunca `bodyJson`). Reler o ledger; o journal **ainda não** deve ter entrada. Se qualquer comparação falhar, bloquear a promoção; não marcar como aplicada.
+1. Após revalidar alvo e digest, o DBA executa **uma vez** `journal_mysql < "$file"` no primário/schema aprovados. As guardas de identidade e charset precedem os bytes do arquivo na **mesma conexão**. Modo batch sem `--force`/reconexão automática; limitar espera por metadata lock na sessão e abortar em contenção. Não usar `db push`, `migrate deploy`, `CREATE IF NOT EXISTS`, nem o workflow de inicialização para esta etapa. Registrar ACK: DDL MySQL tem commit próprio; retorno local ambíguo não autoriza repetir.
+2. Em **conexão DBA nova**, conferir nome/case, `BASE TABLE` InnoDB e comparar `SHOW CREATE TABLE` completo com a referência do passo 1 (`show_journal > "$actual"` em arquivo privado novo; após sucesso, `cmp -- "$reference" "$actual" || exit 1`): todas as colunas, ordem, tipos/precisão, defaults, nulabilidade, charset/collations, PK, UNIQUE da reserva, expressões e enforcement de todos os CHECKs, índices/opções. Não basta `DESCRIBE`, o modelo Prisma ou o nome da constraint. Exigir zero triggers em `information_schema.TRIGGERS` para o schema/tabela e zero linhas no journal recém-criado (`SELECT COUNT(*)`, nunca `bodyJson`). Reler o ledger; o journal **ainda não** deve ter entrada. Se qualquer comparação falhar, bloquear a promoção; não marcar como aplicada.
 3. Somente após o ACK e todas as provas, **no checkout de migração aprovado da aplicação**, com `prisma.config.ts`, schema, diretório de migrations e dependências do mesmo commit, executar o CLI local travado contra o mesmo primário pela rota privada aprovada (não o pacote reduzido do timer). `resolve --applied` registra o DDL já verificado; não o executa. Não inserir/editar linhas em `_prisma_migrations` manualmente.
 
 ```bash

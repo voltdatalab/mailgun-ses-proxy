@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { insertCampaignHeader, reservationFailure } from './newsletter-retention-campaign-claim.js'
 import { proveLargeCampaignAbsent, type AbsenceTx } from './newsletter-retention-large-absence.js'
 import { readGhostSnapshotFile } from './newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from './newsletter-retention-ghost-state.mjs'
@@ -57,7 +58,7 @@ export type ScopedPartMutation<Tx extends JournalTx> = (tx: Tx, part: Readonly<P
 // Rebuild the error rather than forwarding even an annotated journal error.
 const safeReasons = new WeakMap<Error, string>()
 function refusal(reason: string) {
-    const error = new Error(`retention journal: ${reason}`)
+    const error = reason === 'campaign_reserved' ? Object.assign(new Error(reason), { code: reason }) : new Error(`retention journal: ${reason}`)
     safeReasons.set(error, reason)
     return error
 }
@@ -199,9 +200,8 @@ export async function persistLargePlan(db: JournalDatabase, input: SealedPlan): 
     const plan = pin(input), { planSha256: sha, headerJson } = plan, { siteId, batchId } = binding(plan)
     await writeOnce(db, sha, 0, async tx => {
         await verifyInstance(tx, plan)
-        check(await tx.$executeRaw`INSERT INTO NewsletterRetentionLargeJournal
-            (planSha256, ordinal, siteId, batchId, entrySha256, bodyJson, rowCount, status, createdAtUtc)
-            VALUES (${sha}, 0, ${siteId}, ${batchId}, ${sha}, ${headerJson}, 0, 'open', UTC_TIMESTAMP(3))` === 1, 'header insert failed')
+        try { await insertCampaignHeader(tx, sha, siteId, batchId, headerJson, 'open') }
+        catch (error) { throw refusal(reservationFailure(error) === 'campaign_reserved' ? 'campaign_reserved' : 'write failed') }
         for (const p of plan.parts) {
             check(await tx.$executeRaw`INSERT INTO NewsletterRetentionLargeJournal
                 (planSha256, ordinal, entrySha256, bodyJson, rowCount, status, createdAtUtc)

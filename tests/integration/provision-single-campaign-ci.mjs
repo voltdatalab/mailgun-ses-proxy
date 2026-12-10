@@ -4,7 +4,7 @@ import { createConnection } from 'mariadb'
 import { singleCampaignCiTarget } from './single-campaign-ci-target.ts'
 
 async function provision() {
-    const { engine, connection } = singleCampaignCiTarget(process.env)
+    const { versionPattern, connection } = singleCampaignCiTarget(process.env)
     const secret = process.env.RETENTION_CI_PASSWORD
     assert.ok(secret && /^[a-f0-9]{64}$/.test(secret), 'requires a fresh CI-only password')
     assert.ok(connection.password === 'ci-password' && process.env.CI_DB_ROOT_PASSWORD === 'ci-root-password', 'requires disposable service credentials')
@@ -12,7 +12,7 @@ async function provision() {
     try {
         const [row] = await db.query('SELECT DATABASE() AS db, CURRENT_USER() AS principal, VERSION() AS version, SUBSTRING_INDEX(USER(), \'@\', -1) AS peer')
         assert.equal(row.db, 'mailgun_ci'); assert.match(row.principal, /^root@/)
-        assert.match(row.version, engine === 'mysql' ? /^8\.0\./ : /^11\.4\..*MariaDB/i)
+        assert.match(row.version, versionPattern)
         // Published service ports can NAT loopback to the runner's bridge address.
         // Grant to that exact peer (no %); reconnects must take the same route.
         assert.match(row.peer, /^[a-zA-Z0-9.:-]+$/)

@@ -20,7 +20,7 @@ const empty = { batches: [], messages: [], errors: [], notifications: [] }
 
 let proxy: PrismaClient, readback: PrismaClient, fixture: PrismaClient, probe: Connection, discoveryPool: Pool, serverUuid: string
 beforeAll(async () => {
-    const { engine, connection } = singleCampaignCiTarget(process.env)
+    const { engine, versionPattern, connection } = singleCampaignCiTarget(process.env)
     assert.ok(connection.password === 'ci-password', 'requires disposable fixture credentials')
     const password = process.env.RETENTION_CI_PASSWORD
     assert.ok(password && /^[0-9a-f]{64}$/.test(password), 'requires the ephemeral CI credential')
@@ -46,7 +46,7 @@ beforeAll(async () => {
     const [[p], [r], [f]] = await Promise.all([identity(proxy), identity(readback), identity(fixture)])
     for (const row of [p, r, f]) {
         assert.equal(row.db, 'mailgun_ci')
-        assert.match(row.version, engine === 'mysql' ? /^8\.0\./ : /^11\.4\..*MariaDB/i)
+        assert.match(row.version, versionPattern)
     }
     assert.match(f.principal, /^ci@/); assert.match(p.principal, /^retention_ci@[a-zA-Z0-9.:-]+$/)
     assert.equal(r.principal, p.principal); assert.notEqual(p.sessionId, r.sessionId)
