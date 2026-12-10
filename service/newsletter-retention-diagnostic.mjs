@@ -3,7 +3,7 @@
 const statePhases = new Map([
     ...['preflight_failed', 'preflight_failed: Ghost parity', 'preflight_failed: database identity or schema',
         'preflight_failed: scope, count, age or correlation', 'campaign_budget_exceeded'].map(s => [s, ['preflight']]),
-    ['campaign_reserved', ['preflight', 'reservation']], ['reservation_write_failed', ['reservation']],
+    ['campaign_reserved', ['preflight', 'reservation']], ['reservation_write_failed', ['preflight', 'reservation']],
     ['delete_failed', ['delete', 'postcondition', 'requireAbsent']], ['commit_unknown', ['commit']],
     ['committed_readback_failed', ['readback']],
 ])
