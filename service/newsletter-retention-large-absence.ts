@@ -14,6 +14,10 @@ const ident = (name: string) => Prisma.raw('`' + name + '`')
 // Even straight ASCII parameters can inherit a different connection collation.
 // Compare the *bound* value in the verified indexed column collation: any SQL
 // alias counts as a residual, never as satisfactory byte-identical ownership.
+// Consistent reader snapshot only. FOR SHARE on the textual batch predicate
+// could next-key lock the entire site (no siteId,batchId index). Locking only
+// retained keys would still miss a new parent and could hold tens of thousands
+// of gaps until COMMIT. Chunking the IN lists would not release those locks.
 export async function proveLargeCampaignAbsent(tx: AbsenceTx, plan: SealedPlan) {
     const { siteId, batchId } = JSON.parse(plan.headerJson).scope
     const tables = Object.keys(required) as (keyof typeof required)[]

@@ -106,6 +106,14 @@ export class Model implements JournalDatabase<FakeTx> {
                     if (this.fault === 'receiptReadback' && rows[0]?.status === 'committed') rows[0].affectedRows = -1
                     return rows as R
                 }
+                if (q.endsWith('AND ordinal IN (0, ?) ORDER BY ordinal ASC')) {
+                    expect(q).toBe('SELECT * FROM NewsletterRetentionLargeJournal WHERE planSha256 = CONVERT(? USING ascii) COLLATE ascii_bin AND ordinal IN (0, ?) ORDER BY ordinal ASC')
+                    return this.state.journal.filter(r => r.planSha256 === v[0] && (r.ordinal === 0 || r.ordinal === v[1])).sort((a,b) => a.ordinal-b.ordinal) as R
+                }
+                if (q.startsWith('SELECT ordinal,') && q.endsWith('ORDER BY ordinal ASC')) {
+                    expect(q).toBe('SELECT ordinal, entrySha256, rowCount, status, affectedRows, committedAtUtc FROM NewsletterRetentionLargeJournal WHERE planSha256 = CONVERT(? USING ascii) COLLATE ascii_bin AND ordinal > 0 ORDER BY ordinal ASC')
+                    return this.state.journal.filter(r => r.planSha256 === v[0] && r.ordinal > 0).sort((a,b) => a.ordinal-b.ordinal) as R
+                }
                 if (q.startsWith('SELECT ordinal,')) {
                     expect(q).toBe('SELECT ordinal, entrySha256, rowCount, status, affectedRows, committedAtUtc FROM NewsletterRetentionLargeJournal WHERE planSha256 = CONVERT(? USING ascii) COLLATE ascii_bin AND ordinal > 0 ORDER BY ordinal ASC LOCK IN SHARE MODE')
                     return writable().journal.filter(r => r.planSha256 === v[0] && r.ordinal > 0).sort((a, b) => a.ordinal - b.ordinal) as R

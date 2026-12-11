@@ -4,22 +4,32 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PrismaClient } from '../../lib/generated/index.js'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
-import { executeLargePlan } from '../../service/newsletter-retention-large-executor.js'
-import { applyLargeJournalPart, persistLargePlan, resumeLargeJournal, suspendLargeJournal } from '../../service/newsletter-retention-large-journal.js'
-import { assertLargeResidual, deleteLargePart } from '../../service/newsletter-retention-large-residual.js'
+import { executeLargePlan, partReadbackComplete } from '../../service/newsletter-retention-large-executor.js'
+import { partStateHash, sealAttestedPlan } from '../../service/newsletter-retention-large-plan.js'
+import { applyLargeJournalPart, persistLargePlan, readLargeJournal, resumeLargeJournal, suspendLargeJournal } from '../../service/newsletter-retention-large-journal.js'
+import { assertLargeResidual, prepareLargeParts } from '../../service/newsletter-retention-large-residual.js'
 import { batchId, created, fixture, hash, mark, Model, type FakeTx, type Options } from './newsletter-retention-large-journal-model.js'
 
 // Exercise the real seal, journal, file reader and executor. Only the separate
 // row/lock-proof module is replaced; its SQL has its own tests and hosted fixture.
-vi.mock('../../service/newsletter-retention-large-residual.js', () => ({ assertLargeResidual: vi.fn(), deleteLargePart: vi.fn() }))
+vi.mock('../../service/newsletter-retention-large-residual.js', () => ({ assertLargeResidual: vi.fn(), prepareLargeParts: vi.fn() }))
+const deleteLargePart = vi.fn<ReturnType<typeof prepareLargeParts>['remove']>()
+const readPart = vi.fn<ReturnType<typeof prepareLargeParts>['readback']>()
 const clean: string[] = []
 afterEach(async () => { vi.resetAllMocks(); await Promise.all(clean.splice(0).map(p => rm(p, { recursive:true, force:true }))) })
-async function scenario(attested = true) {
+async function scenario(attested = true, afterCloseCommit?: (w: Model) => void, extraParts = false) {
     const w = new Model(), r = new Model(), ids = new WeakMap<object, 'reader' | 'writer'>()
     r.sessionId = BigInt(2)
     const pins = { campaignSha256:hash(batchId), databaseName:'ghost', serverUuid:'ghost-id', expected:{ recipients:1, delivered:1, failed:0, opened:0 } }
     const recipients = [{ digest:hash('one recipient'), deliveredAt:created.toISOString(), failedAt:null, openedAt:null }]
-    const plan = fixture('manifest', ghostStateSha256(pins, {totals:pins.expected,recipients}), undefined, attested)
+    let plan = fixture('manifest', ghostStateSha256(pins, {totals:pins.expected,recipients}), undefined, attested)
+    if (extraParts) {
+        const scope = JSON.parse(plan.headerJson).scope
+        const B = ['b','c'].map(id => ({ id, siteId:scope.siteId, batchId, created }))
+        const M = Array.from({length:902}, (_,i) => ({ id:'m'+i, messageId:'s'+i, newsletterBatchId:i === 901 ? 'c' : 'b', created, digest:hash('one recipient') }))
+        plan = sealAttestedPlan({ ...scope, expected:{ B:B.length, M:M.length, E:0, N:0 } }, {B,M,E:[],N:[]})
+        w.state.present = new Set([...B.map(b=>'B:'+b.id+':'+b.id), ...M.map(m=>'M:'+m.newsletterBatchId+':'+m.id)])
+    }
     const dir = await mkdtemp(join(tmpdir(),'executor-')); clean.push(dir)
     r.now = new Date(Date.now() - 3_000); w.now = new Date(r.now.getTime() + 2_000)
     const flags = { paused:false, stale:false, drift:false, loseNextPartAck:false, loseCloseAck:false, loseSuspendAck:false }
@@ -37,33 +47,85 @@ async function scenario(attested = true) {
         const result = await w.$transaction(tx => { ids.set(tx,'writer'); return fn(tx) }, opts)
         const sql = w.transactions.at(-1)!.sql.join(' ')
         if (flags.loseNextPartAck && sql.includes("SET status = 'committed'")) throw new Error('private ACK')
-        if (flags.loseCloseAck && sql.includes("SET status = 'closed'")) throw new Error('private ACK')
+        if (sql.includes("SET status = 'closed'")) {
+            afterCloseCommit?.(w)
+            if (flags.loseCloseAck) throw new Error('private ACK')
+        }
         if (flags.loseSuspendAck && sql.includes('SET status = ?')) throw new Error('private ACK')
         return result
     } } as unknown as PrismaClient
+    const hooks: { beforeRead?: (db: Model) => void } = {}
     const reader = { $transaction<T>(fn: (tx: FakeTx) => Promise<T>, opts: Options) {
-        r.state = structuredClone(w.state)
+        r.state = structuredClone(w.state); hooks.beforeRead?.(r)
         return r.$transaction(tx => { ids.set(tx,'reader'); return fn(tx) }, opts)
     } } as unknown as PrismaClient
     const calls: string[] = []
     vi.mocked(assertLargeResidual).mockImplementation(async (tx, current, prefix) => {
         expect(current.planSha256).toBe(plan.planSha256)
         calls.push(`${ids.get(tx)}:${prefix}`)
-        if (ids.get(tx) === 'reader') {
+        if (ids.get(tx) === 'reader' && !extraParts) {
             expect(r.state.present.has('M:b:m1')).toBe(prefix === 0)
             expect(r.state.present.has('B:b:b')).toBe(prefix < 2)
         }
     })
-    vi.mocked(deleteLargePart).mockImplementation(async (tx, current, ordinal) => {
-        expect(calls.at(-1)).toBe(`writer:${ordinal - 1}`)
-        return mark(tx as unknown as FakeTx, { ...current.parts[ordinal-1], ...current })
+    vi.mocked(prepareLargeParts).mockImplementation(current => {
+        expect(current.planSha256).toBe(plan.planSha256)
+        return { endsParent: ordinal => JSON.parse(current.parts[ordinal-1].bodyJson).table === 'B', remove:deleteLargePart, readback:readPart }
+    })
+    deleteLargePart.mockImplementation(async (tx, ordinal) => {
+        calls.push(`${ids.get(tx)}:local:${ordinal}`)
+        return mark(tx as unknown as FakeTx, { ...plan.parts[ordinal-1], ...plan })
+    })
+    readPart.mockImplementation(async (tx, ordinal) => {
+        calls.push(`${ids.get(tx)}:absence:${ordinal}`)
+        const part = JSON.parse(plan.parts[ordinal-1].bodyJson)
+        for (const [id] of part.rows) expect(r.state.present.has(`${part.table}:${part.parentId}:${id}`)).toBe(false)
     })
     const opts = { writer, reader, control, ghost, maxParts:1, planSha256:plan.planSha256, manifestSha256:hash('manifest') }
     const run = (maxParts=1) => executeLargePlan({ ...opts, maxParts })
-    return { run, opts, plan, w, r, flags, calls, ghost, control, disconnect }
+    return { run, opts, plan, w, r, flags, calls, ghost, control, disconnect, hooks }
 }
 
 describe('single-lane large executor (offline)', () => {
+    it('emits timing boundaries only after the independently verified local/full readback, not on terminal replay', async () => {
+        const f = await scenario(), marks: unknown[] = []
+        const record = (part: unknown) => marks.push({ part, proof:f.calls.at(-1) })
+        partReadbackComplete.subscribe(record)
+        try {
+            await f.run(2); await f.run(1)
+            expect(marks).toEqual([{ part:{ ordinal:1,checkpoint:false }, proof:'reader:absence:1' },
+                { part:{ ordinal:2,checkpoint:true }, proof:'reader:2' }])
+        } finally { partReadbackComplete.unsubscribe(record) }
+    })
+    it('can inspect a previously admitted v2 seal of 60,001 children but not persist, resume or execute it', async () => {
+        const f = await scenario(), [headerRow,partRow] = f.w.state.journal
+        const h = JSON.parse(f.plan.headerJson), template = JSON.parse(f.plan.parts[0].bodyJson)
+        h.scope.expected.M = h.parents[0].counts.M = 60_001; h.scope.partSize = 500
+        // Model already-persisted historical bytes without passing through current admission.
+        const parts: typeof f.plan.parts = []
+        for (let i=0; i<h.scope.expected.M; i+=500) {
+            const ordinal = parts.length+1, rows = Array.from({length:Math.min(500,h.scope.expected.M-i)},(_,k) => {
+                const id = String(i+k).padStart(5,'0'); return [id,'ses:'+id]
+            })
+            const bodyJson = JSON.stringify({ ...template,ordinal,rows,stateSha256:partStateHash('M','b',ordinal,rows.map(() => [hash('one recipient')])) })
+            parts.push({ ordinal,bodyJson,partSha256:hash(bodyJson),rowCount:rows.length })
+        }
+        const ordinal = parts.length+1, b = JSON.parse(f.plan.parts[1].bodyJson)
+        const bodyJson = JSON.stringify({ ...b,ordinal,stateSha256:partStateHash('B','b',ordinal,[]) })
+        parts.push({ ordinal,bodyJson,partSha256:hash(bodyJson),rowCount:1 })
+        h.partHashes = parts.map(p => p.partSha256)
+        const headerJson = JSON.stringify(h), planSha256 = hash(headerJson), legacy = { headerJson,planSha256,parts }
+        f.w.state.journal = [{ ...headerRow,planSha256,entrySha256:planSha256,bodyJson:headerJson },
+            ...parts.map(p => ({ ...partRow,planSha256,ordinal:p.ordinal,entrySha256:p.partSha256,bodyJson:p.bodyJson,rowCount:p.rowCount }))]
+        f.opts.planSha256 = planSha256
+        const inspection = await readLargeJournal(f.w,planSha256); expect(inspection?.plan).toEqual(legacy)
+        await expect(persistLargePlan(f.w,legacy)).rejects.toThrow('invalid sealed plan')
+        await expect(applyLargeJournalPart(f.w,legacy,1,mark)).rejects.toThrow('invalid sealed plan')
+        await expect(f.run()).rejects.toThrow('PAUSE verified; suspended')
+        expect(f.ghost.collect).not.toHaveBeenCalled(); expect(assertLargeResidual).not.toHaveBeenCalled(); expect(deleteLargePart).not.toHaveBeenCalled()
+        await expect(resumeLargeJournal(f.w,legacy,1)).rejects.toThrow('invalid sealed plan')
+        expect((await readLargeJournal(f.w,planSha256))?.state).toBe('suspended')
+    })
     it('inspects but cannot execute an otherwise valid legacy journal', async () => {
         const f = await scenario(false)
         await expect(f.run()).rejects.toThrow('PAUSE verified; suspended')
@@ -73,10 +135,10 @@ describe('single-lane large executor (offline)', () => {
     it('verifies partial, resumes only from a proved prefix, closes, and re-verifies a terminal receipt without replay', async () => {
         const f = await scenario()
         expect(await f.run()).toEqual({ state:'partial', committedThisRun:1, committedParts:1 })
-        expect(f.calls).toEqual(['reader:0','writer:0','reader:1','reader:1'])
+        expect(f.calls).toEqual(['reader:0','writer:local:1','reader:absence:1','reader:1'])
         expect(f.ghost.collect).toHaveBeenCalledTimes(2)
         expect(await f.run()).toEqual({ state:'closed', committedThisRun:1, committedParts:2 })
-        expect(f.calls).toContain('writer:1'); expect(f.ghost.collect).toHaveBeenCalledTimes(4)
+        expect(f.calls).toContain('writer:local:2'); expect(f.ghost.collect).toHaveBeenCalledTimes(4)
         const evidence = f.w.state.journal[0].finalEvidenceJson; expect(evidence).toBeTruthy()
         expect(await f.run()).toEqual({ state:'closed', committedThisRun:0, committedParts:2 })
         expect(f.ghost.collect).toHaveBeenCalledTimes(5); expect(f.w.state.journal[0].finalEvidenceJson).toBe(evidence)
@@ -91,6 +153,57 @@ describe('single-lane large executor (offline)', () => {
         for (const { sql } of f.r.transactions) {
             expect(sql[0]).toBe('SET SESSION lock_wait_timeout = 1'); expect(sql[1]).toContain('@@session.lock_wait_timeout')
         }
+    })
+    it.each([8,11])('stops global drift at the exact checkpoint %s, before the next write', async limit => {
+        const f = await scenario(true,undefined,true), full = vi.mocked(assertLargeResidual).getMockImplementation()!
+        vi.mocked(assertLargeResidual).mockImplementation(async (...args) => {
+            await full(...args); if (args[2] === limit) throw Error('drift on another parent')
+        })
+        await expect(f.run(13)).rejects.toThrow('PAUSE verified; suspended')
+        expect(deleteLargePart).toHaveBeenCalledTimes(limit)
+        expect(f.calls.filter(c=>/^reader:\d+$/.test(c))).toEqual(limit === 8 ? ['reader:0','reader:8'] : ['reader:0','reader:8','reader:11'])
+        expect(f.calls.some(c=>/^writer:\d+$/.test(c))).toBe(false)
+        expect(f.w.state.journal.filter(r=>r.status === 'committed').map(r=>r.ordinal)).toEqual(Array.from({length:limit},(_,i)=>i+1))
+        expect(f.w.state.present.has('M:c:m901')).toBe(true)
+    })
+    it('can never return partial on global drift visible after targeted readback', async () => {
+        const f = await scenario(), full = vi.mocked(assertLargeResidual).getMockImplementation()!
+        vi.mocked(assertLargeResidual).mockImplementation(async (...args) => {
+            await full(...args); if (args[2] === 1) throw Error('unrelated drift')
+        })
+        await expect(f.run(1)).rejects.toThrow('PAUSE verified; suspended')
+        expect(f.calls).toEqual(['reader:0','writer:local:1','reader:absence:1','reader:1'])
+        expect(f.w.state.journal.map(r => r.status)).toEqual(['suspended','committed','pending'])
+    })
+    it('authenticates partial readback without loading every body or taking a read lock', async () => {
+        const f = await scenario(); await f.run()
+        const t = f.r.transactions.filter(t=>t.sql.some(q=>q.includes('AND ordinal IN (0, ?)')))
+        expect(t).toHaveLength(1)
+        expect(t[0].sql.some(q=>q.startsWith('SELECT ordinal, entrySha256') && q.endsWith('ORDER BY ordinal ASC'))).toBe(true)
+        expect(t[0].sql.some(q=>q.startsWith('SELECT * FROM NewsletterRetentionLargeJournal') && !q.includes('AND ordinal IN'))).toBe(false)
+        expect(t[0].sql.some(q=>/FOR UPDATE|LOCK IN SHARE MODE|FOR SHARE/.test(q))).toBe(false)
+    })
+    it.each(['header generation','part bytes','previously pending successor','receipt time'] as const)('rejects independent part readback with changed %s', async which => {
+        const f = await scenario()
+        f.hooks.beforeRead = db => {
+            const [header,current,next] = db.state.journal
+            if (current.status !== 'committed') return
+            delete f.hooks.beforeRead
+            if (which === 'header generation') header.stateVersion++
+            if (which === 'part bytes') current.bodyJson += ' '
+            if (which === 'previously pending successor') Object.assign(next, {status:'committed', committedAtUtc:new Date(1), affectedRows:next.rowCount})
+            if (which === 'receipt time') current.committedAtUtc = new Date(1)
+        }
+        await expect(f.run(2)).rejects.toThrow('PAUSE verified; suspended')
+        expect(deleteLargePart).toHaveBeenCalledOnce(); expect(readPart).not.toHaveBeenCalled()
+        expect(f.w.state.journal.map(r => r.status)).toEqual(['suspended','committed','pending'])
+    })
+    it('suspends independently when both PAUSE callbacks never settle', async () => {
+        const f = await scenario()
+        f.control.isPaused.mockImplementation(() => new Promise<boolean>(() => {}))
+        f.control.pause.mockImplementation(() => new Promise<void>(() => {}))
+        await expect(f.run()).rejects.toThrow('PAUSE unverified; suspended')
+        expect(f.w.state.journal[0].status).toBe('suspended'); expect(deleteLargePart).not.toHaveBeenCalled()
     })
     it.each(['already paused','suspended','manifest','stale Ghost','Ghost drift','invalid limit'] as const)('does not execute on %s', async which => {
         const f = await scenario()
@@ -131,7 +244,7 @@ describe('single-lane large executor (offline)', () => {
         await expect(f.run()).rejects.toThrow('PAUSE verified; suspended'); expect(deleteLargePart).not.toHaveBeenCalled()
     })
     it('rolls back a part if PAUSE is asserted during its DML', async () => {
-        const f = await scenario(), del = vi.mocked(deleteLargePart).getMockImplementation()!
+        const f = await scenario(), del = deleteLargePart.getMockImplementation()!
         vi.mocked(deleteLargePart).mockImplementationOnce(async (...args) => { const n = await del(...args); f.flags.paused = true; return n })
         await expect(f.run()).rejects.toThrow('PAUSE verified; suspended')
         expect(f.w.state.journal.map(r => r.status)).toEqual(['suspended','pending','pending']); expect(f.w.state.present.has('M:b:m1')).toBe(true)
@@ -140,6 +253,35 @@ describe('single-lane large executor (offline)', () => {
         const f = await scenario(); f.flags.loseNextPartAck = true
         await expect(f.run(2)).rejects.toThrow('commit outcome unknown; PAUSE verified; suspended')
         expect(f.w.state.journal.map(r => r.status)).toEqual(['suspended','committed','pending']); expect(deleteLargePart).toHaveBeenCalledOnce()
+    })
+    it.each(['during Ghost', 'after close commit'] as const)('pauses instead of returning closed on a late source arrival %s', async when => {
+        const duringGhost = when === 'during Ghost'
+        // New parent with the same textual campaign, or a late SES orphan on a
+        // retained message. The independent reader copies committed state per tx.
+        const late = duringGhost ? `B:${batchId}:new-parent` : 'O:ses:m2:new-notification'
+        const f = await scenario(true, w => { if (!duringGhost) w.state.present.add(late) })
+        const collect = f.ghost.collect.getMockImplementation()!
+        f.ghost.collect.mockImplementationOnce(collect).mockImplementationOnce(async () => {
+            const file = await collect()
+            if (duringGhost) f.w.state.present.add(late)
+            return file
+        })
+        const table = duringGhost ? 'NewsletterBatch' : 'NewsletterNotificationOrphan'
+        const field = duringGhost ? 'siteId,batchId' : 'messageId'
+        const observed = vi.fn()
+        f.r.absentResidual = (t, col) => {
+            if (t !== table || col !== field || !f.r.state.present.has(late)) return false
+            observed(f.r.probes.at(-1)); return true
+        }
+        await expect(f.run(2)).rejects.toThrow(duringGhost ? 'PAUSE verified; suspended' : 'PAUSE verified; already closed')
+        expect(observed).toHaveBeenCalledWith([table, field, duringGhost ? ['site', batchId] : ['ses:m1', 'ses:m2']])
+        expect(f.control.pause).toHaveBeenCalledOnce(); expect(f.flags.paused).toBe(true)
+        expect(f.w.state.journal.map(r => r.status)).toEqual([duringGhost ? 'suspended' : 'closed','committed','committed'])
+        expect(f.w.state.present.has(late)).toBe(true); expect(deleteLargePart).toHaveBeenCalledTimes(2)
+        const closes = f.w.transactions.filter(t => t.sql.some(q => q.includes("SET status = 'closed'")))
+        expect(closes).toHaveLength(duringGhost ? 0 : 1)
+        if (!duringGhost) expect(closes[0].options).toMatchObject({maxWait:1000,timeout:7000})
+        expect(f.w.probes).toEqual([])
     })
     it('cannot suspend a terminal header after a lost close ACK; reports the latch, not success', async () => {
         const f = await scenario(); f.flags.loseCloseAck = true
@@ -152,13 +294,12 @@ describe('single-lane large executor (offline)', () => {
     })
     it('stops after the actual commit on readback failure; never advances to the next part', async () => {
         const f = await scenario()
-        const prove = vi.mocked(assertLargeResidual).getMockImplementation()!
-        vi.mocked(assertLargeResidual).mockImplementation(async (...args) => { await prove(...args); if (f.calls.at(-1) === 'reader:1') throw Error('private residual') })
+        readPart.mockRejectedValueOnce(Error('private residual'))
         await expect(f.run(2)).rejects.toThrow('PAUSE verified; suspended')
         expect(deleteLargePart).toHaveBeenCalledOnce(); expect(f.w.state.journal.map(r => r.status)).toEqual(['suspended','committed','pending'])
     })
     it('retains the committed prefix and pauses if readback cannot bound its new session MDL wait', async () => {
-        const f = await scenario(), del = vi.mocked(deleteLargePart).getMockImplementation()!
+        const f = await scenario(), del = deleteLargePart.getMockImplementation()!
         vi.mocked(deleteLargePart).mockImplementationOnce(async (...args) => {
             const n = await del(...args); f.r.mdlTimeout = 30; f.r.ignoreMdlSet = true; return n
         })

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { Prisma } from '../lib/generated/index.js'
 import { ATTESTED_HEADER, partStateHash, type LargePlanScope, type SealedPlan } from './newsletter-retention-large-plan.js'
 
@@ -224,23 +225,84 @@ async function lockAbsent(tx: Tx, p: Probe, values: string[]) {
     check(!found.length)
 }
 
-/** In the same RR transaction as assertLargeResidual, before recording this part's receipt.
- * The scope scan is deliberately not a write lock. Re-establish ownership using current reads
- * and keep the selected identities, relationships and empty child ranges locked through DML. */
-export async function deleteLargePart(tx: Tx, plan: SealedPlan, ordinal: number): Promise<number> {
-    check(Number.isSafeInteger(ordinal) && ordinal > 0 && ordinal <= plan.parts.length)
-    const { scope } = header(plan), p = plan.parts[ordinal - 1], { table: t, parentId, rows, stateSha256 } = body(p)
-    check(p.ordinal === ordinal && rows.length === p.rowCount && rows.length > 0 && rows.length <= 500)
+type Fingerprint = { count: number; hash: string | null }
+type Membership = Record<'M' | 'E' | 'N', Fingerprint>
+const emptyMember: Fingerprint = { count: 0, hash: null }
+
+// A count alone accepts an equal-count substitution. Read only parent membership
+// keys (not rawEvent, timestamps, parity, contents, or recipient addresses).
+// InnoDB FK indexes cover child PK + FK; the join needs messageId from M, not
+// any clustered N lookup. LIMIT is inside the derived table, before grouping.
+// A fixed-width leaf commits to BOTH byte strings with an unambiguous separator.
+// Binary PK order matches the seal; truncation or ignored SET_VAR cannot match
+// the expected hash. At most 60,001 * 32 bytes for the one current parent.
+async function parentMembership(tx: Tx, parent: string, expected: Membership) {
+    for (const t of ['M','E','N'] as const) {
+        const want = expected[t]
+        const access = t === 'N' ? sql`FROM ${table('M','m',ix.M.newsletterBatchId)} STRAIGHT_JOIN ${table('N','t',ix.N.messageId)}
+            ON t.messageId = m.messageId ${coll} WHERE m.newsletterBatchId = ${bind(parent)}` :
+            sql`FROM ${table(t,'t',ix[t].newsletterBatchId)} WHERE t.newsletterBatchId = ${bind(parent)}`
+        const result = await tx.$queryRaw<{ n: number | bigint; keysSha: string | null }[]>(sql`
+            SELECT /*+ SET_VAR(group_concat_max_len=2000000) */ COUNT(*) AS n,
+                SHA2(GROUP_CONCAT(UNHEX(SHA2(CONCAT(HEX(k.id), ':', HEX(k.ownerKey)), 256)) ORDER BY BINARY k.id DESC SEPARATOR ''), 256) AS keysSha
+            FROM (SELECT t.id, t.${ident(links[t][0])} AS ownerKey ${access} LIMIT ${want.count + 1}) AS k`)
+        check(result.length === 1 && (result[0].n === want.count || result[0].n === BigInt(want.count)) && result[0].keysSha === want.hash)
+    }
+}
+
+/** Compile only from the caller's verified seal, once OUTSIDE the writer. Parts
+ * are PK-ordered and contiguous by parent/table. Build the SHA of every remaining
+ * suffix in one reverse pass (copy hash state, don't rehash whole suffixes). */
+export function prepareLargeParts(plan: SealedPlan) {
+    const { scope } = header(plan), parts = plan.parts.map(body)
+    const owners = new Map<string, { parentId: string; row: string[] }>()
+    const before: Membership[] = [], after: Membership[] = []
+    const newHashes = () => ({ M:createHash('sha256'), E:createHash('sha256'), N:createHash('sha256') })
+    let hashes = newHashes(), current: Membership = { M:emptyMember, E:emptyMember, N:emptyMember }
+    for (let i = parts.length - 1; i >= 0; i--) {
+        const { parentId, table: t, rows } = parts[i]
+        if (t === 'B') { hashes = newHashes(); current = { M:emptyMember, E:emptyMember, N:emptyMember } }
+        after[i] = current
+        if (t !== 'B') {
+            for (let k = rows.length - 1; k >= 0; k--) {
+                const row = rows[k], owner = t === 'N' ? row[1] : parentId
+                hashes[t].update(createHash('sha256').update(hex(row[0]) + ':' + hex(owner), 'ascii').digest())
+                if (t === 'M') owners.set(row[1], { parentId, row })
+            }
+            current = { ...current, [t]: { count:current[t].count + rows.length, hash:hashes[t].copy().digest('hex') } }
+        }
+        before[i] = current
+    }
+    function part(ordinal: number) {
+        const p = plan.parts[ordinal - 1], b = parts[ordinal - 1]
+        check(Number.isSafeInteger(ordinal) && p && p.ordinal === ordinal && b.rows.length === p.rowCount && p.rowCount > 0 && p.rowCount <= 500)
+        return b
+    }
+    return {
+        endsParent: (ordinal: number) => part(ordinal).table === 'B',
+        async readback(tx: Tx, ordinal: number) {
+            const { table: t, parentId, rows } = part(ordinal)
+            await sourceIndex(tx)
+            await absentCommitted(tx, t, rows)
+            await parentMembership(tx, parentId, after[ordinal - 1])
+        },
+        async remove(tx: Tx, ordinal: number, beforeDelete?: () => Promise<void>) {
+            const b = part(ordinal)
+            await sourceIndex(tx) // re-open ALL source MDLs and verify live metadata each part
+            await parentMembership(tx, b.parentId, before[ordinal - 1])
+            return deleteLocked(tx, scope, b, ordinal, owners, beforeDelete)
+        },
+    }
+}
+
+async function deleteLocked(tx: Tx, scope: LargePlanScope, { table: t, parentId, rows, stateSha256 }: Body, ordinal: number,
+    ownerIndex: Map<string, { parentId: string; row: string[] }>, beforeDelete?: () => Promise<void>) {
     const recipients = new Map<string,string>()
     await lockRows(tx, 'B', scope, parentId, [[parentId]], false, t !== 'B')
     if (t === 'N') {
-        const needed = new Set(rows.map(r => r[1])), owners: string[][] = []
-        for (const part of plan.parts) {
-            const b = body(part)
-            if (b.table === 'M' && b.parentId === parentId) for (const row of b.rows) if (needed.delete(row[1])) owners.push(row)
-            if (!needed.size) break
-        }
-        check(!needed.size)
+        const owners = [...new Set(rows.map(r => r[1]))].map(id => {
+            const entry = ownerIndex.get(id); check(entry && entry.parentId === parentId); return entry.row
+        })
         for (const m of await lockRows(tx, 'M', scope, parentId, owners, true, true)) recipients.set(m.linkHex, m.digest)
         for (const c of collisions('M')) await lockAbsent(tx, c, owners.map(r => r[c.slot]))
     }
@@ -256,6 +318,7 @@ export async function deleteLargePart(tx: Tx, plan: SealedPlan, ordinal: number)
         t === 'N' ? sql`t.messageId IN (${keys([...new Set(rows.map(r => r[1]))])})` : sql`t.newsletterBatchId = ${bind(parentId)}`
     // Locked PKs have already passed the full byte comparison. Force the same bounded PK
     // selection in DELETE, not a joined tenant/FK scan whose incidental rows would be locked.
+    await beforeDelete?.()
     const affected = await tx.$executeRaw(sql`DELETE t FROM ${table(t,'t','PRIMARY')} WHERE t.id IN (${keys(rows.map(r => r[0]))}) AND ${owner} AND ${old(t, cutoffSql(scope))}`)
-    check(affected === p.rowCount); return affected
+    check(affected === rows.length); return affected
 }

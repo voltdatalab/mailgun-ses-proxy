@@ -3,7 +3,7 @@ import { insertCampaignHeader, headerFailure } from './newsletter-retention-camp
 import { proveLargeCampaignAbsent } from './newsletter-retention-large-absence.js'
 import { readGhostSnapshotFile } from './newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from './newsletter-retention-ghost-state.mjs'
-import { verifySealedPlan, type SealedPlan } from './newsletter-retention-large-plan.js'
+import { admitLargeCounts, verifyPlanHeader, verifySealedPlan, type SealedPlan } from './newsletter-retention-large-plan.js'
 
 /** Internal port for Prisma's interactive transaction client. No root client is
  * created or imported here. Every SQL value is bound through a Prisma tag. */
@@ -96,15 +96,27 @@ function verify(plan: SealedPlan) {
     verifySealedPlan(plan)
     check(plan.parts.length > 0 && plan.parts.every((p, i) => p.ordinal === i + 1 && Number.isSafeInteger(p.rowCount) && p.rowCount > 0), 'invalid sealed ordinals/counts')
 }
-function pin(plan: SealedPlan) {
+// Cache only deeply frozen, fully verified AND admitted copies. An untrusted
+// caller cannot make a mutable plan valid across an await by reusing its identity.
+const pinned = new WeakSet<SealedPlan>()
+function pin(plan: SealedPlan, admit = true) {
+    if (pinned.has(plan)) return plan
     // Do not retain externally mutable objects across an await (including the
     // transaction queue). headerJson/bodyJson themselves are immutable strings.
     try {
-        const copy = structuredClone(plan)
+        // Reject an over-limit legacy header before copying or traversing its part bodies.
+        const { planSha256, headerJson } = plan
+        if (admit) admitLargeCounts(verifyPlanHeader(planSha256, headerJson).scope.expected)
+        const copy = { planSha256, headerJson, parts:structuredClone(plan.parts) }
         verify(copy)
+        if (admit) {
+            for (const p of copy.parts) Object.freeze(p)
+            Object.freeze(copy.parts); Object.freeze(copy); pinned.add(copy)
+        }
         return copy
     } catch { throw refusal('invalid sealed plan') }
 }
+export const pinLargeJournalPlan = (plan: SealedPlan) => pin(plan)
 function timestamp(v: Date | null): v is Date { return v instanceof Date && Number.isFinite(v.getTime()) }
 function verifyHeader(row: Row, plan: Pick<SealedPlan, 'planSha256' | 'headerJson'>) {
     const { siteId, batchId } = binding(plan)
@@ -194,7 +206,7 @@ export class JournalCommitUnknown extends Error {
         void cause // Retain constructor compatibility without exposing driver data.
     }
 }
-async function writeOnce<Tx extends JournalTx, T>(db: JournalDatabase<Tx>, sha: string, ordinal: number, work: (tx: Tx) => Promise<T>): Promise<T> {
+async function writeOnce<Tx extends JournalTx, T>(db: JournalDatabase<Tx>, sha: string, ordinal: number, budget: TransactionOptions, work: (tx: Tx) => Promise<T>): Promise<T> {
     let entered = false, callbackFinished = false
     try {
         const result = await db.$transaction(async tx => {
@@ -203,7 +215,7 @@ async function writeOnce<Tx extends JournalTx, T>(db: JournalDatabase<Tx>, sha: 
             const result = await work(tx)
             callbackFinished = true
             return result
-        }, { ...(ordinal === 0 ? fullBudget : partBudget) })
+        }, { ...budget })
         check(callbackFinished, 'write callback did not finish')
         return result
     } catch (error) {
@@ -216,7 +228,7 @@ async function writeOnce<Tx extends JournalTx, T>(db: JournalDatabase<Tx>, sha: 
  * rows and the exact seal must read back before this one transaction commits. */
 export async function persistLargePlan(db: JournalDatabase, input: SealedPlan): Promise<void> {
     const plan = pin(input), { planSha256: sha, headerJson } = plan, { siteId, batchId } = binding(plan)
-    await writeOnce(db, sha, 0, async tx => {
+    await writeOnce(db, sha, 0, fullBudget, async tx => {
         await verifyInstance(tx, plan)
         try {
             await insertCampaignHeader(tx, sha, siteId, batchId, headerJson, 'open')
@@ -246,10 +258,12 @@ async function lockRow(tx: JournalTx, sha: string, ordinal: number): Promise<Row
 // the predecessor: a later receipt across a gap is evidence against replaying
 // the missing ordinal. Do not fetch every part's LONGTEXT to inspect progress.
 type ExpectedProgress = Pick<JournalSnapshot, 'stateVersion' | 'receipts'>
-async function committedPrefix(tx: JournalTx, plan: SealedPlan, expected?: ExpectedProgress): Promise<number> {
+async function committedPrefix(tx: JournalTx, plan: SealedPlan, expected?: ExpectedProgress, locking = true): Promise<number> {
     type Progress = Pick<Row, 'ordinal' | 'entrySha256' | 'rowCount' | 'status' | 'affectedRows' | 'committedAtUtc'>
-    const rows = await tx.$queryRaw<Progress[]>`SELECT ordinal, entrySha256, rowCount, status, affectedRows, committedAtUtc
+    const rows = locking ? await tx.$queryRaw<Progress[]>`SELECT ordinal, entrySha256, rowCount, status, affectedRows, committedAtUtc
         FROM NewsletterRetentionLargeJournal WHERE planSha256 = CONVERT(${plan.planSha256} USING ascii) COLLATE ascii_bin AND ordinal > 0 ORDER BY ordinal ASC LOCK IN SHARE MODE`
+        : await tx.$queryRaw<Progress[]>`SELECT ordinal, entrySha256, rowCount, status, affectedRows, committedAtUtc
+            FROM NewsletterRetentionLargeJournal WHERE planSha256 = CONVERT(${plan.planSha256} USING ascii) COLLATE ascii_bin AND ordinal > 0 ORDER BY ordinal ASC`
     check(rows.length === plan.parts.length, 'incomplete progress')
     let committed = 0
     for (const [i, row] of rows.entries()) {
@@ -269,6 +283,21 @@ async function committedPrefix(tx: JournalTx, plan: SealedPlan, expected?: Expec
     return committed
 }
 
+/** A fresh RR view must see the exact ACKed part body, generation and FULL
+ * compact progress prefix. Other LONGTEXT bodies are reauthenticated at the
+ * next full checkpoint; no write may use one without checking its exact bytes. */
+export async function assertLargePartJournalTx(tx: JournalTx, plan: SealedPlan, expected: ExpectedProgress) {
+    check(pinned.has(plan), 'verified plan required')
+    const ordinal = expected.receipts.length, part = plan.parts[ordinal - 1]
+    check(part && part.ordinal === ordinal, 'missing acknowledged part')
+    const rows = await tx.$queryRaw<Row[]>`SELECT * FROM NewsletterRetentionLargeJournal WHERE planSha256 = CONVERT(${plan.planSha256} USING ascii) COLLATE ascii_bin
+        AND ordinal IN (0, ${ordinal}) ORDER BY ordinal ASC`
+    check(rows.length === 2 && verifyHeader(rows[0], plan) === 'open' && rows[0].stateVersion === expected.stateVersion, 'part readback generation changed')
+    check(receiptOf(rows[1], plan.planSha256, part), 'part readback missing')
+    await committedPrefix(tx, plan, expected, false)
+    await verifyInstance(tx, plan)
+}
+
 /** The journal owns the interactive transaction boundary. The immutable header
  * is the shared mutex for every part of this plan. No standalone receipt writer;
  * no mutation callback on duplicate, conflict, failed seal, or out-of-order part. */
@@ -277,7 +306,7 @@ Promise<{ outcome: 'committed' | 'alreadyCommitted'; receipt: PartReceipt }> {
     const plan = pin(input), sha = plan.planSha256
     check(Number.isSafeInteger(ordinal) && ordinal > 0 && ordinal <= plan.parts.length, 'ordinal outside plan')
     const p = plan.parts[ordinal - 1], expected = prior && { stateVersion: prior.stateVersion, receipts: structuredClone(prior.receipts) }
-    return writeOnce(db, sha, ordinal, async tx => {
+    return writeOnce(db, sha, ordinal, partBudget, async tx => {
         await verifyInstance(tx, plan)
         const header = await lockRow(tx, sha, 0)
         check(verifyHeader(header, plan) === 'open', 'plan is not open')
@@ -303,9 +332,9 @@ Promise<{ outcome: 'committed' | 'alreadyCommitted'; receipt: PartReceipt }> {
 // A stale operator decision must not resume a later suspension (ABA). Both
 // transitions require the version read during the caller's reconciliation.
 async function changeState(db: JournalDatabase, input: SealedPlan, version: number, from: 'open' | 'suspended', to: 'open' | 'suspended') {
-    const plan = pin(input), sha = plan.planSha256
+    const plan = pin(input, to !== 'suspended'), sha = plan.planSha256
     check(Number.isSafeInteger(version) && version >= 0, 'invalid state version')
-    await writeOnce(db, sha, 0, async tx => {
+    await writeOnce(db, sha, 0, fullBudget, async tx => {
         await verifyInstance(tx, plan)
         const row = await lockRow(tx, sha, 0)
         check(verifyHeader(row, plan) === from && row.stateVersion === version, 'state transition refused')
@@ -330,56 +359,79 @@ export type FinalGhostSource = {
     pins: Parameters<typeof readGhostSnapshotFile>[1]; collect: () => Promise<string>
 }
 
-/** No Ghost calls inside a DB transaction. A new independent RR read view
- * must see every committed receipt and prove absence by the retained keys.
- * Only then collect the post-snapshot (private file, not just a claimed digest).
- * CAS on version + exact receipts rejects any intervening state transition. */
-export async function closeLargeJournal(writer: JournalDatabase, reader: JournalDatabase, input: SealedPlan, ghost: FinalGhostSource, prior?: ExpectedProgress) {
-    const plan = pin(input), sha = plan.planSha256
-    const expected = prior && { stateVersion: prior.stateVersion, receipts: structuredClone(prior.receipts) }
-    let evidence: FinalEvidence, sessionId: string, version: number
+// Each call starts a NEW primary RR view. Do not retain source metadata locks
+// during Ghost collection, while waiting for the writer, or through COMMIT.
+async function absenceView(reader: JournalDatabase, plan: SealedPlan, inspect: (s: JournalSnapshot) => void) {
     try {
-        const { collect } = ghost, pins = structuredClone(ghost.pins), { scope } = JSON.parse(plan.headerJson)
-        check(writer !== reader && typeof collect === 'function' && pins.campaignSha256 === scope.campaignSha256, 'independent final sources required')
         let observed = false
-        const proxy = await reader.$transaction(async tx => {
+        const view = await reader.$transaction(async tx => {
             await verifyInstance(tx, plan)
-            const journal = await snapshot(tx, sha)
-            check(journal?.state === 'open' && journal.receipts.length === plan.parts.length, 'incomplete or inactive plan')
-            check(!expected || (journal.stateVersion === expected.stateVersion && receiptHash(journal.receipts) === receiptHash(expected.receipts)),
-                'progress changed before final proof')
+            const journal = await snapshot(tx, plan.planSha256)
+            check(journal, 'missing journal')
+            inspect(journal)
             await proveLargeCampaignAbsent(tx, plan)
             const point = await observation(tx)
             observed = true
-            return { ...point, version: journal.stateVersion, receipts: journal.receipts }
+            return { ...point, stateVersion: journal.stateVersion, receipts: journal.receipts }
         }, { ...fullBudget })
         check(observed, 'read callback did not finish')
-        sessionId = proxy.sessionId; version = proxy.version
+        return view
+    } catch (error) { throw sanitized(error, 'final observation failed') }
+}
+
+/** Absence is an observation, not a reservation on future source inserts.
+ * Bracket Ghost collection with independent absence reads, CAS the journal,
+ * then require a fresh post-ACK view of the closed evidence AND source data.
+ * A late arrival visible only after COMMIT can stop success, not undo closure. */
+export async function closeLargeJournal(writer: JournalDatabase, reader: JournalDatabase, input: SealedPlan, ghost: FinalGhostSource, prior?: ExpectedProgress) {
+    const plan = pin(input), sha = plan.planSha256
+    const expected = prior && { stateVersion: prior.stateVersion, receipts: structuredClone(prior.receipts) }
+    const { scope } = JSON.parse(plan.headerJson)
+    let collect: FinalGhostSource['collect'], pins: FinalGhostSource['pins']
+    try {
+        collect = ghost.collect; pins = structuredClone(ghost.pins)
+        check(writer !== reader && typeof collect === 'function' && pins.campaignSha256 === scope.campaignSha256, 'independent final sources required')
+    } catch (error) { throw sanitized(error, 'final observation failed') }
+    const proxy = await absenceView(reader, plan, journal => {
+        check(journal.state === 'open' && journal.receipts.length === plan.parts.length, 'incomplete or inactive plan')
+        check(!expected || (journal.stateVersion === expected.stateVersion && receiptHash(journal.receipts) === receiptHash(expected.receipts)),
+            'progress changed before final proof')
+    })
+    let evidence: FinalEvidence
+    try {
         const file = await readGhostSnapshotFile(await collect(), pins)
         const state = ghostStateSha256(pins, file.snapshot)
         check(state === scope.ghostStateSha256 && utcMs(file.readAtUtc) > proxy.now.getTime(), 'stale or divergent final Ghost snapshot')
+        check(proxy.receipts.every(r => utcMs(r.committedAtUtc) <= proxy.now.getTime()), 'invalid final observation')
         evidence = { receiptSha256: receiptHash(proxy.receipts), proxyReadAtUtc: proxy.now.toISOString(), ghostReadAtUtc: file.readAtUtc,
             ghostFileSha256: file.sha256, ghostStateSha256: state }
     } catch (error) { throw sanitized(error, 'final observation failed') }
-    await writeOnce(writer, sha, 0, async tx => {
+    const version = proxy.stateVersion
+    const preClose = await absenceView(reader, plan, journal => {
+        check(journal.state === 'open' && journal.stateVersion === version, 'state changed before close')
+        check(receiptHash(journal.receipts) === evidence.receiptSha256, 'receipts changed before close')
+    })
+    const writerId = await writeOnce(writer, sha, 0, partBudget, async tx => {
         await verifyInstance(tx, plan)
         const row = await lockRow(tx, sha, 0)
         check(verifyHeader(row, plan) === 'open' && row.stateVersion === version, 'state changed before close')
+        // Current compact journal receipts only; no source tables or part LONGTEXTs.
+        check(await committedPrefix(tx, plan, proxy) === plan.parts.length, 'receipts changed before close')
         const local = await observation(tx)
-        check(local.sessionId !== sessionId && utcMs(evidence.ghostReadAtUtc) <= local.now.getTime()
-            && local.now.getTime() - utcMs(evidence.proxyReadAtUtc) <= 3_600_000, 'invalid final observation')
-        const current = await snapshot(tx, sha)
-        check(current?.state === 'open' && current.receipts.length === plan.parts.length && receiptHash(current.receipts) === evidence.receiptSha256,
-            'receipts changed before close')
-        // Catch arrivals already visible when taking the close mutex. The executor
-        // still needs independent post-ACK readback; arrivals cannot be ruled out forever.
-        if (expected) await proveLargeCampaignAbsent(tx, plan)
+        const freshAt = (time: number) => utcMs(evidence.ghostReadAtUtc) <= time && time - proxy.now.getTime() <= 3_600_000
+        check(local.sessionId !== proxy.sessionId && local.sessionId !== preClose.sessionId && freshAt(local.now.getTime()), 'invalid final observation')
         check(await tx.$executeRaw`UPDATE NewsletterRetentionLargeJournal SET status = 'closed', stateVersion = stateVersion + 1,
             finalEvidenceJson = ${JSON.stringify(evidence)}, committedAtUtc = UTC_TIMESTAMP(3)
             WHERE planSha256 = CONVERT(${sha} USING ascii) COLLATE ascii_bin AND ordinal = 0 AND status = CONVERT('open' USING ascii) COLLATE ascii_bin AND stateVersion = ${version}` === 1, 'close transition failed')
-        const after = await snapshot(tx, sha)
-        check(after?.state === 'closed' && after.stateVersion === version + 1 && after.finalEvidence?.receiptSha256 === evidence.receiptSha256
-            && JSON.stringify(after.finalEvidence) === JSON.stringify(evidence), 'close readback mismatch')
+        const after = await lockRow(tx, sha, 0)
+        check(verifyHeader(after, plan) === 'closed' && after.stateVersion === version + 1 && after.finalEvidenceJson === JSON.stringify(evidence)
+            && freshAt(after.committedAtUtc!.getTime()), 'close readback mismatch')
+        return local.sessionId
     })
+    const postClose = await absenceView(reader, plan, journal => {
+        check(journal.state === 'closed' && journal.stateVersion === version + 1 && JSON.stringify(journal.finalEvidence) === JSON.stringify(evidence),
+            'close readback mismatch')
+    })
+    check(postClose.sessionId !== writerId, 'independent close readback required')
     return evidence
 }

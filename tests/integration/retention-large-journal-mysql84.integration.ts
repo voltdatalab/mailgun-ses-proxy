@@ -279,6 +279,8 @@ async function run() {
     const setup = { user:`g${hex(10)}`, password:hex(32) }, limited = { user:`e${hex(10)}`, password:hex(32) }
     const args = ['--no-defaults', `--datadir=${data}`, `--socket=${socketPath}`, `--pid-file=${pid}`, `--tmpdir=${dir}`,
         '--character-set-server=utf8mb4', '--collation-server=utf8mb4_0900_ai_ci',
+        '--innodb-buffer-pool-size=768M', '--performance-schema-instrument=transaction=ON',
+        '--performance-schema-consumer-events-transactions-current=ON', '--performance-schema-consumer-events-transactions-history-long=ON',
         '--skip-networking', '--mysqlx=OFF', '--skip-log-bin', '--secure-file-priv=NULL', '--persisted-globals-load=OFF']
     const opts = { cwd: dir, env: { HOME: dir, TMPDIR: dir, TZ: 'UTC', PATH: '/usr/bin:/bin', NODE_ENV: 'test' as const } }
     try {
@@ -291,6 +293,7 @@ async function run() {
             `GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON ${name}.* TO '${user}'@'localhost';`
         ]), `GRANT SELECT ON performance_schema.data_locks TO '${user}'@'localhost';`,
             `GRANT SELECT ON performance_schema.data_lock_waits TO '${user}'@'localhost';`,
+            `GRANT SELECT ON performance_schema.events_transactions_history_long TO '${user}'@'localhost';`,
             `GRANT SELECT ON performance_schema.metadata_locks TO '${user}'@'localhost';`,
             `CREATE USER '${limited.user}'@'localhost' IDENTIFIED BY '${limited.password}';`,
             `CREATE USER '${setup.user}'@'localhost' IDENTIFIED BY '${setup.password}';`,

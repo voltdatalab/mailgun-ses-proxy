@@ -1,10 +1,11 @@
+import { channel } from 'node:diagnostics_channel'
 import type { Prisma, PrismaClient } from '../lib/generated/index.js'
 import { readGhostSnapshotFile } from './newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from './newsletter-retention-ghost-state.mjs'
-import { applyLargeJournalPart, closeLargeJournal, JournalCommitUnknown, readLargeJournalTx, suspendLargeJournal,
+import { applyLargeJournalPart, closeLargeJournal, JournalCommitUnknown, assertLargePartJournalTx, pinLargeJournalPlan, readLargeJournalTx, suspendLargeJournal,
     type FinalGhostSource, type JournalDatabase, type JournalSnapshot } from './newsletter-retention-large-journal.js'
-import { ATTESTED_HEADER } from './newsletter-retention-large-plan.js'
-import { assertLargeResidual, deleteLargePart } from './newsletter-retention-large-residual.js'
+import { admitLargeCounts, ATTESTED_HEADER } from './newsletter-retention-large-plan.js'
+import { assertLargeResidual, prepareLargeParts } from './newsletter-retention-large-residual.js'
 
 export type LargeExecutorOptions = {
     writer: PrismaClient; reader: PrismaClient; planSha256: string; manifestSha256: string; ghost: FinalGhostSource
@@ -12,6 +13,8 @@ export type LargeExecutorOptions = {
 }
 export type LargeExecutorResult = { state: 'partial' | 'closed'; committedThisRun: number; committedParts: number }
 type Tx = Prisma.TransactionClient
+// Optional process-local timing boundary. Publish no campaign keys, data or receipt contents.
+export const partReadbackComplete = channel('newsletter-retention.large.part-readback-complete')
 const readBudget = { isolationLevel: 'RepeatableRead' as const, maxWait: 2_000, timeout: 118_000 }
 function check(ok: unknown): asserts ok { if (!ok) throw new Error('large executor refused') }
 function oldCutoff(s: JournalSnapshot, now: Date) {
@@ -30,6 +33,16 @@ async function journalStorage(tx: Tx) {
     check(rows.length === columns.length && columns.every((col,i) => rows.some(r => r.col === col && r.engine === 'InnoDB'
         && r.coll === (i < 3 ? 'ascii_bin' : 'utf8mb4_unicode_ci'))))
 }
+// Only the wait is bounded. An outstanding pause may still latch later (safe);
+// a timed-out isPaused() is never evidence that work can continue.
+async function boundedControl<T>(invoke: () => Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+        return await Promise.race([Promise.resolve().then(invoke), new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('pause control unavailable')), 500)
+        })])
+    } finally { clearTimeout(timer) }
+}
 const digest = (v: string) => typeof v === 'string' && v.length === 64 && !/[^0-9a-f]/.test(v)
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
@@ -42,7 +55,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 export async function executeLargePlan({ writer, reader, planSha256, manifestSha256, ghost: source, control, maxParts }: LargeExecutorOptions): Promise<LargeExecutorResult> {
     let last: JournalSnapshot | undefined, beforeWrite: JournalSnapshot | undefined, committedThisRun = 0, disposing = false
     const writerIds = new Set<string>(), readerIds = new Set<string>()
-    const active = async () => check(await control.isPaused() === false)
+    const active = async () => check(await boundedControl(() => control.isPaused()) === false)
     // Prisma sets the requested isolation before BEGIN. Also refuse a non-RR
     // session default; the default alone would not prove this transaction's isolation.
     function lane(db: PrismaClient, writing: boolean, stopping = false): JournalDatabase<Tx> {
@@ -87,6 +100,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
             last = s // trusted seal/identity available even when the residual proof fails
             if (mode !== 'stop') {
                 const header = JSON.parse(s.plan.headerJson)
+                admitLargeCounts(header.scope.expected) // legacy seals remain inspectable, not executable above the tested ceiling
                 check(header.domain === ATTESTED_HEADER && header.scope.manifestSha256 === manifestSha256 && (mode === 'reconcile' || s.state !== 'suspended'))
                 await assertLargeResidual(tx, s.plan, s.receipts.length)
             }
@@ -105,7 +119,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
         const ghost = { pins: structuredClone(source.pins), collect: source.collect.bind(source) }
         await active()
         let point = await view('progress'), s = point.snapshot
-        const plan = s.plan, scope = JSON.parse(plan.headerJson).scope
+        const plan = pinLargeJournalPlan(s.plan), scope = JSON.parse(plan.headerJson).scope
         async function freshGhost(after: Date) {
             check(ghost.pins.campaignSha256 === scope.campaignSha256)
             const file = await readGhostSnapshotFile(await ghost.collect(), ghost.pins)
@@ -119,22 +133,49 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
                 const stored = await readLargeJournalTx(tx, planSha256); check(stored); match(stored, s)
             }, readBudget)
         } else {
+            const local = prepareLargeParts(plan)
+            let sinceCheckpoint = 0
             while (s.nextOrdinal !== null && committedThisRun < maxParts) {
                 const ordinal = s.nextOrdinal
                 beforeWrite = s
                 const result = await applyLargeJournalPart(writes, plan, ordinal, async tx => {
-                    await assertLargeResidual(tx, plan, ordinal - 1)
-                    await active()
-                    const affected = await deleteLargePart(tx, plan, ordinal)
+                    const affected = await local.remove(tx, ordinal, active)
                     await active()
                     return affected
                 }, s)
                 // A receipt found during a race is evidence, never authority to advance.
                 check(result.outcome === 'committed')
-                point = await view('progress')
-                match(point.snapshot, { ...s, receipts: [...s.receipts, result.receipt] })
-                s = point.snapshot; committedThisRun++
+                const receipts = [...s.receipts, result.receipt]
+                const nextOrdinal = plan.parts[ordinal]?.ordinal ?? null
+                const expected: JournalSnapshot = { ...s, plan, receipts, nextOrdinal }
+                committedThisRun++; sinceCheckpoint++
+                // The writer/readback check membership of the current parent's live
+                // M/E/N ranges, not the parity of unrelated rows or detached keys
+                // from earlier parts. New campaign parents, remote or detached-key
+                // collisions and non-target parity drift first visible after a global
+                // RR view may coexist with <=8 sealed commits, never across a parent
+                // boundary, resume, successful partial return or close. Membership
+                // reads do not reserve ingestion; the next independent view catches
+                // arrivals concurrent with DML. Current target/owner/collision and
+                // no-cascade locks protect the actual DELETE through COMMIT.
+                const checkpoint = nextOrdinal === null || (committedThisRun < maxParts && (sinceCheckpoint === 8 || local.endsParent(ordinal)))
+                if (checkpoint) {
+                    point = await view('progress') // includes exact absence of this and every earlier part
+                    match(point.snapshot, expected); sinceCheckpoint = 0
+                } else {
+                    point = await primary.$transaction(async tx => {
+                        await assertLargePartJournalTx(tx, plan, expected)
+                        await journalStorage(tx)
+                        await local.readback(tx, ordinal)
+                        const clock = await tx.$queryRaw<{ nowUtc: Date }[]>`SELECT UTC_TIMESTAMP(3) AS nowUtc`
+                        check(clock.length === 1); oldCutoff(expected, clock[0].nowUtc)
+                        return { snapshot:expected, at:clock[0].nowUtc }
+                    }, readBudget)
+                    last = point.snapshot
+                }
+                s = point.snapshot
                 await active()
+                if (partReadbackComplete.hasSubscribers) partReadbackComplete.publish({ ordinal, checkpoint })
             }
             if (s.nextOrdinal === null) {
                 beforeWrite = s
@@ -154,8 +195,8 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
         // then read on the independent primary solely to fence the current
         // open generation. No part/close retry, no automatic resume or unpause.
         let paused = false, suspension = 'suspension unverified'
-        try { await control.pause() } catch { /* unknown latch ACK: check the control itself */ }
-        try { paused = await control.isPaused() === true } catch { /* still try the independent DB fence */ }
+        try { await boundedControl(() => control.pause()) } catch { /* unknown latch ACK: check the control itself */ }
+        try { paused = await boundedControl(() => control.isPaused()) === true } catch { /* still try the independent DB fence */ }
         try {
             let current = last
             try { current = (await view('stop')).snapshot } catch { /* try only the last trusted CAS, if any */ }

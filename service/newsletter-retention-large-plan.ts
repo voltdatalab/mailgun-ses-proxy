@@ -23,7 +23,9 @@ const PART = 'newsletter-retention/large-plan/part/v1'
 export const ATTESTED_HEADER = 'newsletter-retention/large-plan/header/v2'
 const ATTESTED_PART = 'newsletter-retention/large-plan/part/v2'
 // Admission limits for this in-memory format, not a transaction budget.
-const maxParents = 256, maxChildren = 100_000, maxKeyBytes = 768
+export const MAX_LARGE_CHILDREN = 60_000
+// Read-only decoding must still authenticate seals written under the old format limit.
+const legacyReadChildren = 100_000, maxParents = 256, maxKeyBytes = 768
 const maxHeaderBytes = 2 ** 21, maxPartBytes = 2 ** 22
 const sha = (s: string) => createHash('sha256').update(s, 'utf8').digest('hex')
 const compare = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b))
@@ -43,7 +45,7 @@ function digest(s: string) {
     check(typeof s === 'string' && s.length === 64 && /^[0-9a-f]+$/.test(s), 'invalid digest')
     return s
 }
-function counts({ B, M, E, N }: Counts): Counts {
+function counts({ B, M, E, N }: Counts, maxChildren: number): Counts {
     check([B, M, E, N].every(n => Number.isSafeInteger(n) && n >= 0) && B > 0 && B <= maxParents &&
         M + E + N <= maxChildren, 'invalid counts')
     return { B, M, E, N }
@@ -53,14 +55,15 @@ export function normalizePartSize(value: unknown = 100): PartSize {
     check(value === 100 || value === 500, 'invalid part size')
     return value
 }
-function scopeOf(s: LargePlanScope): Required<LargePlanScope> {
+export function admitLargeCounts(c: Counts) { counts(c, MAX_LARGE_CHILDREN) }
+function scopeOf(s: LargePlanScope, maxChildren: number): Required<LargePlanScope> {
     const { siteId, batchId, campaignSha256, manifestSha256, ghostStateSha256, databaseName, serverUuid, cutoffUtc } = s
     check(typeof cutoffUtc === 'string' && cutoffUtc.length === 24 && Number.isFinite(Date.parse(cutoffUtc)) &&
         new Date(cutoffUtc).toISOString() === cutoffUtc, 'invalid UTC cutoff')
     check(sha(key(batchId)) === digest(campaignSha256), 'campaign digest mismatch')
     return { siteId: key(siteId), batchId, campaignSha256, manifestSha256: digest(manifestSha256),
         ghostStateSha256: digest(ghostStateSha256), databaseName: key(databaseName), serverUuid: key(serverUuid),
-        cutoffUtc, expected: counts(s.expected), partSize: normalizePartSize(s.partSize) }
+        cutoffUtc, expected: counts(s.expected, maxChildren), partSize: normalizePartSize(s.partSize) }
 }
 function seen(set: Set<string>, id: string) {
     check(!set.has(id), 'duplicate key'); set.add(id)
@@ -84,12 +87,12 @@ export function verifyPlanHeader(planSha256: string, headerJson: string): Header
     bounded(headerJson, maxHeaderBytes)
     check(digest(planSha256) === sha(headerJson), 'header hash mismatch')
     const h = parse<Header>(headerJson)
-    const scope = scopeOf(h.scope)
+    const scope = scopeOf(h.scope, legacyReadChildren)
     check(Array.isArray(h.parents) && h.parents.length === scope.expected.B, 'parent count mismatch')
     let last: string | undefined, partCount = 0
     const total = zero()
     const parents = h.parents.map(p => {
-        const parentId = key(p.parentId), c = counts(p.counts)
+        const parentId = key(p.parentId), c = counts(p.counts, legacyReadChildren)
         check((last === undefined || compare(last, parentId) < 0) && c.B === 1 && c.M + c.E > 0, 'invalid parent')
         last = parentId
         for (const t of tables) { total[t] += c[t]; partCount += Math.ceil(c[t] / scope.partSize) }
@@ -136,7 +139,7 @@ export function sealPlan(input: LargePlanScope, rows: LargePlanRows): SealedPlan
     return buildPlan(input, rows)
 }
 function buildPlan(input: LargePlanScope, rows: LargePlanRows, evidence?: () => ReturnType<typeof attestRows>): SealedPlan {
-    const scope = scopeOf(input), cutoff = Date.parse(scope.cutoffUtc)
+    const scope = scopeOf(input, MAX_LARGE_CHILDREN), cutoff = Date.parse(scope.cutoffUtc)
     const old = (d: Date) => check(d instanceof Date && Date.prototype.getTime.call(d) < cutoff, 'invalid or late row')
     for (const t of tables) check(Array.isArray(rows[t]) && rows[t].length === scope.expected[t], 'row count mismatch')
     const groups = new Map<string, Record<Table, string[][]>>()

@@ -101,6 +101,11 @@ describe('sealPlan', () => {
         expect(plan.parts.some(p => /PRIVATE|created|timestamp/.test(p.bodyJson))).toBe(false)
     })
 
+    it('refuses 60,001 aggregate children before reading candidate rows', () => {
+        const { scope } = fixture(); scope.expected = { B:2, M:20_000, E:1, N:40_000 }
+        const rows = new Proxy({} as Rows,{ get() { throw Error('traversed rows before admission') } })
+        expect(() => sealPlan(scope,rows)).toThrow('invalid counts')
+    })
     it.each([0, 99, 101, 501, '100', null])('rejects unsupported input part size %j', partSize => {
         const { scope, rows } = fixture()
         expect(() => sealPlan(Object.assign(scope, { partSize }), rows)).toThrow('invalid part size')

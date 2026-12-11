@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { Prisma, type PrismaClient } from '../lib/generated/index.js'
 import { readGhostSnapshotFile } from './newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from './newsletter-retention-ghost-state.mjs'
-import { normalizePartSize, sealAttestedPlan, type LargePlanScope } from './newsletter-retention-large-plan.js'
+import { admitLargeCounts, normalizePartSize, sealAttestedPlan, type LargePlanScope } from './newsletter-retention-large-plan.js'
 
 type Tx = Pick<Prisma.TransactionClient, '$queryRaw'>
 type GhostPins = Parameters<typeof readGhostSnapshotFile>[1]
@@ -234,9 +234,8 @@ export async function loadLargeCampaignPlan({ proxy, scope: supplied, ghost: sup
         scope.partSize = normalizePartSize(scope.partSize)
         check(key(scope.siteId) && key(scope.batchId) && key(scope.databaseName) && key(scope.serverUuid))
         check(sha(scope.batchId) === scope.campaignSha256 && digest(scope.manifestSha256) && digest(scope.ghostStateSha256))
-        for (const k of ['B', 'M', 'E', 'N'] as const) check(Number.isSafeInteger(scope.expected[k]) && scope.expected[k] >= 0 && scope.expected[k] <= 100_000)
-        const { B, M, E, N } = scope.expected
-        check(B > 0 && B <= 256 && M + E + N <= 100_000 && ghost.pins.campaignSha256 === scope.campaignSha256)
+        admitLargeCounts(scope.expected)
+        check(ghost.pins.campaignSha256 === scope.campaignSha256)
         check(priorPlanSha256 === undefined || digest(priorPlanSha256))
         const cutoff = utc(scope.cutoffUtc)
         return await proxy.$transaction(async tx => {

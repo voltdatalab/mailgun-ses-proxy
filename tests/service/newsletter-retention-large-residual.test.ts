@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import type { Prisma } from '../../lib/generated/index.js'
-import { assertLargeResidual, deleteLargePart } from '../../service/newsletter-retention-large-residual'
+import { assertLargeResidual, prepareLargeParts } from '../../service/newsletter-retention-large-residual'
 import { sealAttestedPlan } from '../../service/newsletter-retention-large-plan'
 
 const hex = (s: string) => Buffer.from(s).toString('hex').toUpperCase()
@@ -14,6 +14,7 @@ const plan = sealAttestedPlan({ siteId, batchId, campaignSha256: sha(batchId), m
     B: [{ id: parent, siteId, batchId, created }], M: [{ id: 'm', newsletterBatchId: parent, messageId: mid, digest, created }],
     E: [{ id: 'e', newsletterBatchId: parent, messageId: 'err', digest, created }], N: [{ id: 'n', messageId: mid, notificationId: nid, type, created, timestamp: created }],
 })
+const compiled = prepareLargeParts(plan)
 const table = { B:'NewsletterBatch', M:'NewsletterMessages', E:'NewsletterErrors', N:'NewsletterNotifications', O:'NewsletterNotificationOrphan', S:'SystemMails' }
 type Kind = 'B'|'M'|'E'|'N'
 const indexes = {
@@ -39,6 +40,12 @@ function fixture(committed = 0, hook?: (q: Query) => unknown) {
         if (s.includes('information_schema.COLUMNS')) return cols
         if (s.includes('information_schema.STATISTICS')) return stats
         if (s.endsWith('LIMIT 0') || s.includes('OFFSET 100000') || s.startsWith('WITH retained') || s.startsWith('SELECT 1 AS drift')) return []
+        if (s.includes(' AS keysSha')) {
+            const t = (['N','E','M'] as const).find(t => s.includes(`${table[t]} AS t FORCE INDEX`))!
+            return [{ n: committed < ['N','E','M'].indexOf(t) + 1 ? BigInt(1) : BigInt(0),
+                keysSha: committed < ['N','E','M'].indexOf(t) + 1 ?
+                    createHash('sha256').update(Buffer.from(sha(wire[t].idHex + ':' + wire[t].ownerHex),'hex')).digest('hex') : null }]
+        }
         if (s.startsWith('DELETE t FROM ')) return 1
         const t = (Object.keys(wire) as Kind[]).find(t => s.includes(`${table[t]} AS t FORCE INDEX`))
         if (!t) throw new Error('unexpected SQL')
@@ -104,9 +111,74 @@ describe('indexed residual read view', () => {
     })
 })
 
+describe('current-parent guard and immediate independent readback', () => {
+    it.each(['M','E','N'] as const)('rejects a new %s key or equal-count replacement before any DELETE', async t => {
+        for (const [n,keysSha] of [[2, null], [1, sha('substitute')]]) {
+            const {tx,calls} = fixture(0, q => q.sql.includes(' AS keysSha') && q.sql.includes(table[t] + ' AS t FORCE INDEX') ? [{ n, keysSha }] : undefined)
+            await expect(compiled.remove(tx,1)).rejects.toThrow('residual rejected')
+            expect(calls.at(-1)?.sql).toContain('ORDER BY BINARY k.id DESC'); expect(calls.at(-1)?.values).toEqual([hex(parent),2])
+            expect(calls.some(q => q.sql.startsWith('DELETE') || q.sql.includes('OFFSET 100000'))).toBe(false)
+        }
+    })
+    it('matches the independent binary-PK suffix after multiple parts without mixing parent keys', async () => {
+        const parents = [parent, 'z-other']
+        const M = Array.from({length:214}, (_,i) => ({ id:(i % 3 ? 'm' : 'ñ')+i, messageId:'s'+i,
+            newsletterBatchId:i < 211 ? parent : parents[1], digest, created }))
+        const N = M.slice(0,205).map((m,i) => ({ id:'東京'+i, notificationId:'event'+i, messageId:m.messageId, created, timestamp:created, type }))
+        const p = sealAttestedPlan({ ...JSON.parse(plan.headerJson).scope, expected:{ B:2, M:M.length, N:N.length, E:0 } },
+            { B:parents.map(id => ({ id,siteId,batchId,created })), M,E:[],N })
+        const work = prepareLargeParts(p)
+        for (const { ordinal } of p.parts) {
+            const current = JSON.parse(p.parts[ordinal-1].bodyJson), removed = new Set<string>()
+            for (const committed of p.parts.slice(0,ordinal)) {
+                const b = JSON.parse(committed.bodyJson)
+                for (const [id] of b.rows) removed.add(b.table+':'+id)
+            }
+            const {tx,calls} = fixture(ordinal,q => {
+                if (!q.sql.includes(' AS keysSha')) return undefined
+                const t = (['N','M','E'] as const).find(t=>q.sql.includes(table[t]+' AS t FORCE INDEX'))!
+                const keys = (t === 'N' ? N.filter(n=>M.some(m=>m.messageId===n.messageId && m.newsletterBatchId===current.parentId)).map(n=>[n.id,n.messageId]) :
+                    t === 'M' ? M.filter(m=>m.newsletterBatchId===current.parentId).map(m=>[m.id,m.newsletterBatchId]) : [])
+                    .filter(([id])=>!removed.has(t+':'+id)).sort((a,b)=>Buffer.compare(Buffer.from(b[0]),Buffer.from(a[0])))
+                const payload = Buffer.concat(keys.map(([id,owner])=>Buffer.from(sha(hex(id)+':'+hex(owner)),'hex')))
+                expect(q.values).toEqual([hex(current.parentId), keys.length+1])
+                return [{ n:BigInt(keys.length), keysSha:keys.length ? createHash('sha256').update(payload).digest('hex') : null }]
+            })
+            await work.readback(tx,ordinal); expect(calls.filter(q=>q.sql.includes(' AS keysSha'))).toHaveLength(3)
+        }
+    })
+    it('never sends unrelated parents, wide payloads or a campaign list to the writer guard', async () => {
+        const {tx,calls} = fixture(); await compiled.remove(tx,1)
+        const g = calls.filter(q => q.sql.includes(' AS keysSha'))
+        expect(g).toHaveLength(3); expect(g.every(q => q.values.length === 2 && !/rawEvent|toEmail|contents|typeHex|eventTime/i.test(q.sql))).toBe(true)
+        expect(g.at(-1)!.sql).toContain('STRAIGHT_JOIN NewsletterNotifications AS t FORCE INDEX (NewsletterNotifications_messageId_fkey)')
+        expect(calls.some(q => q.sql.includes('OFFSET 100000') || q.sql.startsWith('WITH retained'))).toBe(false)
+    })
+    it('rejects metadata drift on both the mutation and the local independent read, before source access', async () => {
+        for (const work of [compiled.remove, compiled.readback]) {
+            const {tx,calls} = fixture(0, q => q.sql.includes('information_schema.STATISTICS') ? [] : undefined)
+            await expect(work(tx,1)).rejects.toThrow('residual rejected')
+            expect(calls[0].sql).toMatch(/SystemMails.*LIMIT 0$/); expect(calls.at(-1)!.sql).toContain('information_schema.STATISTICS')
+        }
+    })
+    it.each([[1,'N',nid],[2,'E','err'],[3,'M',mid],[4,'B',parent]] as const)('rechecks the exact acknowledged part %s in a new view', async (ordinal,t,key) => {
+        const {tx,calls} = fixture(ordinal); await compiled.readback(tx,ordinal)
+        const absent = calls.filter(q => q.sql.startsWith('WITH retained')); expect(absent).toHaveLength(1)
+        expect(absent[0].sql).toContain(table[t]+' AS x FORCE INDEX (PRIMARY)'); expect(absent[0].values).toContain(hex(key))
+        if (t !== 'B') expect(absent[0].sql).toContain(table.O+' AS x FORCE INDEX')
+        const failed = fixture(ordinal,q => q.sql.startsWith('WITH retained') ? [{drift:1}] : undefined)
+        await expect(compiled.readback(failed.tx,ordinal)).rejects.toThrow('residual rejected')
+        expect(calls.some(q => /FOR UPDATE|FOR SHARE|OFFSET 100000|DELETE /.test(q.sql))).toBe(false)
+    })
+    it('refuses an arrival visible only after a successful part, even under a different owner in this parent', async () => {
+        const {tx} = fixture(1, q => q.sql.includes(' AS keysSha') && q.sql.includes(table.N+' AS t') ? [{n:1, keysSha:sha('new-event')}] : undefined)
+        await expect(compiled.readback(tx,1)).rejects.toThrow('residual rejected')
+    })
+})
+
 describe('current part locking reads before DELETE', () => {
     it('locks parent, exact owning message and exact notification before its single PK-bounded DELETE', async () => {
-        const {tx,calls} = fixture(); expect(await deleteLargePart(tx,plan,1)).toBe(1)
+        const {tx,calls} = fixture(); expect(await compiled.remove(tx,1)).toBe(1)
         const poses = calls.filter(q => q.sql.startsWith('SELECT HEX(t.id)'))
         expect(poses.map(q => q.sql.match(/FROM (\w+) AS t FORCE INDEX \((\w+)\)/)?.slice(1))).toEqual([
             [table.B,'PRIMARY'],[table.M,indexes.M.messageId],[table.N,'PRIMARY'],
@@ -120,21 +192,21 @@ describe('current part locking reads before DELETE', () => {
         ['M',{digest:sha('changed owner')}], ['N',{typeHex:hex('opened')}], ['N',{eventTime:'2020-01-02T00:00:00.001000Z'}]] as const)(
         'refuses drift in the current locked %s row without DML', async (t,change) => {
             const {tx,calls} = fixture(0,q=>isProjection(q.sql,t) ? [{ ...wire[t],...change }] : undefined)
-            await expect(deleteLargePart(tx,plan,1)).rejects.toThrow(); expect(calls.some(q=>q.sql.startsWith('DELETE'))).toBe(false)
+            await expect(compiled.remove(tx,1)).rejects.toThrow(); expect(calls.some(q=>q.sql.startsWith('DELETE'))).toBe(false)
         })
     it.each([[3,'N',mid,indexes.N.messageId],[4,'M',parent,indexes.M.newsletterBatchId],[4,'E',parent,indexes.E.newsletterBatchId]] as const)(
         'refuses a concurrent child before part %s can delete or cascade', async (ordinal,t,key,index) => {
-            const {tx,calls} = fixture(0,q=>q.sql.startsWith('SELECT 1 AS drift') && q.sql.includes(`${table[t]} AS x FORCE INDEX (${index})`) ? [{drift:1}] : undefined)
-            await expect(deleteLargePart(tx,plan,ordinal)).rejects.toThrow(); expect(calls.at(-1)!.sql).toMatch(/FOR SHARE$/); expect(calls.at(-1)!.values).toContain(hex(key))
+            const {tx,calls} = fixture(ordinal-1,q=>q.sql.startsWith('SELECT 1 AS drift') && q.sql.includes(`${table[t]} AS x FORCE INDEX (${index})`) ? [{drift:1}] : undefined)
+            await expect(compiled.remove(tx,ordinal)).rejects.toThrow(); expect(calls.at(-1)!.sql).toMatch(/FOR SHARE$/); expect(calls.at(-1)!.values).toContain(hex(key))
             expect(calls.some(q=>q.sql.startsWith('DELETE'))).toBe(false)
         })
     it.each([[2,'E'],[3,'M']] as const)('checks the current target recipient before part %s', async (ordinal,t) => {
-        const {tx,calls} = fixture(0,q=>isProjection(q.sql,t) ? [{ ...wire[t],digest:sha('changed target') }] : undefined)
-        await expect(deleteLargePart(tx,plan,ordinal)).rejects.toThrow('residual rejected')
+        const {tx,calls} = fixture(ordinal-1,q=>isProjection(q.sql,t) ? [{ ...wire[t],digest:sha('changed target') }] : undefined)
+        await expect(compiled.remove(tx,ordinal)).rejects.toThrow('residual rejected')
         expect(calls.at(-1)?.sql).toContain('FOR UPDATE'); expect(calls.some(q=>q.sql.startsWith('DELETE'))).toBe(false)
     })
     it('rejects an actual affected count different from the sealed count', async () => {
-        const {tx,calls} = fixture(0,q=>q.sql.startsWith('DELETE') ? 0 : undefined)
-        await expect(deleteLargePart(tx,plan,2)).rejects.toThrow(); expect(calls.filter(q=>q.sql.startsWith('DELETE'))).toHaveLength(1)
+        const {tx,calls} = fixture(1,q=>q.sql.startsWith('DELETE') ? 0 : undefined)
+        await expect(compiled.remove(tx,2)).rejects.toThrow(); expect(calls.filter(q=>q.sql.startsWith('DELETE'))).toHaveLength(1)
     })
 })

@@ -266,6 +266,8 @@ describe('large journal (offline)', () => {
             at = proxyTime; await expect(close()).rejects.toThrow('stale or divergent'); at = now
             drift = true; await expect(close()).rejects.toThrow('stale or divergent'); drift = false
             observer.sessionId = writer.sessionId; await expect(close()).rejects.toThrow('invalid final observation'); observer.sessionId = BigInt(2)
+            writer.now = new Date(proxyTime.getTime() + 3_600_001)
+            await expect(close()).rejects.toThrow('invalid final observation'); writer.now = now
             changeGeneration = true; await expect(close()).rejects.toThrow('state changed before close'); changeGeneration = false
             expect(await readLargeJournal(writer,plan.planSha256)).toMatchObject({state:'open',stateVersion:2,finalEvidence:null})
             writer.fault = 'lostAck'

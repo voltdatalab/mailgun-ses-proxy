@@ -157,6 +157,10 @@ describe('large campaign snapshot loader (injected proxy, synthetic Ghost file)'
         await expect(f.run(pilot.planSha256)).rejects.toThrow(denied)
         await expect(f.run(regime.planSha256)).resolves.toEqual(regime)
     })
+    it('rejects the first unbenchmarked aggregate before opening the proxy or reading Ghost', async () => {
+        const f = await fixture(); f.input.scope.expected = { B:13, M:10_800, E:13, N:49_188 }
+        await expect(f.run()).rejects.toThrow(denied); expect(f.transaction).not.toHaveBeenCalled()
+    })
     it('rejects unsupported part sizes before opening a snapshot', async () => {
         const f = await fixture(); Object.assign(f.input.scope, { partSize: 250 })
         await expect(f.run()).rejects.toThrow(denied)

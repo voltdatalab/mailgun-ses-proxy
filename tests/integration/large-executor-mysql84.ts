@@ -8,13 +8,14 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Prisma, type PrismaClient } from '../../lib/generated/index.js'
-import { executeLargePlan } from '../../service/newsletter-retention-large-executor.js'
+import { executeLargePlan, partReadbackComplete } from '../../service/newsletter-retention-large-executor.js'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
 import { persistLargePlan, readLargeJournal } from '../../service/newsletter-retention-large-journal.js'
-import { sealAttestedPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
+import { MAX_LARGE_CHILDREN, sealAttestedPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
 import { loadLargeCampaignPlan } from '../../service/newsletter-retention-large-snapshot.js'
 import { assertFixture, type Fixture, type Target } from './large-mysql84-fixture.js'
 import { assertExactCiGrants } from './single-campaign-ci-grants.js'
+import { deadlockMessageDelete } from './large-message-deadlock-mysql84.js'
 import { dropCommitAck } from './mysql84/commit-ack.js'
 
 type Input = Fixture & Target & { observer: PrismaClient; ghostTarget: Target; makeClient: (path?: string) => PrismaClient; collation: string
@@ -36,8 +37,10 @@ export function executorSeedRows(batchId: string, full: boolean) {
     const groups = full ? 13 : 2
     for (let p = 0; p < groups; p++) {
         const id = `${batchId}-p${String(p).padStart(2, '0')}`
-        const sends = full ? (p === 0 ? 4096 : 128) : 2
-        const events = full ? (p === 0 ? 21504 : 256) : 3
+        // One 36k-child parent and twelve independent 2k-child parents. Each
+        // has messages, an error and repeated notifications linked to its own sends.
+        const sends = full ? (p === 0 ? 6000 : 400) : 2
+        const events = full ? (p === 0 ? 29999 : 1599) : 3
         B.push({ id, siteId, batchId, created })
         const base = M.length
         for (let i = 0; i < sends; i++) {
@@ -60,13 +63,43 @@ export function executorSeedRows(batchId: string, full: boolean) {
 type Recipient = ReturnType<typeof executorSeedRows>['recipients'][number]
 const totalsOf = (r: Recipient[]) => ({ recipients: r.length, delivered: r.filter(x => x.deliveredAt).length,
     failed: r.filter(x => x.failedAt).length, opened: r.filter(x => x.openedAt).length })
+const eventBytes = 5120
+export function scaleEvent(n: { messageId: string; notificationId: string; type: string }) {
+    const envelope = { eventType:n.type, notificationId:n.notificationId, mail:{ messageId:n.messageId,
+        timestamp:created.toISOString(), headers:[{ name:'Subject', value:'Boletim – 東京' }, { name:'X-Fixture', value:'' }] } }
+    const pad = eventBytes - Buffer.byteLength(JSON.stringify(envelope))
+    // Fixed byte length, but distinct, valid event JSON for each message/delivery.
+    envelope.mail.headers[1].value = n.notificationId.repeat(Math.ceil(pad / n.notificationId.length)).slice(0,pad)
+    return JSON.stringify(envelope)
+}
 async function seed(f: Input, ghostDb: PrismaClient, name: string, full = false) {
     const batchId = `exec-${name}`, { B, M, E, N, recipients, siteId, address } = executorSeedRows(batchId, full)
     const { db: writer, observer: reader } = f
     await insert(B, data => writer.newsletterBatch.createMany({ data: data.map(r => ({ ...r, fromEmail, contents })) }))
     await insert(M, data => writer.newsletterMessages.createMany({ data: data.map(r => ({ ...r, toEmail: address(r.id), formatedContents })) }))
     await insert(E, data => writer.newsletterErrors.createMany({ data: data.map(r => ({ ...r, toEmail: address(r.id), formatedContents, error: '{}' })) }))
-    await insert(N, data => writer.newsletterNotifications.createMany({ data: data.map(r => ({ ...r, rawEvent })) }))
+    if (full) {
+        // Bound ASCII hex over all three connection charsets; store actual utf8mb4 TEXT,
+        // not hex, JSON escapes, or characters lost to the latin1 connection.
+        await insert(N, async data => ({ count:await writer.$executeRaw`INSERT INTO NewsletterNotifications
+            (id, messageId, notificationId, type, created, timestamp, rawEvent) VALUES ${Prisma.join(data.map(n =>
+                Prisma.sql`(${n.id},${n.messageId},${n.notificationId},${n.type},${n.created},${n.timestamp},CONVERT(UNHEX(${Buffer.from(scaleEvent(n)).toString('hex')}) USING utf8mb4))`))}` }))
+        const stored = await reader.$queryRaw<{ parentId:string; num:bigint; lo:bigint; hi:bigint; bytes:unknown }[]>`
+            SELECT b.id AS parentId, COUNT(*) AS num, MIN(OCTET_LENGTH(n.rawEvent)) AS lo,
+                MAX(OCTET_LENGTH(n.rawEvent)) AS hi, SUM(OCTET_LENGTH(n.rawEvent)) AS bytes
+            FROM NewsletterBatch b JOIN NewsletterMessages m ON m.newsletterBatchId=b.id
+            JOIN NewsletterNotifications n ON n.messageId=m.messageId WHERE b.siteId=${siteId} AND b.batchId=${batchId}
+            GROUP BY b.id ORDER BY b.id`
+        assert.equal(stored.length,B.length)
+        for (const [i,row] of stored.entries()) {
+            const num = i === 0 ? 29999 : 1599
+            assert.deepEqual([row.parentId,Number(row.num),Number(row.lo),Number(row.hi),Number(row.bytes)],
+                [B[i].id,num,eventBytes,eventBytes,num*eventBytes])
+        }
+        assert.deepEqual(await reader.$queryRaw`SELECT SHA2(rawEvent,256) AS digest FROM NewsletterNotifications WHERE id=${N[0].id}`,
+            [{ digest:sha(scaleEvent(N[0])) }])
+        console.log(`EXECUTOR_SCALE_STORED ${f.collation} parents=${stored.length} notifications=${N.length} minBytes=${eventBytes} maxBytes=${eventBytes} totalBytes=${stored.reduce((sum,row) => sum+Number(row.bytes),0)}`)
+    } else await insert(N, data => writer.newsletterNotifications.createMany({ data: data.map(r => ({ ...r, rawEvent })) }))
     await insert(recipients, async data => ({ count: await ghostDb.$executeRaw`INSERT INTO FixtureGhostRecipients
         (batchId,digest,deliveredAt,failedAt,openedAt) VALUES ${Prisma.join(data.map(r => Prisma.sql`(${batchId},${r.digest},${r.deliveredAt},${r.failedAt},${r.openedAt})`))}` }))
     const campaignSha256 = sha(batchId), manifestSha256 = sha(batchId + '/approved manifest')
@@ -236,16 +269,16 @@ async function drift(f: Input, ghostDb: PrismaClient, name: typeof adverse[numbe
       return source(db,s)
     }
     let before: Awaited<ReturnType<typeof source>> | undefined, attempted = 0, injected = 0
-    if (name === 'ghost-same-totals') before = await change()
+    before = await change() // independent global proof at resume must refuse before any writer
     const watched = observe(f.db, async (_tx, sql, issue, partBudget) => {
         // Preflight saw the original data. Commit the attack on a second physical
         // connection at the first actual writer statement, before any RR read view.
-        if (!before && partBudget) { before = await change(); injected++ }
+        if (partBudget && deletes.test(sql)) injected++
         if (deletes.test(sql)) attempted++
         return issue()
     })
     await assert.rejects(s.run(1, watched)); await suspended(s, prior.receipts)
-    assert(before); assert.equal(injected,name === 'ghost-same-totals' ? 0 : 1)
+    assert(before); assert.equal(injected,0)
     assert.equal(attempted, 0); assert(isDeepStrictEqual(await source(db,s),before))
     // Fresh caller cannot silently clear either the control or the durable journal stop.
     await assert.rejects(s.run(1)); await suspended(s, prior.receipts)
@@ -285,6 +318,27 @@ async function rollback(f: Input, ghostDb: PrismaClient) {
     })
     await assert.rejects(s.run(1, writer)); assert.deepEqual(affected, [s.plan.parts[0].rowCount - 1]); assert(affected[0] > 0)
     await suspended(s, []); assert.deepEqual(await source(f.observer, s), before)
+}
+async function messageDeadlock(f: Input, ghostDb: PrismaClient, ingest: PrismaClient, monitor: PrismaClient) {
+    const s = await seed(f, ghostDb, 'm-deadlock')
+    assert.equal((await s.run(2)).state, 'partial') // N and E of first parent committed
+    const prior = await s.read(), body = JSON.parse(s.plan.parts[2].bodyJson)
+    assert.equal(body.table, 'M'); assert.equal(prior.nextOrdinal,3)
+    const mid = String(body.rows[0][1]), id = `${s.batchId}-concurrent-sns`
+    const event = { id, messageId:mid, notificationId:id, type:'opened', rawEvent, timestamp:created, created }
+    let deletesAttempted = 0, rolledBack = false
+    const watched = observe(f.db, async (tx, sql, issue) => {
+        if (!deletes.test(sql)) return issue()
+        assert.equal(++deletesAttempted,1); assert.match(sql,/NewsletterMessages/)
+        const victim = await deadlockMessageDelete(tx,issue,ingest,monitor,event,sha(id))
+        assert.equal(victim.errno,'1213'); assert.deepEqual(victim.ownProbeAtError,[]); rolledBack = true
+        throw victim.reason
+    })
+    const before = await source(f.observer,s)
+    await assert.rejects(s.run(1,watched)); assert(rolledBack); assert.equal(deletesAttempted,1)
+    await suspended(s,prior.receipts)
+    const after = await source(f.observer,s); assert.deepEqual(after.M,before.M); assert.deepEqual(after.B,before.B)
+    assert.deepEqual(after.N.filter(n => n.id !== id),before.N); assert.deepEqual(after.N.find(n => n.id === id),event)
 }
 async function pausedWindow(f: Input, ghostDb: PrismaClient) {
     const s = await seed(f, ghostDb, 'paused')
@@ -451,7 +505,8 @@ async function arrival(f: Input, ghostDb: PrismaClient, ingest: PrismaClient) {
     const watched = observe(f.db, async (_tx, sql, issue) => {
         const result = await issue()
         if (deletes.test(sql)) {
-            assert.equal(interleaved++,0); assert.equal(result,s.plan.parts[0].rowCount)
+            if (interleaved++ > 0) return result
+            assert.equal(result,s.plan.parts[0].rowCount)
             await ingest.$transaction(async tx => {
                 // No coordination flag in the writers. Same tenant/other campaign
                 // and same campaign/other parent can still ingest while DELETE is held.
@@ -462,8 +517,9 @@ async function arrival(f: Input, ghostDb: PrismaClient, ingest: PrismaClient) {
         }
         return result
     })
-    await assert.rejects(s.run(2, watched)); assert.equal(interleaved,1)
-    const after = await s.read(); assert.equal(after.receipts.length,1); await suspended(s,after.receipts)
+    await assert.rejects(s.run(2, watched)); assert.equal(interleaved,2)
+    const after = await s.read(); assert.deepEqual(after.receipts.map(r => [r.ordinal,r.partSha256,r.affectedRows]),
+        s.plan.parts.slice(0,2).map(p => [p.ordinal,p.partSha256,p.rowCount])); await suspended(s,after.receipts)
     assert.deepEqual(await ingest.newsletterNotifications.findUnique({ where: { id: unrelated.id } }), unrelated)
     assert.deepEqual(await ingest.newsletterNotifications.findUnique({ where: { id: related.id } }), related)
     assert.equal(await ingest.newsletterBatch.count({ where: { id:'outside-new-parent' } }),1)
@@ -491,21 +547,43 @@ async function finalGhost(f: Input, ghostDb: PrismaClient) {
     const final = JSON.parse(await readFile(s.files.at(-1)!,'utf8'))
     assert.deepEqual(final.totals,s.ghost.pins.expected); assert.notEqual(ghostStateSha256(s.ghost.pins,final),s.scope.ghostStateSha256)
 }
+// Durations are never averaged or rounded down for the gate. Index zero is the
+// first real part (there is no warm-up); p95 is the nearest-rank observation.
+export function timingStats(ms: number[]) {
+    assert(ms.length && ms.every(x => Number.isFinite(x) && x > 0))
+    const ordered = [...ms].sort((a,b) => a-b)
+    return { n:ms.length, firstMs:Math.ceil(ms[0]), p95Ms:Math.ceil(ordered[Math.ceil(ms.length*0.95)-1]), worstMs:Math.ceil(ordered.at(-1)!) }
+}
+function timedTransactions(db: PrismaClient, completed: number[]): PrismaClient {
+    return new Proxy(db, { get(root,key) {
+        if (key === '$transaction') return async (fn: (tx: Tx) => Promise<unknown>, opts: Parameters<PrismaClient['$transaction']>[1]) => {
+            const start = performance.now()
+            const result = await root.$transaction(fn,opts) // includes acquisition, BEGIN and COMMIT acknowledgement
+            completed.push(performance.now()-start)
+            return result
+        }
+        const value = Reflect.get(root,key); return typeof value === 'function' ? value.bind(root) : value
+    } })
+}
 async function fullCampaign(f: Input, ghostDb: PrismaClient) {
     const s = await seed(f, ghostDb, 'scale', true), { plan, expected } = s
     const children = expected.M + expected.E + expected.N
-    assert(expected.B >= 12 && expected.B <= 19 && children >= 30000 && children <= 60000)
+    assert.equal(children,60_000); assert.equal(children,MAX_LARGE_CHILDREN); assert.equal(expected.B,13)
     const largest = Math.max(...JSON.parse(plan.headerJson).parents.map((p: {counts: typeof expected}) => p.counts.M+p.counts.E+p.counts.N))
     assert(largest > children / 2, 'one parent must dominate the selection')
     const dml: number[] = []
-    const hook: Hook = async (_tx, sql, issue) => {
+    let closeReceipts = 0
+    const hook: Hook = async (_tx, sql, issue, partBudget) => {
         const result = await issue()
+        if (sql.includes("SET status = 'closed'")) { assert(partBudget); assert.equal(result,1); closeReceipts++ }
         if (deletes.test(sql)) { assert.equal(result,plan.parts[dml.length].rowCount); dml.push(Number(result)) }
         return result
     }
     // Check the actual, single-connection clients used on EVERY window. No fixture
     // setup rights on either execution lane, not even table-level SELECT on SystemMails.
     const executionSessions = new Set<string>()
+    const partClient: number[] = [], partServer: number[] = [], partRunner: number[] = []
+    const close: number[] = [], replay: number[] = [], checkpointWall: number[] = [], localWall: number[] = []
     const restrictedRun = async (window: number) => {
         const writer = f.restricted.client(), reader = f.restricted.client()
         try {
@@ -516,7 +594,39 @@ async function fullCampaign(f: Input, ghostDb: PrismaClient) {
                 const grants = await db.$queryRaw<Record<string,string>[]>`SHOW GRANTS`
                 assertExactCiGrants(grants.map(row => Object.values(row)[0]), `${f.restricted.user}@localhost`, f.database)
             }
-            return await s.run(window, observe(writer,hook), reader)
+            const tid = await thread(writer), clientMs: number[] = []
+            // Split the real runner at *verified* readbacks, never average a window.
+            // Charge startup to its first part; Ghost/checkpoints/close and independent
+            // terminal receipt verification through runner return to its last part.
+            const marks: { ordinal:number; checkpoint:boolean; end:number }[] = []
+            const record = (m: unknown) => marks.push({ ...m as { ordinal:number; checkpoint:boolean }, end:performance.now() })
+            partReadbackComplete.subscribe(record)
+            const start = performance.now()
+            let result: Awaited<ReturnType<Seed['run']>>, end: number
+            try {
+                result = await s.run(window,timedTransactions(observe(writer,hook),clientMs),reader)
+                end = performance.now()
+            } finally { partReadbackComplete.unsubscribe(record) }
+            const runnerMs = end-start
+            // The writer is disconnected at this point. Match server COMMITTED events
+            // on its unique thread in execution order; history_long survives disconnect.
+            // The executor account never gets performance_schema privileges.
+            const events = await f.observer.$queryRaw<{ ps: bigint; state: string }[]>`SELECT TIMER_WAIT AS ps, STATE AS state
+                FROM performance_schema.events_transactions_history_long WHERE THREAD_ID=${tid} AND AUTOCOMMIT='NO' ORDER BY EVENT_ID`
+            const serverMs = events.map(e => { assert.equal(e.state,'COMMITTED'); assert(e.ps > 0); return Number(e.ps)/1e9 })
+            const n = result.committedThisRun, txCount = n + Number(result.state === 'closed')
+            assert.equal(serverMs.length,txCount); assert.equal(clientMs.length,txCount); assert.equal(marks.length,n)
+            for (const [i,m] of marks.entries()) {
+                assert.equal(m.ordinal,partRunner.length+1)
+                const ms = (i === n-1 ? end : m.end) - (i ? marks[i-1].end : start)
+                partClient.push(clientMs[i]); partServer.push(serverMs[i]); partRunner.push(ms)
+                // Every window ends in a full residual checkpoint before the runner returns.
+                const samples = m.checkpoint || i === n-1 ? checkpointWall : localWall
+                samples.push(ms)
+            }
+            if (n && result.state === 'closed') close.push(serverMs[n],clientMs[n])
+            if (!n) replay.push(serverMs[0],clientMs[0],runnerMs) // closed-state inspection: not a part or write
+            return result
         } finally { await Promise.all([writer.$disconnect(),reader.$disconnect()]) }
     }
     // A verified, bounded partial from one writer; a different physical writer
@@ -525,9 +635,13 @@ async function fullCampaign(f: Input, ghostDb: PrismaClient) {
     assert.equal((await restrictedRun(1)).state,'partial')
     const partial = await s.read(); assert.equal(partial.state,'open'); assert.equal(partial.finalEvidence,null)
     assert.equal(partial.receipts.length,1); assert.equal(partial.nextOrdinal,2)
-    const afterOne = await source(f.observer,s), removed = new Set<string>((JSON.parse(plan.parts[0].bodyJson).rows as string[][]).map(([id]) => id))
-    assert.deepEqual(afterOne.N.map(n => n.id).sort(),s.N.map(n => n.id).filter(id => !removed.has(id)).sort())
-    assert.deepEqual([afterOne.B.length,afterOne.M.length,afterOne.E.length],[expected.B,expected.M,expected.E])
+    // Independent residual oracle; do not bring a quarter GB of raw payload into JS just to compare IDs.
+    const where = { id:{ startsWith:s.batchId+'-' } }
+    const afterOne = await f.observer.newsletterNotifications.findMany({ where, select:{ id:true } })
+    const removed = new Set<string>((JSON.parse(plan.parts[0].bodyJson).rows as string[][]).map(([id]) => id))
+    assert.deepEqual(afterOne.map(n => n.id).sort(),s.N.map(n => n.id).filter(id => !removed.has(id)).sort())
+    assert.deepEqual(await Promise.all([f.observer.newsletterBatch.count({where}), f.observer.newsletterMessages.count({where}),
+        f.observer.newsletterErrors.count({where})]),[expected.B,expected.M,expected.E])
     const callsBeforeResume = s.files.length
     let count = 1
     while (count < plan.parts.length) {
@@ -550,10 +664,23 @@ async function fullCampaign(f: Input, ghostDb: PrismaClient) {
     // immutable receipt/evidence readback, not merely an unchanged row count.
     assert.deepEqual(await restrictedRun(1), { state:'closed', committedThisRun:0, committedParts:count })
     assert.equal(dml.length,count); assert.deepEqual(await s.read(),closed)
+    assert.equal(closeReceipts,1); assert.equal(count,158)
+    assert.deepEqual([partServer.length,partClient.length,partRunner.length,close.length,replay.length],[count,count,count,2,3])
+    const server = timingStats(partServer), client = timingStats(partClient), runner = timingStats(partRunner)
+    const allWriteServer = timingStats([...partServer,close[0]]), allWriteClient = timingStats([...partClient,close[1]])
+    const metrics = { parents:expected.B, children, largest, receipts:count, partSize:500, firstWindow:1, resumeWindow:16,
+        partWriterServer:server, partWriterClient:client, partEndToEnd:runner,
+        allWriteServer, allWriteClient, terminalPartEndToEndMs:Math.ceil(partRunner.at(-1)!),
+        postPartFullCheckpointEndToEnd:timingStats(checkpointWall), postPartLocalReadbackEndToEnd:timingStats(localWall),
+        closeWriterServerMs:Math.ceil(close[0]), closeWriterClientMs:Math.ceil(close[1]),
+        replayReadServerMs:Math.ceil(replay[0]), replayReadClientMs:Math.ceil(replay[1]), replayEndToEndMs:Math.ceil(replay[2]) }
+    console.log(`EXECUTOR_SCALE_TIMING ${f.collation} ${JSON.stringify(metrics)}`)
+    assert(Math.max(allWriteServer.worstMs,allWriteClient.worstMs) <= 5000, 'worst writer exceeded 5000ms headroom gate')
+    console.log(`EXECUTOR_SCALE_GATE_PASS ${f.collation} children=60000 writerLimitMs=5000`)
     console.log(`Executor scale (both lanes on exact grants): ${expected.B} parents, ${children} children, largest parent ${largest} children, ${count} exact receipts; ${Math.round(performance.now()-start)} ms`)
 }
 
-const required = [...adverse, 'target-lock', 'rollback', 'paused-window', 'ack-loss', 'server-timeout', 'metadata-timeout', 'duplicate', 'concurrent-ingest', 'final-ghost', 'skew-close-resume']
+const required = [...adverse, 'target-lock', 'rollback', 'message-deadlock', 'paused-window', 'ack-loss', 'server-timeout', 'metadata-timeout', 'duplicate', 'concurrent-ingest', 'final-ghost', 'skew-close-resume']
 export async function exerciseLargeExecutor(f: Input) {
     const ghostDb = f.ghostTarget.db
     assert.notEqual(f.ghostTarget.database,f.database)
@@ -575,6 +702,7 @@ export async function exerciseLargeExecutor(f: Input) {
         for (const name of adverse) await run(name, () => drift(f,ghostDb,name))
         await run('target-lock', () => targetLock(f,ghostDb))
         await run('rollback', () => rollback(f,ghostDb))
+        await run('message-deadlock', () => messageDeadlock(f,ghostDb,contender,monitor))
         await run('paused-window', () => pausedWindow(f,ghostDb))
         await run('ack-loss', () => lostAck(f,ghostDb))
         await run('server-timeout', () => contention(f,ghostDb,contender,monitor))
