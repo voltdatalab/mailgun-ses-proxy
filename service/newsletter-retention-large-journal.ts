@@ -359,8 +359,8 @@ export type FinalGhostSource = {
     pins: Parameters<typeof readGhostSnapshotFile>[1]; collect: () => Promise<string>
 }
 
-// Each call starts a NEW primary RR view. Do not retain source metadata locks
-// during Ghost collection, while waiting for the writer, or through COMMIT.
+// Each independent observation gets a new primary RR view. Release its MDLs
+// before collecting Ghost or starting another transaction.
 async function absenceView(reader: JournalDatabase, plan: SealedPlan, inspect: (s: JournalSnapshot) => void) {
     try {
         let observed = false
@@ -380,9 +380,9 @@ async function absenceView(reader: JournalDatabase, plan: SealedPlan, inspect: (
 }
 
 /** Absence is an observation, not a reservation on future source inserts.
- * Bracket Ghost collection with independent absence reads, CAS the journal,
- * then require a fresh post-ACK view of the closed evidence AND source data.
- * A late arrival visible only after COMMIT can stop success, not undo closure. */
+ * Collect Ghost after the independent primary proof; re-prove absence in the
+ * close writer's own RR view before its CAS. An arrival after that view can
+ * coexist with durable closure, so require independent post-ACK readback. */
 export async function closeLargeJournal(writer: JournalDatabase, reader: JournalDatabase, input: SealedPlan, ghost: FinalGhostSource, prior?: ExpectedProgress) {
     const plan = pin(input), sha = plan.planSha256
     const expected = prior && { stateVersion: prior.stateVersion, receipts: structuredClone(prior.receipts) }
@@ -407,19 +407,21 @@ export async function closeLargeJournal(writer: JournalDatabase, reader: Journal
             ghostFileSha256: file.sha256, ghostStateSha256: state }
     } catch (error) { throw sanitized(error, 'final observation failed') }
     const version = proxy.stateVersion
-    const preClose = await absenceView(reader, plan, journal => {
-        check(journal.state === 'open' && journal.stateVersion === version, 'state changed before close')
-        check(receiptHash(journal.receipts) === evidence.receiptSha256, 'receipts changed before close')
-    })
     const writerId = await writeOnce(writer, sha, 0, partBudget, async tx => {
         await verifyInstance(tx, plan)
         const row = await lockRow(tx, sha, 0)
         check(verifyHeader(row, plan) === 'open' && row.stateVersion === version, 'state changed before close')
-        // Current compact journal receipts only; no source tables or part LONGTEXTs.
+        // Preserve the full seal/receipt recheck after Ghost and current journal
+        // locks through COMMIT. Only the close writer scans retained source keys;
+        // its nonlocking proof never reuses a reader view from before BEGIN.
         check(await committedPrefix(tx, plan, proxy) === plan.parts.length, 'receipts changed before close')
+        const journal = await snapshot(tx, sha)
+        check(journal?.state === 'open' && journal.stateVersion === version, 'state changed before close')
+        check(receiptHash(journal.receipts) === evidence.receiptSha256, 'receipts changed before close')
+        await proveLargeCampaignAbsent(tx, plan)
         const local = await observation(tx)
         const freshAt = (time: number) => utcMs(evidence.ghostReadAtUtc) <= time && time - proxy.now.getTime() <= 3_600_000
-        check(local.sessionId !== proxy.sessionId && local.sessionId !== preClose.sessionId && freshAt(local.now.getTime()), 'invalid final observation')
+        check(local.sessionId !== proxy.sessionId && freshAt(local.now.getTime()), 'invalid final observation')
         check(await tx.$executeRaw`UPDATE NewsletterRetentionLargeJournal SET status = 'closed', stateVersion = stateVersion + 1,
             finalEvidenceJson = ${JSON.stringify(evidence)}, committedAtUtc = UTC_TIMESTAMP(3)
             WHERE planSha256 = CONVERT(${sha} USING ascii) COLLATE ascii_bin AND ordinal = 0 AND status = CONVERT('open' USING ascii) COLLATE ascii_bin AND stateVersion = ${version}` === 1, 'close transition failed')

@@ -42,8 +42,10 @@ async function scenario(attested = true, afterCloseCommit?: (w: Model) => void, 
         return path
     }) }
     await persistLargePlan(w, plan); w.transactions.length = 0
+    const hooks: { beforeRead?: (db: Model) => void; beforeWrite?: (db: Model) => void } = {}
     const disconnect = vi.fn(async () => {})
     const writer = { $disconnect:disconnect, async $transaction<T>(fn: (tx: FakeTx) => Promise<T>, opts: Options) {
+        hooks.beforeWrite?.(w)
         const result = await w.$transaction(tx => { ids.set(tx,'writer'); return fn(tx) }, opts)
         const sql = w.transactions.at(-1)!.sql.join(' ')
         if (flags.loseNextPartAck && sql.includes("SET status = 'committed'")) throw new Error('private ACK')
@@ -54,7 +56,6 @@ async function scenario(attested = true, afterCloseCommit?: (w: Model) => void, 
         if (flags.loseSuspendAck && sql.includes('SET status = ?')) throw new Error('private ACK')
         return result
     } } as unknown as PrismaClient
-    const hooks: { beforeRead?: (db: Model) => void } = {}
     const reader = { $transaction<T>(fn: (tx: FakeTx) => Promise<T>, opts: Options) {
         r.state = structuredClone(w.state); hooks.beforeRead?.(r)
         return r.$transaction(tx => { ids.set(tx,'reader'); return fn(tx) }, opts)
@@ -254,34 +255,38 @@ describe('single-lane large executor (offline)', () => {
         await expect(f.run(2)).rejects.toThrow('commit outcome unknown; PAUSE verified; suspended')
         expect(f.w.state.journal.map(r => r.status)).toEqual(['suspended','committed','pending']); expect(deleteLargePart).toHaveBeenCalledOnce()
     })
-    it.each(['during Ghost', 'after close commit'] as const)('pauses instead of returning closed on a late source arrival %s', async when => {
-        const duringGhost = when === 'during Ghost'
+    it.each(['during Ghost', 'before close BEGIN', 'after close commit'] as const)('pauses instead of returning closed on a late source arrival %s', async when => {
+        const preClose = when !== 'after close commit'
         // New parent with the same textual campaign, or a late SES orphan on a
         // retained message. The independent reader copies committed state per tx.
-        const late = duringGhost ? `B:${batchId}:new-parent` : 'O:ses:m2:new-notification'
-        const f = await scenario(true, w => { if (!duringGhost) w.state.present.add(late) })
+        const late = preClose ? `B:${batchId}:new-parent` : 'O:ses:m2:new-notification'
+        const f = await scenario(true, w => { if (!preClose) w.state.present.add(late) })
         const collect = f.ghost.collect.getMockImplementation()!
         f.ghost.collect.mockImplementationOnce(collect).mockImplementationOnce(async () => {
             const file = await collect()
-            if (duringGhost) f.w.state.present.add(late)
+            if (when === 'during Ghost') f.w.state.present.add(late)
+            if (when === 'before close BEGIN') f.hooks.beforeWrite = w => {
+                expect(f.r.probes.at(-1)).toEqual(['SystemMails','messageId',['ses:m1','ses:m2']])
+                w.state.present.add(late); delete f.hooks.beforeWrite
+            }
             return file
         })
-        const table = duringGhost ? 'NewsletterBatch' : 'NewsletterNotificationOrphan'
-        const field = duringGhost ? 'siteId,batchId' : 'messageId'
+        const table = preClose ? 'NewsletterBatch' : 'NewsletterNotificationOrphan'
+        const field = preClose ? 'siteId,batchId' : 'messageId'
         const observed = vi.fn()
-        f.r.absentResidual = (t, col) => {
-            if (t !== table || col !== field || !f.r.state.present.has(late)) return false
-            observed(f.r.probes.at(-1)); return true
+        for (const [lane,db] of [['reader',f.r],['writer',f.w]] as const) db.absentResidual = (t,col) => {
+            if (t !== table || col !== field || !db.state.present.has(late)) return false
+            observed(lane,db.probes.at(-1)); return true
         }
-        await expect(f.run(2)).rejects.toThrow(duringGhost ? 'PAUSE verified; suspended' : 'PAUSE verified; already closed')
-        expect(observed).toHaveBeenCalledWith([table, field, duringGhost ? ['site', batchId] : ['ses:m1', 'ses:m2']])
+        await expect(f.run(2)).rejects.toThrow(preClose ? 'PAUSE verified; suspended' : 'PAUSE verified; already closed')
+        expect(observed.mock.calls).toEqual([[preClose ? 'writer' : 'reader',[table,field,preClose ? ['site',batchId] : ['ses:m1','ses:m2']]]])
         expect(f.control.pause).toHaveBeenCalledOnce(); expect(f.flags.paused).toBe(true)
-        expect(f.w.state.journal.map(r => r.status)).toEqual([duringGhost ? 'suspended' : 'closed','committed','committed'])
+        expect(f.w.state.journal.map(r => r.status)).toEqual([preClose ? 'suspended' : 'closed','committed','committed'])
         expect(f.w.state.present.has(late)).toBe(true); expect(deleteLargePart).toHaveBeenCalledTimes(2)
-        const closes = f.w.transactions.filter(t => t.sql.some(q => q.includes("SET status = 'closed'")))
-        expect(closes).toHaveLength(duringGhost ? 0 : 1)
-        if (!duringGhost) expect(closes[0].options).toMatchObject({maxWait:1000,timeout:7000})
-        expect(f.w.probes).toEqual([])
+        const proofs = f.w.transactions.filter(t => t.sql.includes('SELECT id FROM ? WHERE ? LIMIT 1'))
+        expect(proofs).toHaveLength(1); expect(proofs[0].options).toMatchObject({maxWait:1000,timeout:7000})
+        expect(proofs[0].sql.some(q => q.includes("SET status = 'closed'"))).toBe(!preClose)
+        expect(f.w.transactions.filter(t => t.sql.some(q => q.includes("SET status = 'closed'")))).toHaveLength(preClose ? 0 : 1)
     })
     it('cannot suspend a terminal header after a lost close ACK; reports the latch, not success', async () => {
         const f = await scenario(); f.flags.loseCloseAck = true
