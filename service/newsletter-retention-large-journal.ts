@@ -17,7 +17,12 @@ export interface JournalDatabase<Tx extends JournalTx = JournalTx> {
 type TransactionOptions = { isolationLevel: 'RepeatableRead'; maxWait: number; timeout: number }
 // Acquisition plus transaction runtime. The identity/receipt checks and DML
 // share the transaction timeout; never open a second transaction to retry.
-const partBudget: TransactionOptions = { isolationLevel: 'RepeatableRead', maxWait: 1_000, timeout: 7_000 }
+export const partBudgetMs = 7_000, closeBudgetMs = 30_000
+const partBudget: TransactionOptions = { isolationLevel: 'RepeatableRead', maxWait: 1_000, timeout: partBudgetMs }
+// Closing scans every retained key in one RR view. A longer deadline also
+// means holding journal row locks and table metadata locks longer. Keep the
+// probes nonlocking, the pool and server waits short, and part DELETEs on 7s.
+const closeBudget: TransactionOptions = { ...partBudget, timeout: closeBudgetMs }
 const fullBudget: TransactionOptions = { isolationLevel: 'RepeatableRead', maxWait: 2_000, timeout: 118_000 }
 
 type Part = SealedPlan['parts'][number]
@@ -382,7 +387,9 @@ async function absenceView(reader: JournalDatabase, plan: SealedPlan, inspect: (
 /** Absence is an observation, not a reservation on future source inserts.
  * Collect Ghost after the independent primary proof; re-prove absence in the
  * close writer's own RR view before its CAS. An arrival after that view can
- * coexist with durable closure, so require independent post-ACK readback. */
+ * coexist with durable closure, so require independent post-ACK readback.
+ * The executor's dedicated writer lane sets and verifies 1s row/metadata
+ * lock waits before opening any table, independent of the Prisma timeout. */
 export async function closeLargeJournal(writer: JournalDatabase, reader: JournalDatabase, input: SealedPlan, ghost: FinalGhostSource, prior?: ExpectedProgress) {
     const plan = pin(input), sha = plan.planSha256
     const expected = prior && { stateVersion: prior.stateVersion, receipts: structuredClone(prior.receipts) }
@@ -407,7 +414,7 @@ export async function closeLargeJournal(writer: JournalDatabase, reader: Journal
             ghostFileSha256: file.sha256, ghostStateSha256: state }
     } catch (error) { throw sanitized(error, 'final observation failed') }
     const version = proxy.stateVersion
-    const writerId = await writeOnce(writer, sha, 0, partBudget, async tx => {
+    const writerId = await writeOnce(writer, sha, 0, closeBudget, async tx => {
         await verifyInstance(tx, plan)
         const row = await lockRow(tx, sha, 0)
         check(verifyHeader(row, plan) === 'open' && row.stateVersion === version, 'state changed before close')

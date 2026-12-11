@@ -42,10 +42,10 @@ async function scenario(attested = true, afterCloseCommit?: (w: Model) => void, 
         return path
     }) }
     await persistLargePlan(w, plan); w.transactions.length = 0
-    const hooks: { beforeRead?: (db: Model) => void; beforeWrite?: (db: Model) => void } = {}
+    const hooks: { beforeRead?: (db: Model) => void; beforeWrite?: (db: Model, opts: Options) => void } = {}
     const disconnect = vi.fn(async () => {})
     const writer = { $disconnect:disconnect, async $transaction<T>(fn: (tx: FakeTx) => Promise<T>, opts: Options) {
-        hooks.beforeWrite?.(w)
+        hooks.beforeWrite?.(w, opts)
         const result = await w.$transaction(tx => { ids.set(tx,'writer'); return fn(tx) }, opts)
         const sql = w.transactions.at(-1)!.sql.join(' ')
         if (flags.loseNextPartAck && sql.includes("SET status = 'committed'")) throw new Error('private ACK')
@@ -150,8 +150,17 @@ describe('single-lane large executor (offline)', () => {
             expect(sql.filter(q => q.startsWith('SET '))).toHaveLength(1)
             expect(options.isolationLevel).toBe('RepeatableRead')
             if (sql.some(q => q.includes("SET status = 'committed'"))) expect(options).toMatchObject({maxWait:1000,timeout:7000})
+            else if (sql.some(q => q.includes("SET status = 'closed'"))) {
+                expect(options).toMatchObject({maxWait:1000,timeout:30_000})
+                // The longer deadline permits a journal-only CAS, not source DML or locking source reads.
+                expect(sql.filter(q => /^(UPDATE|DELETE|INSERT|REPLACE)\b/i.test(q))).toEqual([
+                    expect.stringMatching(/^UPDATE NewsletterRetentionLargeJournal SET status = 'closed', .* AND ordinal = 0 AND /)])
+                for (const q of sql.filter(q => /FOR (UPDATE|SHARE)|LOCK IN SHARE MODE/i.test(q)))
+                    expect(q).toContain('FROM NewsletterRetentionLargeJournal WHERE planSha256 = ')
+            } else expect(options).toMatchObject({maxWait:2000,timeout:118_000}) // terminal replay
         }
-        for (const { sql } of f.r.transactions) {
+        for (const { options, sql } of f.r.transactions) {
+            expect(options).toEqual({isolationLevel:'RepeatableRead',maxWait:2000,timeout:118_000})
             expect(sql[0]).toBe('SET SESSION lock_wait_timeout = 1'); expect(sql[1]).toContain('@@session.lock_wait_timeout')
         }
     })
@@ -230,6 +239,23 @@ describe('single-lane large executor (offline)', () => {
         if (which === 'wrong reader MDL') expect(f.r.transactions.every(t => !t.sql.some(q => q.includes('NewsletterRetentionLargeJournal')))).toBe(true)
         expect(deleteLargePart).not.toHaveBeenCalled()
     })
+    it.each(['row','metadata'] as const)('refuses closure before opening a table when its %s wait is not 1s', async which => {
+        const f = await scenario()
+        f.hooks.beforeWrite = (w, opts) => {
+            // Simulate a fresh pooled close session where SET fails to take effect.
+            w.ignoreSet = opts.timeout === 30_000 && which === 'row'
+            w.ignoreMdlSet = opts.timeout === 30_000 && which === 'metadata'
+            if (w.ignoreSet) w.timeout = 50
+            if (w.ignoreMdlSet) w.mdlTimeout = 30
+        }
+        await expect(f.run(2)).rejects.toThrow('PAUSE verified; suspended')
+        const attempts = f.w.transactions.filter(tx => tx.options.timeout === 30_000)
+        expect(attempts).toHaveLength(1)
+        expect(attempts[0].sql).toEqual(['SET SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1',
+            expect.stringMatching(/^SELECT CONNECTION_ID\(\).*@@session.innodb_lock_wait_timeout.*@@session.lock_wait_timeout/)])
+        expect(f.w.state.journal.map(r => r.status)).toEqual(['suspended','committed','committed'])
+        expect(f.w.state.journal[0].finalEvidenceJson).toBeNull()
+    })
     it.each(['generation','duplicate'] as const)('fences intervening %s after the independent snapshot but before mutation', async which => {
         const f = await scenario(), collect = f.ghost.collect.getMockImplementation()!
         f.ghost.collect.mockImplementationOnce(async () => {
@@ -284,13 +310,16 @@ describe('single-lane large executor (offline)', () => {
         expect(f.w.state.journal.map(r => r.status)).toEqual([preClose ? 'suspended' : 'closed','committed','committed'])
         expect(f.w.state.present.has(late)).toBe(true); expect(deleteLargePart).toHaveBeenCalledTimes(2)
         const proofs = f.w.transactions.filter(t => t.sql.includes('SELECT id FROM ? WHERE ? LIMIT 1'))
-        expect(proofs).toHaveLength(1); expect(proofs[0].options).toMatchObject({maxWait:1000,timeout:7000})
+        expect(proofs).toHaveLength(1); expect(proofs[0].options).toEqual({isolationLevel:'RepeatableRead',maxWait:1000,timeout:30_000})
         expect(proofs[0].sql.some(q => q.includes("SET status = 'closed'"))).toBe(!preClose)
         expect(f.w.transactions.filter(t => t.sql.some(q => q.includes("SET status = 'closed'")))).toHaveLength(preClose ? 0 : 1)
     })
     it('cannot suspend a terminal header after a lost close ACK; reports the latch, not success', async () => {
         const f = await scenario(); f.flags.loseCloseAck = true
-        await expect(f.run(2)).rejects.toThrow('commit outcome unknown; PAUSE verified; already closed'); expect(deleteLargePart).toHaveBeenCalledTimes(2)
+        await expect(f.run(2)).rejects.toThrow('commit outcome unknown; PAUSE verified; already closed; primary prefix verified; operator reconciliation required; do not retry')
+        expect(f.w.transactions.filter(tx => tx.options.timeout === 30_000)).toHaveLength(1)
+        expect(f.w.state.journal.map(r => r.status)).toEqual(['closed','committed','committed'])
+        expect(f.flags.paused).toBe(true); expect(deleteLargePart).toHaveBeenCalledTimes(2)
     })
     it('requires an exact prior receipt even between independent readback and the next part', async () => {
         const f = await scenario(); await f.run(); const collect = f.ghost.collect.getMockImplementation()!

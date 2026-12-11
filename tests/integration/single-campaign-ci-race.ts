@@ -15,11 +15,61 @@ export function observeWrites(client: PrismaClient, execute: (tx: Prisma.Transac
         } })), opts) } as unknown as PrismaClient
 }
 
+// P_S renders a secondary record's indexed columns followed by its PK.
+// These synthetic keys are comma/quote-free ASCII. Compare whole fields, not
+// substrings; MySQL can print either a string or its 0x byte representation.
+export function isCampaignRecord(lockData: string | null, siteId: string, batchId: string) {
+    const fields = lockData?.split(',').map(s => s.trim())
+    return [siteId, batchId].every((key, i) => fields?.[i] === `'${key}'` || fields?.[i] === key ||
+        fields?.[i]?.toLowerCase() === '0x' + Buffer.from(key).toString('hex'))
+}
+
+export const observationMs = 20_000
+const holderMs = 45_000
+
+// First actor pauses inside its transaction; the second announces its actual
+// header INSERT *after* all preflight, weight staging and reverse-gap locking.
+// Only then start the observation clock. Never commit/release on a missed edge.
+export function raceBarrier(smallTimeoutMs: number) {
+    const holding = Promise.withResolvers<void>(), inserting = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const hold = async () => {
+        const timer = setTimeout(() => release.reject(new Error('fixture holder barrier expired')), holderMs)
+        holding.resolve()
+        try { await release.promise } finally { clearTimeout(timer) }
+    }
+    async function interleave<A, B>(first: () => Promise<A>, second: () => Promise<B>, smallFirst: boolean, observe: () => Promise<void>) {
+        const started = performance.now(), holder = first()
+        const early = (actor: string) => () => assert.fail(`${actor} completed before its campaign-key wait`)
+        const holderEnded = holder.then(early('holder'))
+        await Promise.race([holding.promise, holderEnded])
+        const secondStarted = performance.now(), contender = second()
+        const results = Promise.allSettled([holder, contender] as const)
+        try {
+            await Promise.race([inserting.promise, holderEnded, contender.then(early('contender'))])
+            // Both actors still use the real transaction options: 118s seal,
+            // 30s small apply. Reserve the full observation window even when
+            // setup was slow. A 5s acquisition timeout is not a tx lifetime.
+            const until = performance.now() + observationMs + 1_000 // final bounded P_S query
+            assert(until < started + holderMs && until < (smallFirst ? started : secondStarted) + smallTimeoutMs,
+                'fixture setup left insufficient live transaction time for observation')
+            await observe()
+            release.resolve()
+        } catch (error) {
+            release.reject(error) // abort the held callback, never issue the next statement
+            throw error
+        } finally { await results }
+        return results
+    }
+    return { hold, inserting, interleave }
+}
+
 // Connection settings alone do not prove which charset the server negotiated.
 export async function assertRaceSession(db: Pick<JournalTx, '$queryRaw'>) {
-    const [row] = await db.$queryRaw<{ version: string; serverCollation: string; dbCollation: string; collation: string; charset: string; id: bigint }[]>`
+    const [row] = await db.$queryRaw<{ version: string; serverCollation: string; dbCollation: string; collation: string; charset: string; id: bigint; rowWait: bigint; mdlWait: bigint }[]>`
         SELECT VERSION() AS version, @@collation_server AS serverCollation, @@collation_database AS dbCollation, @@session.collation_connection AS collation,
-            @@session.character_set_connection AS charset, PS_CURRENT_THREAD_ID() AS id`
+            @@session.character_set_connection AS charset, PS_CURRENT_THREAD_ID() AS id,
+            @@session.innodb_lock_wait_timeout AS rowWait, @@session.lock_wait_timeout AS mdlWait`
+    assert(Number(row.rowWait) >= 45 && Number(row.mdlWait) >= 45, 'server lock deadlines must outlast the 20s observer')
     assert.equal(row.version, '8.4.7')
     assert.equal(row.serverCollation, 'utf8mb4_0900_ai_ci'); assert.equal(row.dbCollation, 'utf8mb4_0900_ai_ci')
     assert.equal(row.collation, process.env.RETENTION_CI_COLLATION)

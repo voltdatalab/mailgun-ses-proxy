@@ -11,7 +11,7 @@ jobs:
   retention-mysql84:
     name: Retention / MySQL 8.4.7
     runs-on: ubuntu-24.04
-    timeout-minutes: 120 # three serial 60k executions with measured checkpoints
+    timeout-minutes: 180 # two independent 60k campaigns per collation, three serial collations
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -62,24 +62,34 @@ jobs:
               --tmpfs /var/lib/mysql:rw,nosuid,nodev,size=1m -w /fixture \
               --entrypoint /usr/local/bin/bun "$IMAGE_ID" --no-env-file \
               tests/integration/retention-large-journal-mysql84.integration.ts --disposable-mysql84 "$collation" | tee "$report"; then failed=1; fi
-            # Require independently measured storage and all writer/runner timings for this collation.
-            if [[ $(grep -Fxc "EXECUTOR_SCALE_STORED $collation parents=13 notifications=49187 minBytes=5120 maxBytes=5120 totalBytes=251837440" "$report") != 1 ||
-                  $(grep -Fxc "EXECUTOR_SCALE_GATE_PASS $collation children=60000 writerLimitMs=5000" "$report") != 1 ]]; then failed=1; fi
+            # Exactly one storage/gate marker for EACH shape, and both complete timing distributions.
+            for shape in '13 49187 251837440' '1 49999 255994880'; do
+              read -r parents notifications bytes <<< "$shape"
+              if [[ $(grep -Fxc "EXECUTOR_SCALE_STORED $collation parents=$parents notifications=$notifications minBytes=5120 maxBytes=5120 totalBytes=$bytes" "$report") != 1 ||
+                    $(grep -Fxc "EXECUTOR_SCALE_GATE_PASS $collation parents=$parents children=60000 writerLimitMs=5000 closeLimitMs=20000" "$report") != 1 ]]; then failed=1; fi
+            done
+            if [[ $(grep -Fxc "EXECUTOR_SCALE_CONCAT_BOUND $collation tokens=60001 tokenBytes=32 bytes=1920032 statementCap=2000000" "$report") != 1 ]]; then failed=1; fi
             if ! jq -Rne --arg prefix "EXECUTOR_SCALE_TIMING $collation " '
-              def distribution($n): .n == $n and $n > 0 and (.firstMs > 0 and .firstMs <= .worstMs)
-                and (.p95Ms > 0 and .p95Ms <= .worstMs);
+              def distribution($n): .n == $n and $n > 0 and ([.firstMs,.p95Ms,.worstMs] | all(type == "number" and . > 0))
+                and .firstMs <= .worstMs and .p95Ms <= .worstMs;
               [inputs | select(startswith($prefix)) | ltrimstr($prefix) | fromjson] |
-              length == 1 and (.[0] | .receipts as $n | $n == 158 and .children == 60000 and .parents == 13 and .largest == 36000
-                and (.partWriterServer | distribution($n)) and (.partWriterClient | distribution($n)) and (.partEndToEnd | distribution($n))
-                and (.allWriteServer | distribution($n+1) and .worstMs <= 5000) and (.allWriteClient | distribution($n+1) and .worstMs <= 5000)
-                and .postPartFullCheckpointEndToEnd.n > 0 and .postPartLocalReadbackEndToEnd.n > 0
+              (map(.parents) | sort) == [1,13] and all(.[]; .receipts as $n | .children == 60000
+                and (if .parents == 13 then $n == 158 and .largest == 36000 and .maxConcatTokens == 29999
+                     else $n == 122 and .largest == 60000 and .maxConcatTokens == 49999 end)
+                and .maxConcatBytes == .maxConcatTokens * 32
+                and (.partWriterServer | distribution($n) and .worstMs <= 5000) and (.partWriterClient | distribution($n) and .worstMs <= 5000)
+                and (.closeWriterServer | distribution(1) and .worstMs <= 20000) and (.closeWriterClient | distribution(1) and .worstMs <= 20000)
+                and (.partEndToEnd | distribution($n)) and (.allWriteServer | distribution($n+1)) and (.allWriteClient | distribution($n+1))
+                and (.postPartFullCheckpointEndToEnd | distribution(.n)) and (.postPartLocalReadbackEndToEnd | distribution(.n))
                 and (.postPartFullCheckpointEndToEnd.n + .postPartLocalReadbackEndToEnd.n == $n)
-                and .closeWriterServerMs > 0 and .closeWriterClientMs > 0 and .terminalPartEndToEndMs > 0 and .replayEndToEndMs > 0)
+                and .closeWriterServerMs == .closeWriterServer.worstMs and .closeWriterClientMs == .closeWriterClient.worstMs
+                and .terminalPartEndToEndMs > 0 and .replayEndToEndMs > 0 and .elapsedToCloseMs >= .terminalPartEndToEndMs
+                and .elapsedIncludingReplayMs >= .elapsedToCloseMs)
             ' "$report" >/dev/null; then failed=1; fi
             # Missing import, accidentally skipped hook, duplicate suite invocation: fail.
             cases=$(grep -Fc 'PASS executor case: ' "$report" || :)
-            if [[ $cases -ne 28 || $(grep -Fxc "EXECUTOR_SUITE_PASS $collation $cases/$cases" "$report") != 1 ]]; then failed=1; fi
-            for name in event-type old-event-time message-recipient error-recipient metadata-timeout current-membership parent-boundary eight-part-checkpoint message-deadlock concurrent-ingest pre-close-arrival skew-close-resume; do
+            if [[ $cases -ne 31 || $(grep -Fxc "EXECUTOR_SUITE_PASS $collation $cases/$cases" "$report") != 1 ]]; then failed=1; fi
+            for name in event-type old-event-time message-recipient error-recipient metadata-timeout current-membership parent-boundary eight-part-checkpoint resumed-eight-part-checkpoint message-deadlock concurrent-ingest pre-close-arrival pre-commit-close-arrival skew-close-resume sole-close-resume; do
               if [[ $(grep -Fxc "PASS executor case: $name ($collation)" "$report") != 1 ]]; then failed=1; fi
             done
           done
@@ -167,14 +177,21 @@ jobs:
           set -euo pipefail
           suite=tests/integration/retention-single-campaign-db.integration.ts
           report=$(mktemp "$RUNNER_TEMP/single-campaign.XXXXXXXX")
-          trap 'rm -f -- "$report"' EXIT
+          log=$(mktemp "$RUNNER_TEMP/single-campaign-log.XXXXXXXX")
+          trap 'rm -f -- "$report" "$log"' EXIT
           node node_modules/vitest/vitest.mjs run --config vitest.single-campaign-db.config.ts "$suite" \
-            --reporter=default --reporter=json --outputFile.json="$report"
-          # Require every named case exactly once, including all three orderings.
+            --disableConsoleIntercept --no-color --retry=0 \
+            --reporter=default --reporter=json --outputFile.json="$report" | tee "$log"
+          # A mark is emitted only after the actual part 1213, rollback and independent readback.
+          test "$(grep -c '^RESTRICTED_LARGE_PART_PASS ' "$log")" = 3
+          for iteration in 1 2 3; do
+            test "$(grep -Fxc "RESTRICTED_LARGE_PART_PASS $RETENTION_CI_COLLATION iteration=$iteration errno=1213" "$log")" = 1
+          done
+          # Require every named case exactly once, including all three independent forced victims.
           jq -es --arg suite "$GITHUB_WORKSPACE/$suite" '
             length == 1 and (.[0] | .success == true and (.testResults | length == 1) and
               (.testResults[0] | .name == $suite and .status == "passed" and
-                (.assertionResults | length == 15 and all(.[]; .status == "passed") and
+                (.assertionResults | length == 17 and all(.[]; .status == "passed") and
                   (map(.title) | sort) == ([
                     "preflight preserves all rows; apply commits and verifies only the selected campaign",
                     "campaign-key race: runSingleCampaign commits",
@@ -183,7 +200,9 @@ jobs:
                     "simulate skips a committed open reservation without writing",
                     "simulate skips a committed small_done reservation without writing",
                     "forced deadlock on the small header",
-                    "forced deadlock on the large part",
+                    "forced deadlock on the large part: iteration 1",
+                    "forced deadlock on the large part: iteration 2",
+                    "forced deadlock on the large part: iteration 3",
                     "SystemMails source collision refuses both preflight and apply",
                     "NewsletterNotificationOrphan source collision refuses both preflight and apply",
                     "file preflight checks actual proxy parity; a file cannot certify Ghost after commit",

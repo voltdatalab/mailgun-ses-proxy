@@ -3,14 +3,14 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Prisma, type PrismaClient } from '../../lib/generated/index.js'
 import { executeLargePlan, partReadbackComplete } from '../../service/newsletter-retention-large-executor.js'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
-import { persistLargePlan, readLargeJournal } from '../../service/newsletter-retention-large-journal.js'
+import { closeBudgetMs, partBudgetMs, persistLargePlan, readLargeJournal } from '../../service/newsletter-retention-large-journal.js'
 import { MAX_LARGE_CHILDREN, sealAttestedPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
 import { loadLargeCampaignPlan } from '../../service/newsletter-retention-large-snapshot.js'
 import { assertFixture, type Fixture, type Target } from './large-mysql84-fixture.js'
@@ -29,18 +29,20 @@ async function insert<T>(rows: T[], write: (data: T[]) => PromiseLike<{ count: n
         const data = rows.slice(i, i + 500); assert.equal((await write(data)).count, data.length)
     }
 }
-export function executorSeedRows(batchId: string, full: boolean, longPrefix = false) {
+// true retains the original skew benchmark (also used by the DB-free oracle).
+type ScaleSeed = boolean | 'sole'
+export function executorSeedRows(batchId: string, full: ScaleSeed, longPrefix = false) {
     const B: LargePlanRows['B'][number][] = [], M: LargePlanRows['M'][number][] = [], E: typeof M = []
     const N: (LargePlanRows['N'][number] & { type: string })[] = []
     const siteId = 'executor-site', address = (id: string) => id + '@example.invalid'
     const recipients: { digest: string; deliveredAt: string | null; failedAt: string | null; openedAt: string | null }[] = []
-    const groups = full ? 13 : 2
+    const groups = full === 'sole' ? 1 : full ? 13 : 2
     for (let p = 0; p < groups; p++) {
         const id = `${batchId}-p${String(p).padStart(2, '0')}`
-        // One 36k-child parent and twelve independent 2k-child parents. Each
-        // has messages, an error and repeated notifications linked to its own sends.
-        const sends = full ? (p === 0 ? 6000 : 400) : 2
-        const events = full ? (p === 0 ? 29999 : 1599) : longPrefix && p === 0 ? 4001 : 3
+        // Both full shapes contain messages, an error per parent and repeated
+        // notifications linked to actual sends. Only the sole shape has all 60k under one FK.
+        const sends = full === 'sole' ? 10000 : full ? (p === 0 ? 6000 : 400) : 2
+        const events = full === 'sole' ? 49999 : full ? (p === 0 ? 29999 : 1599) : longPrefix && p === 0 ? 4001 : 3
         B.push({ id, siteId, batchId, created })
         const base = M.length
         for (let i = 0; i < sends; i++) {
@@ -72,7 +74,7 @@ export function scaleEvent(n: { messageId: string; notificationId: string; type:
     envelope.mail.headers[1].value = n.notificationId.repeat(Math.ceil(pad / n.notificationId.length)).slice(0,pad)
     return JSON.stringify(envelope)
 }
-async function seed(f: Input, ghostDb: PrismaClient, name: string, full = false, longPrefix = false) {
+async function seed(f: Input, ghostDb: PrismaClient, name: string, full: ScaleSeed = false, longPrefix = false) {
     const batchId = `exec-${name}`, { B, M, E, N, recipients, siteId, address } = executorSeedRows(batchId, full, longPrefix)
     const { db: writer, observer: reader } = f
     await insert(B, data => writer.newsletterBatch.createMany({ data: data.map(r => ({ ...r, fromEmail, contents })) }))
@@ -92,7 +94,7 @@ async function seed(f: Input, ghostDb: PrismaClient, name: string, full = false,
             GROUP BY b.id ORDER BY b.id`
         assert.equal(stored.length,B.length)
         for (const [i,row] of stored.entries()) {
-            const num = i === 0 ? 29999 : 1599
+            const num: number = full === 'sole' ? 49999 : i === 0 ? 29999 : 1599
             assert.deepEqual([row.parentId,Number(row.num),Number(row.lo),Number(row.hi),Number(row.bytes)],
                 [B[i].id,num,eventBytes,eventBytes,num*eventBytes])
         }
@@ -154,27 +156,34 @@ async function suspended(s: Seed, receipts: Awaited<ReturnType<Seed['read']>>['r
 
 // Forward real SQL, parameters, counts, errors and transaction options unchanged.
 // The fixture can interleave independent commits before BEGIN or during real SQL.
-type Hook = (tx: Tx, sql: string, issue: () => Promise<unknown>, partBudget: boolean) => Promise<unknown>
-function observe(db: PrismaClient, hook: Hook, beforeBegin?: () => Promise<void>): PrismaClient {
+type TxOptions = Parameters<PrismaClient['$transaction']>[1]
+type ObservedBudget = 'part' | 'close' | 'other'
+function observedBudget(opts: TxOptions): ObservedBudget {
+    if (opts?.isolationLevel !== 'RepeatableRead' || opts.maxWait !== 1_000) return 'other'
+    if (opts.timeout === partBudgetMs) return 'part'
+    return opts.timeout === closeBudgetMs ? 'close' : 'other'
+}
+type Hook = (tx: Tx, sql: string, issue: () => Promise<unknown>, budget: ObservedBudget) => Promise<unknown>
+function observe(db: PrismaClient, hook: Hook, beforeBegin?: (budget: ObservedBudget) => Promise<void>): PrismaClient {
     return new Proxy(db, { get(root, key) {
         if (key !== '$transaction') {
             const method = Reflect.get(root, key); return typeof method === 'function' ? method.bind(root) : method
         }
-        const transaction = (work: (tx: Tx) => Promise<unknown>, opts: Parameters<PrismaClient['$transaction']>[1]) => root.$transaction(tx => work(new Proxy(tx, {
+        const transaction = (work: (tx: Tx) => Promise<unknown>, opts: TxOptions) => root.$transaction(tx => work(new Proxy(tx, {
             get(target, prop) {
                 const method = Reflect.get(target, prop)
                 if (!['$executeRaw','$queryRaw','$executeRawUnsafe','$queryRawUnsafe'].includes(String(prop))) return method
                 return (...args: unknown[]) => {
                     const arg = args[0] as string | string[] | { sql: string }
                     const sql = (typeof arg === 'string' ? arg : Array.isArray(arg) ? Prisma.sql(arg, ...args.slice(1) as never[]).sql : arg.sql).replace(/`/g, '').replace(/\s+/g,' ').trim()
-                    const partBudget = opts?.isolationLevel === 'RepeatableRead' && Number(opts?.timeout) > 0 && Number(opts?.maxWait) >= 0
-                        && Number(opts?.timeout) <= 7000 && Number(opts?.timeout) + Number(opts?.maxWait) <= 8000
-                    if (deletes.test(sql)) assert(partBudget, 'application DELETE outside bounded RR part transaction')
-                    return hook(tx, sql, () => Reflect.apply(method, tx, args),partBudget)
+                    const budget = observedBudget(opts)
+                    if (deletes.test(sql)) assert.equal(budget, 'part', 'application DELETE outside bounded RR part transaction')
+                    if (sql.includes("SET status = 'closed'")) assert.equal(budget, 'close', 'close CAS outside bounded RR close transaction')
+                    return hook(tx, sql, () => Reflect.apply(method, tx, args), budget)
                 }
             }
         })), opts)
-        return beforeBegin ? async (...args: Parameters<typeof transaction>) => { await beforeBegin(); return transaction(...args) } : transaction
+        return beforeBegin ? async (...args: Parameters<typeof transaction>) => { await beforeBegin(observedBudget(args[1])); return transaction(...args) } : transaction
     } })
 }
 const deletes = /^DELETE\s+(?:\w+\s+)?FROM\s+Newsletter(Batch|Messages|Errors|Notifications)\b/i
@@ -430,12 +439,12 @@ async function metadataContention(f: Input, ghostDb: PrismaClient, holder: Prism
                 } while (performance.now() < until)
                 assert.fail('expected SystemMails MDL queue not observed')
             }
-            const watched = observe(f.db, async (tx, sql, issue, partBudget) => {
+            const watched = observe(f.db, async (tx, sql, issue, budget) => {
                 if (deletes.test(sql) || sql.includes("SET status = 'committed'")) deletesOrReceipts++
-                if (partBudget && sql.includes('FROM NewsletterRetentionLargeJournal') && sql.endsWith('FOR UPDATE')) {
+                if (budget === 'part' && sql.includes('FROM NewsletterRetentionLargeJournal') && sql.endsWith('FOR UPDATE')) {
                     const rows = await issue() as { ordinal: number }[]; locked.push(...rows.map(r => r.ordinal)); return rows
                 }
-                if (!partBudget || !sql.includes('SystemMails') || !sql.endsWith('LIMIT 0')) return issue()
+                if (budget !== 'part' || !sql.includes('SystemMails') || !sql.endsWith('LIMIT 0')) return issue()
                 assert.deepEqual(locked,[0,1]); assert.equal(waits++,0)
                 const waiter = await thread(tx); assert.equal(new Set([waiter,holding,altering]).size,3)
                 const [limits] = await tx.$queryRaw<{ mdl: bigint; rowSec: bigint }[]>`SELECT @@SESSION.lock_wait_timeout AS mdl, @@SESSION.innodb_lock_wait_timeout AS rowSec`
@@ -528,18 +537,28 @@ async function arrival(f: Input, ghostDb: PrismaClient, ingest: PrismaClient) {
 // Inject after the clean global proof + Ghost collection, but BEFORE any
 // statement on the first part writer. Compare the complete independently read
 // source with the sealed prefix; a rejected call alone proves no bound.
-const prefixCases = ['current-membership','parent-boundary','eight-part-checkpoint'] as const
+const prefixCases = ['current-membership','parent-boundary','eight-part-checkpoint','resumed-eight-part-checkpoint'] as const
 async function preWriterArrival(f: Input, ghostDb: PrismaClient, name: typeof prefixCases[number]) {
-    const current = name === 'current-membership', long = name === 'eight-part-checkpoint'
-    const s = await seed(f,ghostDb,name,false,long), prefix = current ? 0 : long ? 8 : 4
+    const current = name === 'current-membership', resumed = name === 'resumed-eight-part-checkpoint'
+    const long = resumed || name === 'eight-part-checkpoint', k = resumed ? 1 : 0
+    const s = await seed(f,ghostDb,name,false,long), prefix = k + (current ? 0 : long ? 8 : 4)
     const old = await source(f.observer,s), original = current ? s.N[0] : s.N.at(-1)!
+    if (resumed) {
+        assert.deepEqual(await s.run(k),{ state:'partial', committedThisRun:k, committedParts:k })
+        // k+8 is neither the end of the parent nor the end of the requested window.
+        assert.equal(JSON.parse(s.plan.parts[prefix].bodyJson).parentId,s.B[0].id)
+    }
+    const prior = await s.read(), ghostFiles = s.files.length
+    assert.equal(prior.receipts.length,k); assert.equal(prior.nextOrdinal,k+1)
     const id = s.batchId + '-new-event', incoming = { ...original, id, notificationId:id+'-sns', rawEvent }
     let injections = 0, observedCount = 0
     const affected: number[] = []
-    const watched = observe(f.db, async (_tx,sql,issue,partBudget) => {
-        if (!injections && partBudget) {
+    const remoteViews: [number, boolean][] = []
+    const watched = observe(f.db, async (_tx,sql,issue,budget) => {
+        if (!injections && budget === 'part') {
             assert.match(sql,/^SET SESSION innodb_lock_wait_timeout/)
-            assert.equal(s.files.length,2) // seed snapshot and fresh runner Ghost
+            assert.equal(s.files.length,ghostFiles+1) // fresh Ghost after this invocation's global view
+            if (resumed) assert.deepEqual(remoteViews,[[0,false]])
             injections++; assert.deepEqual(await f.observer.newsletterNotifications.create({data:incoming}),incoming)
         }
         const result = await issue()
@@ -549,11 +568,31 @@ async function preWriterArrival(f: Input, ghostDb: PrismaClient, name: typeof pr
         if (deletes.test(sql)) affected.push(Number(result))
         return result
     })
-    await assert.rejects(s.run(s.plan.parts.length,watched), /PAUSE verified; suspended;/)
+    if (resumed) {
+        const reader = f.makeClient()
+        try {
+            const tid = await thread(reader), hex = (key: string) => Buffer.from(key).toString('hex').toUpperCase()
+            const observed = observe(reader,async (_tx,sql,issue) => {
+                const rows = await issue()
+                if (sql.includes('STRAIGHT_JOIN NewsletterNotifications AS t') && Array.isArray(rows)) {
+                    const ids = rows.map(r => r.idHex)
+                    if (ids.includes(hex(original.id))) remoteViews.push([affected.length,ids.includes(hex(id))])
+                }
+                return rows
+            })
+            await assert.rejects(s.run(s.plan.parts.length,watched,observed), /PAUSE verified; suspended;/)
+            assert.deepEqual(remoteViews,[[0,false],[8,true]])
+            // This rollback is the failed checkpoint reader, NOT any of the eight committed parts.
+            assert.deepEqual(await f.observer.$queryRaw`SELECT STATE AS state FROM performance_schema.events_transactions_history_long
+                WHERE THREAD_ID=${tid} AND AUTOCOMMIT='NO' AND STATE='ROLLED BACK'`,[{state:'ROLLED BACK'}])
+        } finally { await reader.$disconnect() }
+    } else await assert.rejects(s.run(s.plan.parts.length,watched), /PAUSE verified; suspended;/)
     assert.equal(injections,1)
     if (current) assert.equal(observedCount,4)
     const approved = s.plan.parts.slice(0,prefix), stored = await s.read()
-    assert.deepEqual(affected,approved.map(p => p.rowCount))
+    assert.deepEqual(affected,approved.slice(k).map(p => p.rowCount))
+    assert.deepEqual(stored.receipts.slice(0,k),prior.receipts)
+    assert.equal(stored.stateVersion,prior.stateVersion+1)
     assert.deepEqual(stored.receipts.map(r => [r.ordinal,r.partSha256,r.affectedRows]),approved.map(p => [p.ordinal,p.partSha256,p.rowCount]))
     await suspended(s,stored.receipts)
     const after = await source(f.observer,s)
@@ -583,7 +622,7 @@ async function beforeCloseArrival(f: Input, ghostDb: PrismaClient) {
         if (sql.startsWith('SELECT id FROM SystemMails WHERE messageId IN')) { assert.deepEqual(rows,[]); cleanReads++ }
         return rows
     })
-    const writer = observe(f.db,async (_tx,sql,issue,partBudget) => {
+    const writer = observe(f.db,async (_tx,sql,issue,budget) => {
         if (sql.includes("SET status = 'closed'")) closeUpdates++
         if (injections && sql.includes('SET status = ?')) {
             const open = await s.read(); assert.equal(open.state,'open'); assert.equal(open.finalEvidence,null)
@@ -591,11 +630,12 @@ async function beforeCloseArrival(f: Input, ghostDb: PrismaClient) {
         }
         const rows = await issue()
         if (sql.startsWith('SELECT id FROM NewsletterNotificationOrphan WHERE messageId IN')) {
-            assert(partBudget); assert.deepEqual(rows,[{id}]); observed++
+            assert.equal(budget,'close'); assert.deepEqual(rows,[{id}]); observed++
         }
         return rows
-    },async () => {
+    },async budget => {
         if (!cleanReads || injections) return
+        assert.equal(budget,'close')
         assert.equal(s.files.length,3) // seed, entry, then final Ghost after independent absence
         const open = await s.read(); assert.equal(open.state,'open'); assert.equal(open.finalEvidence,null)
         prefix = open.receipts; assert.deepEqual(prefix.map(r => [r.ordinal,r.partSha256,r.affectedRows]),
@@ -608,6 +648,60 @@ async function beforeCloseArrival(f: Input, ghostDb: PrismaClient) {
     await suspended(s,prefix)
     const left = await source(f.observer,s); assert.deepEqual([left.B,left.M,left.E,left.N],[[],[],[],[]])
     assert(arrival); assert.deepEqual(left.O,[arrival])
+}
+
+async function preCommitCloseArrival(f: Input, ghostDb: PrismaClient) {
+    const s = await seed(f,ghostDb,'pre-commit-close'), rawReader = f.makeClient()
+    const id = s.batchId+'-orphan', messageId = s.M[0].messageId
+    const probe = 'SELECT id FROM NewsletterNotificationOrphan WHERE messageId IN'
+    const readerViews: unknown[] = []
+    let proxyReadAtUtc: string | undefined, clean: Tx | undefined, closeUpdates = 0
+    let open: Awaited<ReturnType<Seed['read']>> | undefined, arrival: Awaited<ReturnType<typeof f.observer.newsletterNotificationOrphan.create>> | undefined
+    const reader = observe(rawReader,async (_tx,sql,issue) => {
+        const rows = await issue()
+        if (sql.startsWith(probe)) readerViews.push(rows)
+        if (sql.startsWith('SELECT CONNECTION_ID() AS sessionId, UTC_TIMESTAMP(3) AS nowUtc'))
+            proxyReadAtUtc = (rows as { nowUtc:Date }[])[0].nowUtc.toISOString()
+        return rows
+    })
+    const writer = observe(f.db,async (tx,sql,issue,budget) => {
+        const rows = await issue()
+        if (sql.startsWith(probe)) { assert.equal(budget,'close'); assert.deepEqual(rows,[]); clean = tx }
+        if (sql.includes("SET status = 'closed'")) {
+            assert.equal(tx,clean); assert.equal(rows,1); assert.equal(++closeUpdates,1)
+            // The UPDATE has succeeded in this transaction, but Prisma cannot COMMIT
+            // until this callback returns. Ingest commits first; its view is still open.
+            arrival = await f.observer.newsletterNotificationOrphan.create({ data:{ id,messageId,notificationId:id+'-sns',
+                timestamp:new Date(),rawEvent,type:'opened',reason:'fixture' } })
+            open = await s.read(); assert.equal(open.state,'open'); assert.equal(open.finalEvidence,null)
+        }
+        return rows
+    })
+    const stopped = { name:'Error', message:'large executor stopped: PAUSE verified; already closed; operator reconciliation required; do not retry' }
+    try { await assert.rejects(s.run(s.plan.parts.length,writer,reader),stopped) }
+    finally { await rawReader.$disconnect() }
+    assert.equal(closeUpdates,1); assert.deepEqual(readerViews,[[],[{id}]]); assert(open && arrival && proxyReadAtUtc)
+    const closed = await s.read(), receipts = closed.receipts
+    assert.equal(closed.state,'closed'); assert.equal(closed.stateVersion,open.stateVersion+1); assert.equal(closed.nextOrdinal,null)
+    assert.deepEqual(receipts,open.receipts); assert.deepEqual(receipts.map(r => [r.ordinal,r.partSha256,r.affectedRows]),
+        s.plan.parts.map(p => [p.ordinal,p.partSha256,p.rowCount]))
+    assert.equal(s.files.length,3); const bytes = await readFile(s.files[2]), file = JSON.parse(bytes.toString())
+    assert.deepEqual(closed.finalEvidence,{ receiptSha256:sha(JSON.stringify(receipts)), proxyReadAtUtc, ghostReadAtUtc:file.readAtUtc,
+        ghostFileSha256:sha(bytes), ghostStateSha256:ghostStateSha256(s.ghost.pins,file) })
+    const left = { B:[], M:[], E:[], N:[], O:[arrival] }
+    assert.deepEqual(await source(f.observer,s),left); assert.equal(await s.control.isPaused(),true)
+    let writerBegins = 0, nonReadStatements = 0
+    const fresh = observe(f.makeClient(),(_tx,_sql,issue) => issue(),async () => { writerBegins++ })
+    const replayReader = f.makeClient()
+    try {
+        const reads = observe(replayReader,async (_tx,sql,issue) => {
+            if (!/^(SELECT |SET SESSION )/.test(sql)) nonReadStatements++
+            return issue()
+        })
+        await assert.rejects(s.run(1,fresh,reads),stopped)
+    } finally { await replayReader.$disconnect() }
+    assert.deepEqual([writerBegins,nonReadStatements],[0,0]); assert.equal(s.files.length,3); assert.equal(await s.control.isPaused(),true)
+    assert.deepEqual(await s.read(),closed); assert.deepEqual(await source(f.observer,s),left)
 }
 
 async function finalGhost(f: Input, ghostDb: PrismaClient) {
@@ -649,17 +743,43 @@ function timedTransactions(db: PrismaClient, completed: number[]): PrismaClient 
         const value = Reflect.get(root,key); return typeof value === 'function' ? value.bind(root) : value
     } })
 }
-async function fullCampaign(f: Input, ghostDb: PrismaClient) {
-    const s = await seed(f, ghostDb, 'scale', true), { plan, expected } = s
+// Exercise the admission ceiling plus the one excess row in parentMembership's
+// LIMIT. Use the actual 60,001 distinct fixture keys (no extra campaign rows),
+// the same statement-local cap and the same binary leaf width and ordering.
+async function verifyConcatBound(db: PrismaClient, s: Seed, collation: string) {
+    const parent = s.B[0].id
+    const [row] = await db.$queryRaw<{ tokens:bigint; bytes:bigint; cap:bigint }[]>`
+        SELECT /*+ SET_VAR(group_concat_max_len=2000000) */ COUNT(*) AS tokens, @@session.group_concat_max_len AS cap,
+            OCTET_LENGTH(GROUP_CONCAT(UNHEX(SHA2(CONCAT(HEX(k.id), ':', HEX(k.ownerKey)),256))
+                ORDER BY BINARY k.id DESC SEPARATOR '')) AS bytes
+        FROM (SELECT id, batchId AS ownerKey FROM NewsletterBatch WHERE id=${parent}
+            UNION ALL SELECT id, newsletterBatchId FROM NewsletterMessages WHERE newsletterBatchId=${parent}
+            UNION ALL SELECT id, newsletterBatchId FROM NewsletterErrors WHERE newsletterBatchId=${parent}
+            UNION ALL SELECT n.id, n.messageId FROM NewsletterMessages m JOIN NewsletterNotifications n ON n.messageId=m.messageId
+                WHERE m.newsletterBatchId=${parent}) AS k`
+    const tokens = MAX_LARGE_CHILDREN + 1, bytes = tokens * 32
+    assert.deepEqual([Number(row.tokens),Number(row.bytes),Number(row.cap)],[tokens,bytes,2_000_000]); assert(bytes <= Number(row.cap))
+    console.log(`EXECUTOR_SCALE_CONCAT_BOUND ${collation} tokens=${tokens} tokenBytes=32 bytes=${bytes} statementCap=${row.cap}`)
+}
+async function fullCampaign(f: Input, ghostDb: PrismaClient, sole: boolean) {
+    const s = await seed(f, ghostDb, sole ? 'sole' : 'scale', sole ? 'sole' : true), { plan, expected } = s
     const children = expected.M + expected.E + expected.N
-    assert.equal(children,60_000); assert.equal(children,MAX_LARGE_CHILDREN); assert.equal(expected.B,13)
-    const largest = Math.max(...JSON.parse(plan.headerJson).parents.map((p: {counts: typeof expected}) => p.counts.M+p.counts.E+p.counts.N))
-    assert(largest > children / 2, 'one parent must dominate the selection')
+    assert.equal(children,60_000); assert.equal(children,MAX_LARGE_CHILDREN); assert.equal(expected.B,sole ? 1 : 13)
+    const counts = (JSON.parse(plan.headerJson).parents as {counts: typeof expected}[]).map(p => p.counts)
+    const largest = Math.max(...counts.map(c => c.M+c.E+c.N))
+    assert.equal(largest,sole ? children : 36_000)
+    const fresh = await s.read(); assert.equal(fresh.state,'open'); assert.equal(fresh.nextOrdinal,1)
+    assert.deepEqual(fresh.receipts,[]); assert.equal(fresh.finalEvidence,null)
     const dml: number[] = []
-    let closeReceipts = 0
-    const hook: Hook = async (_tx, sql, issue, partBudget) => {
+    let closeReceipts = 0, maxConcatTokens = 0
+    const hook: Hook = async (_tx, sql, issue, budget) => {
         const result = await issue()
-        if (sql.includes("SET status = 'closed'")) { assert(partBudget); assert.equal(result,1); closeReceipts++ }
+        if (sql.includes(' AS keysSha')) {
+            // Tie the separate upper-bound probe to the hint actually used by the writer.
+            assert(sql.includes('SET_VAR(group_concat_max_len=2000000)')); assert.equal(budget,'part')
+            const [{ n }] = result as { n:bigint }[]; maxConcatTokens = Math.max(maxConcatTokens,Number(n))
+        }
+        if (sql.includes("SET status = 'closed'")) { assert.equal(budget,'close'); assert.equal(result,1); closeReceipts++ }
         if (deletes.test(sql)) { assert.equal(result,plan.parts[dml.length].rowCount); dml.push(Number(result)) }
         return result
     }
@@ -668,16 +788,21 @@ async function fullCampaign(f: Input, ghostDb: PrismaClient) {
     const executionSessions = new Set<string>()
     const partClient: number[] = [], partServer: number[] = [], partRunner: number[] = []
     const close: number[] = [], replay: number[] = [], checkpointWall: number[] = [], localWall: number[] = []
+    const checkRestricted = async (db: PrismaClient) => {
+        await assertFixture({ ...f, user:f.restricted.user }, { db, database:f.database })
+        const [lane] = await db.$queryRaw<{ id: bigint; c: string }[]>`SELECT CONNECTION_ID() AS id, @@collation_connection AS c`
+        assert.equal(lane.c,f.collation); assert(!executionSessions.has(String(lane.id))); executionSessions.add(String(lane.id))
+        const grants = await db.$queryRaw<Record<string,string>[]>`SHOW GRANTS`
+        assertExactCiGrants(grants.map(row => Object.values(row)[0]), `${f.restricted.user}@localhost`, f.database)
+    }
+    if (sole) {
+        const probe = f.restricted.client()
+        try { await checkRestricted(probe); await verifyConcatBound(probe,s,f.collation) } finally { await probe.$disconnect() }
+    }
     const restrictedRun = async (window: number) => {
         const writer = f.restricted.client(), reader = f.restricted.client()
         try {
-            for (const db of [writer,reader]) {
-                await assertFixture({ ...f, user:f.restricted.user }, { db, database:f.database })
-                const [lane] = await db.$queryRaw<{ id: bigint; c: string }[]>`SELECT CONNECTION_ID() AS id, @@collation_connection AS c`
-                assert.equal(lane.c,f.collation); assert(!executionSessions.has(String(lane.id))); executionSessions.add(String(lane.id))
-                const grants = await db.$queryRaw<Record<string,string>[]>`SHOW GRANTS`
-                assertExactCiGrants(grants.map(row => Object.values(row)[0]), `${f.restricted.user}@localhost`, f.database)
-            }
+            for (const db of [writer,reader]) await checkRestricted(db)
             const tid = await thread(writer), clientMs: number[] = []
             // Split the real runner at *verified* readbacks, never average a window.
             // Charge startup to its first part; Ghost/checkpoints/close and independent
@@ -716,9 +841,10 @@ async function fullCampaign(f: Input, ghostDb: PrismaClient) {
     // A verified, bounded partial from one writer; a different physical writer
     // in the following window. The fixture never invokes a receipt writer itself.
     const start = performance.now()
-    assert.equal((await restrictedRun(1)).state,'partial')
+    assert.deepEqual(await restrictedRun(1),{ state:'partial', committedThisRun:1, committedParts:1 })
     const partial = await s.read(); assert.equal(partial.state,'open'); assert.equal(partial.finalEvidence,null)
-    assert.equal(partial.receipts.length,1); assert.equal(partial.nextOrdinal,2)
+    assert.deepEqual(partial.receipts.map(p => [p.ordinal,p.partSha256,p.affectedRows]),[[1,plan.parts[0].partSha256,plan.parts[0].rowCount]])
+    assert.equal(partial.nextOrdinal,2)
     // Independent residual oracle; do not bring a quarter GB of raw payload into JS just to compare IDs.
     const where = { id:{ startsWith:s.batchId+'-' } }
     const afterOne = await f.observer.newsletterNotifications.findMany({ where, select:{ id:true } })
@@ -733,6 +859,7 @@ async function fullCampaign(f: Input, ghostDb: PrismaClient) {
         count += window; assert.equal(dml.length,count)
         assert.deepEqual(result, { state: count === plan.parts.length ? 'closed' : 'partial', committedThisRun: window, committedParts: count })
     }
+    const elapsedToCloseMs = Math.ceil(performance.now()-start)
     const closed = await s.read(), evidence = closed.finalEvidence; assert(evidence)
     assert.equal(closed.state,'closed'); assert.equal(closed.nextOrdinal,null); assert.deepEqual(closed.receipts.slice(0,1),partial.receipts)
     assert.deepEqual(closed.receipts.map(p => [p.ordinal,p.partSha256,p.affectedRows]),plan.parts.map(p => [p.ordinal,p.partSha256,p.rowCount]))
@@ -748,23 +875,37 @@ async function fullCampaign(f: Input, ghostDb: PrismaClient) {
     // immutable receipt/evidence readback, not merely an unchanged row count.
     assert.deepEqual(await restrictedRun(1), { state:'closed', committedThisRun:0, committedParts:count })
     assert.equal(dml.length,count); assert.deepEqual(await s.read(),closed)
-    assert.equal(closeReceipts,1); assert.equal(count,158)
+    assert.equal(closeReceipts,1); assert.equal(count,sole ? 122 : 158)
+    assert.equal(maxConcatTokens, Math.max(...counts.map(c => Math.max(c.M,c.E,c.N))))
     assert.deepEqual([partServer.length,partClient.length,partRunner.length,close.length,replay.length],[count,count,count,2,3])
     const server = timingStats(partServer), client = timingStats(partClient), runner = timingStats(partRunner)
     const allWriteServer = timingStats([...partServer,close[0]]), allWriteClient = timingStats([...partClient,close[1]])
+    const closeWriterServer = timingStats([close[0]]), closeWriterClient = timingStats([close[1]])
     const metrics = { parents:expected.B, children, largest, receipts:count, partSize:500, firstWindow:1, resumeWindow:16,
+        elapsedToCloseMs, elapsedIncludingReplayMs:Math.ceil(performance.now()-start), maxConcatTokens, maxConcatBytes:maxConcatTokens*32,
+        closeWriterServer, closeWriterClient,
         partWriterServer:server, partWriterClient:client, partEndToEnd:runner,
         allWriteServer, allWriteClient, terminalPartEndToEndMs:Math.ceil(partRunner.at(-1)!),
         postPartFullCheckpointEndToEnd:timingStats(checkpointWall), postPartLocalReadbackEndToEnd:timingStats(localWall),
         closeWriterServerMs:Math.ceil(close[0]), closeWriterClientMs:Math.ceil(close[1]),
         replayReadServerMs:Math.ceil(replay[0]), replayReadClientMs:Math.ceil(replay[1]), replayEndToEndMs:Math.ceil(replay[2]) }
     console.log(`EXECUTOR_SCALE_TIMING ${f.collation} ${JSON.stringify(metrics)}`)
-    assert(Math.max(allWriteServer.worstMs,allWriteClient.worstMs) <= 5000, 'worst writer exceeded 5000ms headroom gate')
-    console.log(`EXECUTOR_SCALE_GATE_PASS ${f.collation} children=60000 writerLimitMs=5000`)
-    console.log(`Executor scale (both lanes on exact grants): ${expected.B} parents, ${children} children, largest parent ${largest} children, ${count} exact receipts; ${Math.round(performance.now()-start)} ms`)
+    // Leave 2s of the 7s part deadline unused. The one close scans ALL retained
+    // keys under journal locks: require 10s headroom on its separate 30s deadline.
+    assert(Math.max(server.worstMs,client.worstMs) <= 5000, 'ordinary writer exceeded 5000ms')
+    assert(Math.max(closeWriterServer.worstMs,closeWriterClient.worstMs) <= 20000, 'close writer exceeded 20000ms')
+    console.log(`EXECUTOR_SCALE_GATE_PASS ${f.collation} parents=${expected.B} children=60000 writerLimitMs=5000 closeLimitMs=20000`)
+    console.log(`Executor scale (both lanes on exact grants): ${expected.B} parents, ${children} children, largest parent ${largest} children, ${count} exact receipts; ${metrics.elapsedIncludingReplayMs} ms`)
+    await Promise.all(s.files.map(path => unlink(path)))
+    if (!sole) {
+        // DELETE leaves InnoDB space allocated. Rebuild only this private fixture's
+        // payload table before loading the second campaign into the same 4 GiB tmpfs.
+        const status = await f.db.$queryRaw<{ Msg_type:string; Msg_text:string }[]>`OPTIMIZE TABLE NewsletterNotifications`
+        assert(status.some(r => r.Msg_type === 'status' && r.Msg_text === 'OK'))
+    }
 }
 
-const required = [...adverse, 'target-lock', 'rollback', 'message-deadlock', 'paused-window', 'ack-loss', 'server-timeout', 'metadata-timeout', 'duplicate', 'concurrent-ingest', ...prefixCases, 'pre-close-arrival', 'final-ghost', 'skew-close-resume']
+const required = [...adverse, 'target-lock', 'rollback', 'message-deadlock', 'paused-window', 'ack-loss', 'server-timeout', 'metadata-timeout', 'duplicate', 'concurrent-ingest', ...prefixCases, 'pre-close-arrival', 'pre-commit-close-arrival', 'final-ghost', 'skew-close-resume', 'sole-close-resume']
 export async function exerciseLargeExecutor(f: Input) {
     const ghostDb = f.ghostTarget.db
     assert.notEqual(f.ghostTarget.database,f.database)
@@ -795,8 +936,10 @@ export async function exerciseLargeExecutor(f: Input) {
         await run('concurrent-ingest', () => arrival(f,ghostDb,contender))
         for (const name of prefixCases) await run(name, () => preWriterArrival(f,ghostDb,name))
         await run('pre-close-arrival', () => beforeCloseArrival(f,ghostDb))
+        await run('pre-commit-close-arrival', () => preCommitCloseArrival(f,ghostDb))
         await run('final-ghost', () => finalGhost(f,ghostDb))
-        await run('skew-close-resume', () => fullCampaign(f,ghostDb))
+        await run('skew-close-resume', () => fullCampaign(f,ghostDb,false))
+        await run('sole-close-resume', () => fullCampaign(f,ghostDb,true))
         assert.deepEqual(done,required); assert.equal(new Set(done).size,required.length)
         console.log(`EXECUTOR_SUITE_PASS ${f.collation} ${done.length}/${required.length}`)
     } finally { await Promise.all([contender,monitor,independentReader].map(db => db.$disconnect())) }

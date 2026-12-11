@@ -11,12 +11,13 @@ import { afterAll, beforeAll, test } from 'vitest'
 import { PrismaClient } from '../../lib/generated'
 import { runSingleCampaign } from '../../service/newsletter-retention-single-campaign'
 import { verifySmallCampaignClaim } from '../../service/newsletter-retention-campaign-claim'
+import { writerTimeoutMs } from '../../service/newsletter-retention-campaign-budget.mjs'
 import { persistLargePlan, readLargeJournal, type JournalDatabase } from '../../service/newsletter-retention-large-journal'
 import { sealPlan } from '../../service/newsletter-retention-large-plan'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
 import { singleCampaignCiTarget } from './single-campaign-ci-target'
 import { assertExactCiGrants } from './single-campaign-ci-grants'
-import { assertRaceSession, assertBatchRefusal, observeWrites, sessionWrites, stageWeight, weightCount } from './single-campaign-ci-race'
+import { assertRaceSession, assertBatchRefusal, isCampaignRecord, observationMs, observeWrites, raceBarrier, sessionWrites, stageWeight, weightCount } from './single-campaign-ci-race'
 import { readGhostSnapshotFile } from '../../service/newsletter-retention-ghost-snapshot'
 
 const old = new Date('2020-01-01T00:00:00.000Z')
@@ -154,22 +155,29 @@ test('preflight preserves all rows; apply commits and verifies only the selected
 // Match the blocking transaction via its own table IX: a duplicate-key probe
 // can materialize the blocker's implicit record lock on the requester's thread.
 async function waitForCampaignLock(small: bigint, large: bigint, smallFirst: boolean, siteId: string, batchId: string) {
-    const deadline = performance.now() + 5000
+    const deadline = performance.now() + observationMs
     do {
-        const rows = await fixture.$queryRaw<{ smallIsolation: string; largeIsolation: string }[]>`SELECT /*+ MAX_EXECUTION_TIME(1000) */
-                t.ISOLATION_LEVEL AS smallIsolation, u.ISOLATION_LEVEL AS largeIsolation
+        const rows = await fixture.$queryRaw<{ smallIsolation: string; largeIsolation: string; lockData: string | null }[]>`SELECT /*+ MAX_EXECUTION_TIME(1000) */
+                t.ISOLATION_LEVEL AS smallIsolation, u.ISOLATION_LEVEL AS largeIsolation, l.LOCK_DATA AS lockData
             FROM performance_schema.data_lock_waits w
             JOIN performance_schema.data_locks l ON l.ENGINE = w.ENGINE AND l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+            JOIN performance_schema.data_locks b ON b.ENGINE = w.ENGINE AND b.ENGINE_LOCK_ID = w.BLOCKING_ENGINE_LOCK_ID
             JOIN performance_schema.data_locks h ON h.ENGINE = w.ENGINE AND h.ENGINE_TRANSACTION_ID = w.BLOCKING_ENGINE_TRANSACTION_ID
             JOIN performance_schema.events_transactions_current t ON t.THREAD_ID = ${small} AND t.STATE = 'ACTIVE'
             JOIN performance_schema.events_transactions_current u ON u.THREAD_ID = ${large} AND u.STATE = 'ACTIVE'
-            WHERE w.REQUESTING_THREAD_ID = ${smallFirst ? large : small} AND h.THREAD_ID = ${smallFirst ? small : large}
+            WHERE w.ENGINE = 'INNODB' AND w.REQUESTING_THREAD_ID = ${smallFirst ? large : small} AND h.THREAD_ID = ${smallFirst ? small : large}
+              AND l.ENGINE_TRANSACTION_ID = w.REQUESTING_ENGINE_TRANSACTION_ID AND b.ENGINE_TRANSACTION_ID = h.ENGINE_TRANSACTION_ID
+              AND b.OBJECT_SCHEMA = l.OBJECT_SCHEMA AND b.OBJECT_NAME = l.OBJECT_NAME AND b.INDEX_NAME = l.INDEX_NAME
+              AND b.LOCK_TYPE = 'RECORD' AND b.LOCK_STATUS = 'GRANTED'
               AND h.LOCK_TYPE = 'TABLE' AND h.LOCK_MODE = 'IX' AND h.LOCK_STATUS = 'GRANTED'
               AND h.OBJECT_SCHEMA = l.OBJECT_SCHEMA AND h.OBJECT_NAME = l.OBJECT_NAME
               AND l.OBJECT_SCHEMA = DATABASE() AND l.OBJECT_NAME = 'NewsletterRetentionLargeJournal'
-              AND l.INDEX_NAME = 'uq_retention_large_campaign' AND l.LOCK_TYPE = 'RECORD' AND l.LOCK_STATUS = 'WAITING'
-              AND LOCATE(${siteId}, l.LOCK_DATA) > 0 AND LOCATE(${batchId}, l.LOCK_DATA) > 0`
-        if (rows.length) { assert.deepEqual(rows[0], { smallIsolation: 'SERIALIZABLE', largeIsolation: 'REPEATABLE READ' }); return }
+              AND l.INDEX_NAME = 'uq_retention_large_campaign' AND l.LOCK_TYPE = 'RECORD' AND l.LOCK_STATUS = 'WAITING'`
+        const edge = rows.find(row => isCampaignRecord(row.lockData, siteId, batchId))
+        if (edge) {
+            assert.equal(edge.smallIsolation, 'SERIALIZABLE'); assert.equal(edge.largeIsolation, 'REPEATABLE READ')
+            return
+        }
         await sleep(25)
     } while (performance.now() < deadline)
     assert.fail('did not observe the expected InnoDB campaign-key wait')
@@ -215,16 +223,6 @@ async function verifyRaceWinner(target: Campaign, f: Awaited<ReturnType<typeof r
     } finally { await db.$disconnect() }
 }
 
-function raceBarrier() {
-    const holding = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
-    const hold = async () => {
-        const timer = setTimeout(() => release.reject(new Error('race barrier expired')), 8000)
-        holding.resolve()
-        try { await release.promise } finally { clearTimeout(timer) }
-    }
-    return { holding, release, hold }
-}
-
 test.runIf(process.env.GITHUB_JOB === 'single-campaign-mysql84').each(['open', 'small_done'] as const)(
     'simulate skips a committed %s reservation without writing', async owner => {
     await withFixtures(async target => {
@@ -249,11 +247,12 @@ test.runIf(process.env.GITHUB_JOB === 'single-campaign-mysql84').each(['open', '
     })
 })
 
+const raceTest = { timeout: 90_000 } // covers setup, observation, both actors' exit and independent readback
 test.runIf(process.env.GITHUB_JOB === 'single-campaign-mysql84').each(['runSingleCampaign', 'persistLargePlan'] as const)(
-    'campaign-key race: %s commits', async winner => {
+    'campaign-key race: %s commits', raceTest, async winner => {
     await withFixtures(async target => {
         const f = await raceFixture(target), { siteId, batchId, plan, smallId, largeId } = f
-        const smallFirst = winner === 'runSingleCampaign', { holding, release, hold } = raceBarrier()
+        const smallFirst = winner === 'runSingleCampaign', { hold, inserting, interleave } = raceBarrier(writerTimeoutMs(expected, true))
         // Pause only after the actual parent DELETE / complete journal callback.
         // Forward all operations, affected counts and transaction options unchanged.
         const heldSmall = proxy.$extends({ query: { newsletterBatch: { async deleteMany({ args, query }) {
@@ -266,16 +265,13 @@ test.runIf(process.env.GITHUB_JOB === 'single-campaign-mysql84').each(['runSingl
         const loser = observeWrites(smallFirst ? readback : proxy, async (tx, sql, ...v) => {
             assert.match(sql.join('?'), /INSERT INTO NewsletterRetentionLargeJournal\s+\(planSha256, ordinal, siteId, batchId,/)
             assert.deepEqual(v.slice(1, 3), [siteId, batchId]); assert.equal(v.at(-1), smallFirst ? 'open' : 'small_done')
+            inserting.resolve()
             try { return await tx.$executeRaw(sql, ...v) } catch (e) { loserErrors.push(rawMysqlErrno(e)); throw e }
         })
         const small = () => run(target, true, smallFirst ? heldSmall as unknown as PrismaClient : loser)
         const large = () => persistLargePlan(smallFirst ? loser : heldLarge, plan)
-        const first = smallFirst ? small() : large()
-        await Promise.race([holding.promise, first.then(() => assert.fail('winner bypassed barrier'))])
-        const attempts = Promise.allSettled([first, smallFirst ? large() : small()])
-        try { await waitForCampaignLock(smallId, largeId, smallFirst, siteId, batchId) }
-        finally { release.resolve(); await attempts } // no transaction outlives fixture cleanup
-        const [won, lost] = await attempts
+        const [won, lost] = await interleave(async () => smallFirst ? small() : large(), async () => smallFirst ? large() : small(),
+            smallFirst, () => waitForCampaignLock(smallId, largeId, smallFirst, siteId, batchId))
         if (won.status === 'rejected') throw won.reason
         assert(lost.status === 'rejected' && lost.reason instanceof Error)
         assert.equal(lost.reason.message, 'campaign_reserved')
@@ -321,7 +317,7 @@ async function headerPartRace(victim?: Victim) {
 async function exerciseHeaderRace(target: Campaign, f: Awaited<ReturnType<typeof raceFixture>>, smallProbe: string, largeProbe: string, victim?: Victim) {
     const { siteId, batchId, plan, smallId, largeId } = f
     const beforeWrites = victim === 'small header' ? await sessionWrites(proxy, smallId) : undefined
-    const { holding, release, hold } = raceBarrier()
+    const { hold, inserting, interleave } = raceBarrier(writerTimeoutMs(expected, true))
     let headers = 0, smallWrites = 0, writesAfterError = 0, waitObserved = false
     let partErrno: string | undefined, smallErrno: string | undefined, victimHeader: unknown
     const partAttempts: number[] = []
@@ -332,6 +328,7 @@ async function exerciseHeaderRace(target: Campaign, f: Awaited<ReturnType<typeof
             if (partErrno !== undefined) writesAfterError++
             if (sql.join('?').includes('siteId, batchId')) {
                 assert.equal(++headers, 1)
+                assert.equal((await assertRaceSession(tx)).id, largeId)
                 if (victim) await stageWeight(tx, largeProbe, victim === 'large part' ? 1 : 256)
                 const count = await tx.$executeRaw(sql, ...v)
                 assert.equal(count, 1)
@@ -357,6 +354,7 @@ async function exerciseHeaderRace(target: Campaign, f: Awaited<ReturnType<typeof
     }), opts) }
     const smallDb = observeWrites(proxy, async (tx, sql, ...v) => {
         assert.equal(++smallWrites, 1)
+        assert.equal((await assertRaceSession(tx)).id, smallId)
         assert.match(sql.join('?'), /INSERT INTO NewsletterRetentionLargeJournal\s+\(planSha256, ordinal, siteId, batchId,/)
         assert.deepEqual(v.slice(1, 3), [siteId, batchId]); assert.equal(v.at(-1), 'small_done')
         if (victim) {
@@ -364,23 +362,21 @@ async function exerciseHeaderRace(target: Campaign, f: Awaited<ReturnType<typeof
             // Missing compound PK: reverse edge, from the first pending
             // part to small. The large header already exists.
             assert.deepEqual(await tx.$queryRaw`SELECT ordinal FROM NewsletterRetentionLargeJournal FORCE INDEX (PRIMARY)
-                WHERE planSha256 = ${plan.planSha256} AND ordinal = ${plan.parts[0].ordinal} FOR SHARE`, [])
+                WHERE planSha256 = CONVERT(${plan.planSha256} USING ascii) COLLATE ascii_bin AND ordinal = ${plan.parts[0].ordinal} FOR SHARE`, [])
         }
+        inserting.resolve()
         try { return await tx.$executeRaw(sql, ...v) } catch (error) {
             smallErrno = rawMysqlErrno(error)
             if (victim) smallProbeAtError = await weightCount(tx, smallProbe) // before framework rollback
             throw error
         }
     })
-    const large = persistLargePlan(largeDb, plan)
-    await Promise.race([holding.promise, large.then(() => assert.fail('large bypassed the header barrier'))])
-    const results = Promise.allSettled([large, run(target, true, smallDb)] as const)
-    try {
-        await waitForCampaignLock(smallId, largeId, false, siteId, batchId)
-        assert.equal(partAttempts.length, 0)
-        waitObserved = true
-    } finally { release.resolve(); await results }
-    const [seal, claim] = await results
+    const [seal, claim] = await interleave(() => persistLargePlan(largeDb, plan), () => run(target, true, smallDb), false,
+        async () => {
+            await waitForCampaignLock(smallId, largeId, false, siteId, batchId)
+            assert.equal(partAttempts.length, 0)
+            waitObserved = true
+        })
     assert.equal(headers, 1); assert.equal(smallWrites, 1); assert.equal(writesAfterError, 0); assert(partAttempts.length > 0)
     if (victim) {
         const smallLost = victim === 'small header'
@@ -417,8 +413,12 @@ async function exerciseHeaderRace(target: Campaign, f: Awaited<ReturnType<typeof
     console.log(`Verified blocked small vs large parts: ${seal.status === 'fulfilled' ? `large sealed, small header errno ${smallErrno}` : 'small committed, large part errno 1213'}`)
 }
 const mysql84 = test.runIf(process.env.GITHUB_JOB === 'single-campaign-mysql84')
-mysql84('campaign-key race: blocked Serializable small claim precedes the large part inserts', () => headerPartRace())
-mysql84.each(['small header', 'large part'] as const)('forced deadlock on the %s', victim => headerPartRace(victim))
+mysql84('campaign-key race: blocked Serializable small claim precedes the large part inserts', raceTest, () => headerPartRace())
+mysql84('forced deadlock on the small header', raceTest, () => headerPartRace('small header'))
+mysql84.each([1, 2, 3])('forced deadlock on the large part: iteration %i', raceTest, async iteration => {
+    await headerPartRace('large part') // fresh campaign, fence, weights, seal and independent readback
+    console.log(`RESTRICTED_LARGE_PART_PASS ${process.env.RETENTION_CI_COLLATION} iteration=${iteration} errno=1213`)
+})
 
 test.each(['SystemMails', 'NewsletterNotificationOrphan'] as const)('%s source collision refuses both preflight and apply', async source => {
     await withFixtures(async target => {
