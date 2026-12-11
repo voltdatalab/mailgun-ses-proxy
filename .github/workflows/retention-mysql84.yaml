@@ -29,7 +29,7 @@ jobs:
             'vendor/braces/**' 'prisma/migrations/**/migration.sql' prisma/migrations/migration_lock.toml \
             service/newsletter-retention-campaign-claim.ts service/newsletter-retention-diagnostic.mjs \
             'service/newsletter-retention-large-*' 'service/newsletter-retention-ghost-*' \
-            'tests/integration/retention-large-*' 'tests/integration/large-*mysql84*.ts' 'tests/integration/mysql84/**' | \
+            tests/integration/single-campaign-ci-grants.ts 'tests/integration/retention-large-*' 'tests/integration/large-*mysql84*.ts' 'tests/integration/mysql84/**' | \
             tar --null -T - -cf - | tar -xf - -C "$context"
           docker build --file "$context/tests/integration/mysql84/Dockerfile" \
             --iidfile "$context/image.id" "$context"
@@ -55,7 +55,11 @@ jobs:
               --entrypoint /usr/local/bin/bun "$IMAGE_ID" --no-env-file \
               tests/integration/retention-large-journal-mysql84.integration.ts --disposable-mysql84 "$collation" | tee "$report"; then failed=1; fi
             # Missing import, accidentally skipped hook, duplicate suite invocation: fail.
-            if [[ $(grep -Fxc "EXECUTOR_SUITE_PASS $collation 18/18" "$report") != 1 ]]; then failed=1; fi
+            cases=$(grep -Fc 'PASS executor case: ' "$report" || :)
+            if [[ $cases -ne 23 || $(grep -Fxc "EXECUTOR_SUITE_PASS $collation $cases/$cases" "$report") != 1 ]]; then failed=1; fi
+            for name in event-type old-event-time message-recipient error-recipient metadata-timeout skew-close-resume; do
+              if [[ $(grep -Fxc "PASS executor case: $name ($collation)" "$report") != 1 ]]; then failed=1; fi
+            done
           done
           exit "$failed"
 

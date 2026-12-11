@@ -1,11 +1,11 @@
 import { Prisma } from '../lib/generated/index.js'
-import type { LargePlanScope, SealedPlan } from './newsletter-retention-large-plan.js'
+import { ATTESTED_HEADER, partStateHash, type LargePlanScope, type SealedPlan } from './newsletter-retention-large-plan.js'
 
 type Tx = Prisma.TransactionClient
 type Kind = 'B' | 'M' | 'E' | 'N'
 type Table = Kind | 'O' | 'S'
-type Body = { parentId: string; table: Kind; rows: string[][] }
-type Wire = { idHex: string; ownerHex: string; linkHex: string; oldEnough: number | bigint; collision?: number | bigint }
+type Body = { parentId: string; table: Kind; rows: string[][]; stateSha256: string }
+type Wire = { idHex: string; ownerHex: string; linkHex: string; oldEnough: number | bigint; collision?: number | bigint; digest: string; typeHex: string; eventTime: string }
 const name = { B: 'NewsletterBatch', M: 'NewsletterMessages', E: 'NewsletterErrors', N: 'NewsletterNotifications',
     O: 'NewsletterNotificationOrphan', S: 'SystemMails' } as const
 const ix = {
@@ -27,7 +27,9 @@ const keys = (v: string[]) => Prisma.join(v.map(bind))
 const table = (t: Table, alias: string, index: string) => sql`${ident(name[t])} AS ${ident(alias)} FORCE INDEX (${ident(index)})`
 const sliceSize = 4096
 function check(ok: unknown): asserts ok { if (!ok) throw new Error('large campaign residual rejected') }
-const header = (plan: SealedPlan): { scope: LargePlanScope; parents: { parentId: string }[] } => JSON.parse(plan.headerJson)
+function header(plan: SealedPlan): { scope: LargePlanScope; parents: { parentId: string }[] } {
+    const h = JSON.parse(plan.headerJson); check(h.domain === ATTESTED_HEADER); return h
+}
 const body = (p: SealedPlan['parts'][number]): Body => JSON.parse(p.bodyJson)
 const cutoffSql = (scope: LargePlanScope) => scope.cutoffUtc.slice(0, 23).replace('T', ' ')
 function old(kind: Kind, cutoff: string) {
@@ -36,13 +38,24 @@ function old(kind: Kind, cutoff: string) {
     return kind === 'N' ? sql`${before('created')} AND ${before('timestamp')}` : before('created')
 }
 const links = { B: ['siteId', 'batchId'], M: ['newsletterBatchId', 'messageId'], E: ['newsletterBatchId', 'messageId'], N: ['messageId', 'notificationId'] } as const
+// Match the snapshot's SQL normalization, UTF-8 bytes and full DATETIME(3), even
+// over a latin1 result connection. Recipient addresses never leave the server.
+const parity = (t: Kind) => t === 'B' ? Prisma.empty : t === 'N' ?
+    sql`, HEX(CONVERT(t.type USING utf8mb4)) AS typeHex, DATE_FORMAT(t.timestamp, '%Y-%m-%dT%H:%i:%s.%fZ') AS eventTime` :
+    sql`, SHA2(LOWER(TRIM(t.toEmail)), 256) AS digest`
 const projection = (t: Kind, cutoff: string) => sql`HEX(t.id) AS idHex, HEX(t.${ident(links[t][0])}) AS ownerHex,
-    HEX(t.${ident(links[t][1])}) AS linkHex, IF(${old(t, cutoff)}, 1, 0) AS oldEnough`
+    HEX(t.${ident(links[t][1])}) AS linkHex, IF(${old(t, cutoff)}, 1, 0) AS oldEnough${parity(t)}`
 function expectBytes(t: Kind, parent: string, row: string[], scope: LargePlanScope) {
     return t === 'B' ? [hex(scope.siteId), hex(scope.batchId)] : t === 'N' ? [hex(row[1]), hex(row[2])] : [hex(parent), hex(row[1])]
 }
 function verifyRow(r: Wire, expected: string[] | undefined) {
     check(expected && r.ownerHex === expected[0] && r.linkHex === expected[1] && (r.oldEnough === 1 || r.oldEnough === BigInt(1)))
+}
+
+function stateOf(t: Kind, r: Wire, owners: Map<string,string>) {
+    if (t !== 'N') return [r.digest]
+    const recipient = owners.get(r.ownerHex); check(recipient !== undefined)
+    return [recipient, r.typeHex, r.eventTime]
 }
 
 type Probe = { t: Table; col: string; index: string; slot: number }
@@ -109,22 +122,33 @@ async function absentCommitted(tx: Tx, t: Kind, rows: string[][]) {
 export async function assertLargeResidual(tx: Tx, plan: SealedPlan, committedParts: number): Promise<void> {
     check(Number.isSafeInteger(committedParts) && committedParts >= 0 && committedParts <= plan.parts.length)
     const { scope, parents } = header(plan), cutoff = cutoffSql(scope)
-    const pending = { B: new Map<string,string[]>(), M: new Map<string,string[]>(), E: new Map<string,string[]>(), N: new Map<string,string[]>() }
+    type Proof = { parentId: string; ordinal: number; expected: string; states: string[][]; remaining: number }
+    type Slot = { links: string[]; proof: Proof; i: number }
+    const pending = { B: new Map<string,Slot>(), M: new Map<string,Slot>(), E: new Map<string,Slot>(), N: new Map<string,Slot>() }
+    const owners = new Map<string,string>()
     const counts = new Map(parents.map(p => [p.parentId, { M: 0, E: 0 }]))
     const eventCounts = new Map<string, number>(), removed: Record<Kind, string[][]> = { B: [], M: [], E: [], N: [] }
     for (const p of plan.parts) {
-        const { table: t, parentId, rows } = body(p)
+        const { table: t, parentId, rows, stateSha256 } = body(p)
         if (p.ordinal <= committedParts) { removed[t].push(...rows); continue }
         if (t === 'M' || t === 'E') counts.get(parentId)![t] += rows.length
-        for (const row of rows) {
-            pending[t].set(hex(row[0]), expectBytes(t, parentId, row, scope))
+        const proof: Proof = { parentId, ordinal: p.ordinal, expected: stateSha256, states: [], remaining: rows.length }
+        for (const [i,row] of rows.entries()) {
+            pending[t].set(hex(row[0]), { links: expectBytes(t, parentId, row, scope), proof, i })
             if (t === 'N') { const mid = hex(row[1]); eventCounts.set(mid, (eventCounts.get(mid) ?? 0) + 1) }
         }
     }
     function accept(t: Kind, r: Wire) {
         // Live collision probes used the actual row's keys. They are evidence about the
         // original recovery keys only after this byte-exact comparison succeeds.
-        verifyRow(r, pending[t].get(r.idHex)); check((r.collision === 0 || r.collision === BigInt(0)) && pending[t].delete(r.idHex))
+        const slot = pending[t].get(r.idHex); check(slot); verifyRow(r, slot.links)
+        check((r.collision === 0 || r.collision === BigInt(0)) && pending[t].delete(r.idHex))
+        if (t === 'M') owners.set(r.linkHex, r.digest)
+        const proof = slot.proof
+        if (t !== 'B') proof.states[slot.i] = stateOf(t, r, owners)
+        // DB pages and PK-ordered parts need not align. Once all slots of this
+        // part were matched exactly once, verify it and release its transient state.
+        if (--proof.remaining === 0) check(partStateHash(t, proof.parentId, proof.ordinal, proof.states) === proof.expected)
     }
     const site = await sourceIndex(tx), batch = table('B', 't', site)
     check(!(await tx.$queryRaw<unknown[]>(sql`SELECT 1 FROM ${batch} WHERE t.siteId = ${bind(scope.siteId)} LIMIT 1 OFFSET 100000`)).length)
@@ -134,6 +158,7 @@ export async function assertLargeResidual(tx: Tx, plan: SealedPlan, committedPar
     for (const { parentId } of parents) {
         // Scan every retained parent, even when B is gone. InnoDB appends the PK to each FK
         // index: one equality range, no global PK walk or OFFSET pagination.
+        owners.clear()
         const messages: Wire[] = []
         for (const t of ['M','E'] as const) {
             let cursor: string | undefined, remaining = counts.get(parentId)![t]
@@ -176,7 +201,8 @@ export async function assertLargeResidual(tx: Tx, plan: SealedPlan, committedPar
             }
         }
     }
-    for (const t of ['B','M','E','N'] as const) { check(!pending[t].size); await absentCommitted(tx, t, removed[t]) }
+    for (const t of ['B','M','E','N'] as const) check(!pending[t].size)
+    for (const t of ['B','M','E','N'] as const) await absentCommitted(tx, t, removed[t])
 }
 
 async function lockRows(tx: Tx, t: Kind, scope: LargePlanScope, parent: string, rows: string[][], byMessage = false, shared = false) {
@@ -187,6 +213,7 @@ async function lockRows(tx: Tx, t: Kind, scope: LargePlanScope, parent: string, 
     check(result.length === rows.length)
     for (const r of result) { verifyRow(r, items.get(r.idHex)); check(items.delete(r.idHex)) }
     check(!items.size)
+    return result
 }
 async function lockAbsent(tx: Tx, p: Probe, values: string[]) {
     // Current locking read, not the existing RR snapshot. The equality ranges protect missing
@@ -202,8 +229,9 @@ async function lockAbsent(tx: Tx, p: Probe, values: string[]) {
  * and keep the selected identities, relationships and empty child ranges locked through DML. */
 export async function deleteLargePart(tx: Tx, plan: SealedPlan, ordinal: number): Promise<number> {
     check(Number.isSafeInteger(ordinal) && ordinal > 0 && ordinal <= plan.parts.length)
-    const { scope } = header(plan), p = plan.parts[ordinal - 1], { table: t, parentId, rows } = body(p)
+    const { scope } = header(plan), p = plan.parts[ordinal - 1], { table: t, parentId, rows, stateSha256 } = body(p)
     check(p.ordinal === ordinal && rows.length === p.rowCount && rows.length > 0 && rows.length <= 500)
+    const recipients = new Map<string,string>()
     await lockRows(tx, 'B', scope, parentId, [[parentId]], false, t !== 'B')
     if (t === 'N') {
         const needed = new Set(rows.map(r => r[1])), owners: string[][] = []
@@ -213,10 +241,12 @@ export async function deleteLargePart(tx: Tx, plan: SealedPlan, ordinal: number)
             if (!needed.size) break
         }
         check(!needed.size)
-        await lockRows(tx, 'M', scope, parentId, owners, true, true)
+        for (const m of await lockRows(tx, 'M', scope, parentId, owners, true, true)) recipients.set(m.linkHex, m.digest)
         for (const c of collisions('M')) await lockAbsent(tx, c, owners.map(r => r[c.slot]))
     }
-    if (t !== 'B') await lockRows(tx, t, scope, parentId, rows)
+    const locked = t === 'B' ? [] : await lockRows(tx, t, scope, parentId, rows)
+    const states = new Map(locked.map(r => [r.idHex, stateOf(t, r, recipients)]))
+    check(partStateHash(t, parentId, ordinal, t === 'B' ? [] : rows.map(([id]) => states.get(hex(id))!)) === stateSha256)
     for (const c of collisions(t)) await lockAbsent(tx, c, rows.map(r => r[c.slot]))
     // Never rely on affectedRows to report a cascade. Hold the parent lock first, then check
     // child FK ranges with a CURRENT read even if the deployed FK action is RESTRICT.

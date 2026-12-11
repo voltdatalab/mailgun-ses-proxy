@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { sealPlan, verifyPlanHeader, verifySealedPlan, type LargePlanRows, type LargePlanScope, type SealedPlan } from '../../service/newsletter-retention-large-plan.js'
+import { sealAttestedPlan, sealPlan, verifyPlanHeader, verifySealedPlan, type LargePlanRows, type LargePlanScope, type SealedPlan } from '../../service/newsletter-retention-large-plan.js'
 
 const hash = (s: string) => createHash('sha256').update(s).digest('hex')
 const created = new Date('2026-01-01T00:00:00.000Z'), cutoffUtc = '2026-01-01T00:00:00.001Z'
@@ -139,6 +139,18 @@ function reseal(p: SealedPlan) {
     p.headerJson = JSON.stringify(h); p.planSha256 = hash(p.headerJson)
 }
 describe('verifySealedPlan', () => {
+    it('never promotes missing evidence or accepts mixed versions, even with recomputed hashes', () => {
+        const { scope, rows } = fixture(1,1,1,1), legacy = sealPlan(scope,rows)
+        const observed = { ...rows, M:rows.M.map(r => ({ ...r,digest:hash('m') })), E:rows.E.map(r => ({ ...r,digest:hash('e') })),
+            N:rows.N.map(n => ({ ...n,type:'delivered' })) }
+        expect(() => sealAttestedPlan(scope,{ ...observed,M:[{ ...observed.M[0],digest:'' }] })).toThrow()
+        for (const mutate of [(b: Record<string,unknown>) => { delete b.stateSha256 },
+            (b: Record<string,unknown>) => { b.stateSha256 = 'bogus' },
+            (b: Record<string,unknown>) => { Object.assign(b,JSON.parse(legacy.parts[0].bodyJson)); delete b.stateSha256 }]) {
+            const p = sealAttestedPlan(scope,observed), b = JSON.parse(p.parts[0].bodyJson); mutate(b)
+            p.parts[0].bodyJson = JSON.stringify(b); reseal(p); expect(() => verifySealedPlan(p)).toThrow()
+        }
+    })
     it.each([undefined, null, 250, '500'])('rejects a rehashed header with missing or invalid part size %j', partSize => {
         const p = small(), h = JSON.parse(p.headerJson)
         h.scope.partSize = partSize

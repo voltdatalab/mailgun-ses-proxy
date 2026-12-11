@@ -12,12 +12,16 @@ type Batch = { id: string; siteId: string; batchId: string; created: Date }
 type Child = { id: string; newsletterBatchId: string; messageId: string; created: Date }
 type Event = { id: string; notificationId: string; messageId: string; created: Date; timestamp: Date }
 export type LargePlanRows = { B: readonly Batch[]; M: readonly Child[]; E: readonly Child[]; N: readonly Event[] }
+export type AttestedRows = { B: LargePlanRows['B']; M: readonly (Child & { digest: string })[];
+    E: readonly (Child & { digest: string })[]; N: readonly (Event & { type: string })[] }
 export type SealedPlan = {
     planSha256: string; headerJson: string
     parts: { ordinal: number; partSha256: string; bodyJson: string; rowCount: number }[]
 }
 const HEADER = 'newsletter-retention/large-plan/header/v1'
 const PART = 'newsletter-retention/large-plan/part/v1'
+export const ATTESTED_HEADER = 'newsletter-retention/large-plan/header/v2'
+const ATTESTED_PART = 'newsletter-retention/large-plan/part/v2'
 // Admission limits for this in-memory format, not a transaction budget.
 const maxParents = 256, maxChildren = 100_000, maxKeyBytes = 768
 const maxHeaderBytes = 2 ** 21, maxPartBytes = 2 ** 22
@@ -93,17 +97,45 @@ export function verifyPlanHeader(planSha256: string, headerJson: string): Header
     })
     check(tables.every(t => total[t] === scope.expected[t]), 'parent totals mismatch')
     check(Array.isArray(h.partHashes) && h.partHashes.length === partCount, 'part count mismatch')
-    const canonical = { domain: HEADER, scope, parents, partHashes: h.partHashes.map(digest) }
+    check(h.domain === HEADER || h.domain === ATTESTED_HEADER, 'unknown header version')
+    const canonical = { domain: h.domain, scope, parents, partHashes: h.partHashes.map(digest) }
     check(JSON.stringify(canonical) === headerJson, 'noncanonical header')
     return canonical
 }
 
-// The body stores only primary and recovery keys. Parent and table are common
-// to the part; tuple positions are [id, messageId?, notificationId?].
-function body(ordinal: number, parentId: string, table: Table, rows: string[][]) {
-    return JSON.stringify({ domain: PART, ordinal, parentId, table, rows })
+// Key tuples are [id, messageId?, notificationId?]. V2 adds only one aggregate
+// commitment per part, never addresses, recipient digests, types or event times.
+function body(ordinal: number, parentId: string, table: Table, rows: string[][], stateSha256?: string) {
+    return stateSha256 === undefined ? JSON.stringify({ domain: PART, ordinal, parentId, table, rows }) :
+        JSON.stringify({ domain: ATTESTED_PART, ordinal, parentId, table, rows, stateSha256: digest(stateSha256) })
 }
+// Tuples follow the exact PK order in the hashed body (never DB collation order).
+// B has no mutable parity fields. N includes its owner's normalized recipient so
+// the current target check need not lock or expose unrelated members of an M part.
+export function partStateHash(table: Table, parentId: string, ordinal: number, states: readonly string[][]) {
+    return sha(JSON.stringify(['newsletter-retention/large-plan/parity/v1', table, parentId, ordinal, states]))
+}
+function attestRows(rows: AttestedRows) {
+    const state = { M: new Map<string,string[]>(), E: new Map<string,string[]>(), N: new Map<string,string[]>() }
+    const owners = new Map<string,string>()
+    for (const t of ['M','E'] as const) for (const r of rows[t]) {
+        state[t].set(r.id, [digest(r.digest)])
+        if (t === 'M') owners.set(r.messageId, r.digest)
+    }
+    for (const n of rows.N) {
+        const owner = owners.get(n.messageId); check(owner, 'unknown notification message')
+        state.N.set(n.id, [owner, Buffer.from(key(n.type)).toString('hex').toUpperCase(), n.timestamp.toISOString().replace('Z','000Z')])
+    }
+    return (t: Table, parent: string, ordinal: number, keys: string[][]) => partStateHash(t, parent, ordinal, t === 'B' ? [] : keys.map(([id]) => state[t].get(id)!))
+}
+export function sealAttestedPlan(input: LargePlanScope, rows: AttestedRows): SealedPlan {
+    return buildPlan(input, rows, () => attestRows(rows))
+}
+// #36 key-only format remains readable and persistable, not executable.
 export function sealPlan(input: LargePlanScope, rows: LargePlanRows): SealedPlan {
+    return buildPlan(input, rows)
+}
+function buildPlan(input: LargePlanScope, rows: LargePlanRows, evidence?: () => ReturnType<typeof attestRows>): SealedPlan {
     const scope = scopeOf(input), cutoff = Date.parse(scope.cutoffUtc)
     const old = (d: Date) => check(d instanceof Date && Date.prototype.getTime.call(d) < cutoff, 'invalid or late row')
     for (const t of tables) check(Array.isArray(rows[t]) && rows[t].length === scope.expected[t], 'row count mismatch')
@@ -140,13 +172,15 @@ export function sealPlan(input: LargePlanScope, rows: LargePlanRows): SealedPlan
         for (const t of tables) g[t].sort((a, b) => compare(a[0], b[0]))
         return { parentId, counts: { B: 1, M: g.M.length, E: g.E.length, N: g.N.length } }
     })
+    const attest = evidence?.()
     const parts: SealedPlan['parts'] = []
     layout(parents, scope.partSize, ({ parentId }, t, start, size) => {
         const ordinal = parts.length + 1 // journal ordinal zero is the header
-        const bodyJson = body(ordinal, parentId, t, groups.get(parentId)![t].slice(start, start + size))
+        const keys = groups.get(parentId)![t].slice(start, start + size)
+        const bodyJson = body(ordinal, parentId, t, keys, attest?.(t, parentId, ordinal, keys))
         parts.push({ ordinal, partSha256: sha(bodyJson), bodyJson, rowCount: size })
     })
-    const headerJson = JSON.stringify({ domain: HEADER, scope, parents, partHashes: parts.map(p => p.partSha256) })
+    const headerJson = JSON.stringify({ domain: attest ? ATTESTED_HEADER : HEADER, scope, parents, partHashes: parts.map(p => p.partSha256) })
     return { planSha256: sha(headerJson), headerJson, parts }
 }
 
@@ -166,7 +200,7 @@ export function verifySealedPlan(plan: SealedPlan): void {
         check(part.ordinal === ordinal && part.rowCount === size && part.partSha256 === h.partHashes[ordinal - 1], 'part metadata mismatch')
         bounded(part.bodyJson, maxPartBytes)
         check(sha(part.bodyJson) === part.partSha256, 'part hash mismatch')
-        const { rows } = parse<{ rows: string[][] }>(part.bodyJson)
+        const { rows, stateSha256 } = parse<{ rows: string[][]; stateSha256: string }>(part.bodyJson)
         check(Array.isArray(rows) && rows.length === size, 'part length mismatch')
         for (const [i, tuple] of rows.entries()) {
             check(Array.isArray(tuple) && tuple.length === (t === 'B' ? 1 : t === 'N' ? 3 : 2), 'invalid key tuple')
@@ -180,7 +214,7 @@ export function verifySealedPlan(plan: SealedPlan): void {
                 else { seen(logicalIds, messageId); if (t === 'M') needsMessage.delete(messageId) }
             }
         }
-        check(body(ordinal, parentId, t, rows) === part.bodyJson, 'noncanonical or misplaced part')
+        check(body(ordinal, parentId, t, rows, h.domain === ATTESTED_HEADER ? digest(stateSha256) : undefined) === part.bodyJson, 'noncanonical or misplaced part')
         ordinal++
     })
 }

@@ -3,6 +3,7 @@ import { readGhostSnapshotFile } from './newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from './newsletter-retention-ghost-state.mjs'
 import { applyLargeJournalPart, closeLargeJournal, JournalCommitUnknown, readLargeJournalTx, suspendLargeJournal,
     type FinalGhostSource, type JournalDatabase, type JournalSnapshot } from './newsletter-retention-large-journal.js'
+import { ATTESTED_HEADER } from './newsletter-retention-large-plan.js'
 import { assertLargeResidual, deleteLargePart } from './newsletter-retention-large-residual.js'
 
 export type LargeExecutorOptions = {
@@ -35,7 +36,8 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 /** Import-only. Both clients must be independent, dedicated to this invocation,
  * and never shared with application work. The writer must own its adapter pool
  * (not an externally managed pool surviving disconnect). We consume the writer;
- * the caller owns reader disposal. SET SESSION is not rolled back by InnoDB.
+ * the caller must dispose the dedicated reader and its pool after readback.
+ * Both lanes set session limits, which are not rolled back by InnoDB.
  * Do not reset early: the limit must cover every lock through COMMIT. */
 export async function executeLargePlan({ writer, reader, planSha256, manifestSha256, ghost: source, control, maxParts }: LargeExecutorOptions): Promise<LargeExecutorResult> {
     let last: JournalSnapshot | undefined, beforeWrite: JournalSnapshot | undefined, committedThisRun = 0, disposing = false
@@ -49,13 +51,17 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
             let entered = false, finished = false
             const result = await db.$transaction(async tx => {
                 check(!entered && !('$connect' in tx)); entered = true
-                if (writing) await tx.$executeRaw`SET SESSION innodb_lock_wait_timeout = 1`
-                const rows = await tx.$queryRaw<{ sessionId: bigint; lockSeconds: number | bigint; isolationLevel: string; readOnly: number | bigint; nowUtc: Date }[]>`
-                    SELECT CONNECTION_ID() AS sessionId, @@session.innodb_lock_wait_timeout AS lockSeconds,
+                // An interactive transaction deadline does not cancel a blocked server
+                // statement. Bound MDL on every lane (including post-ACK readback),
+                // and InnoDB record waits on writers, before opening any table.
+                if (writing) await tx.$executeRaw`SET SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1`
+                else await tx.$executeRaw`SET SESSION lock_wait_timeout = 1`
+                const rows = await tx.$queryRaw<{ sessionId: bigint; lockSeconds: number | bigint; mdlSeconds: number | bigint; isolationLevel: string; readOnly: number | bigint; nowUtc: Date }[]>`
+                    SELECT CONNECTION_ID() AS sessionId, @@session.innodb_lock_wait_timeout AS lockSeconds, @@session.lock_wait_timeout AS mdlSeconds,
                         @@session.transaction_isolation AS isolationLevel, @@global.read_only AS readOnly, UTC_TIMESTAMP(3) AS nowUtc`
                 const s = rows[0], id = String(s?.sessionId)
                 check(rows.length === 1 && /^[1-9]\d*$/.test(id) && (s.readOnly === 0 || s.readOnly === BigInt(0)) && s.isolationLevel === 'REPEATABLE-READ'
-                    && (!writing || s.lockSeconds === 1 || s.lockSeconds === BigInt(1)) && !(writing ? readerIds : writerIds).has(id))
+                    && (s.mdlSeconds === 1 || s.mdlSeconds === BigInt(1)) && (!writing || s.lockSeconds === 1 || s.lockSeconds === BigInt(1)) && !(writing ? readerIds : writerIds).has(id))
                 const seen = writing ? writerIds : readerIds
                 seen.add(id)
                 if (writing) {
@@ -80,7 +86,8 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
             await journalStorage(tx)
             last = s // trusted seal/identity available even when the residual proof fails
             if (mode !== 'stop') {
-                check(JSON.parse(s.plan.headerJson).scope.manifestSha256 === manifestSha256 && (mode === 'reconcile' || s.state !== 'suspended'))
+                const header = JSON.parse(s.plan.headerJson)
+                check(header.domain === ATTESTED_HEADER && header.scope.manifestSha256 === manifestSha256 && (mode === 'reconcile' || s.state !== 'suspended'))
                 await assertLargeResidual(tx, s.plan, s.receipts.length)
             }
             const times = await tx.$queryRaw<{ nowUtc: Date }[]>`SELECT UTC_TIMESTAMP(3) AS nowUtc`

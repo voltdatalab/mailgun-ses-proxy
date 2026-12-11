@@ -276,6 +276,7 @@ async function run() {
     const init = join(dir, 'bootstrap.sql'), log = join(dir, 'server.log')
     const database = `j${hex(12)}`, user = `u${hex(10)}`, password = hex(32)
     const preapplied = `d${hex(12)}`
+    const setup = { user:`g${hex(10)}`, password:hex(32) }, limited = { user:`e${hex(10)}`, password:hex(32) }
     const args = ['--no-defaults', `--datadir=${data}`, `--socket=${socketPath}`, `--pid-file=${pid}`, `--tmpdir=${dir}`,
         '--character-set-server=utf8mb4', '--collation-server=utf8mb4_0900_ai_ci',
         '--skip-networking', '--mysqlx=OFF', '--skip-log-bin', '--secure-file-priv=NULL', '--persisted-globals-load=OFF']
@@ -289,7 +290,12 @@ async function run() {
             `CREATE DATABASE ${name} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;`,
             `GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON ${name}.* TO '${user}'@'localhost';`
         ]), `GRANT SELECT ON performance_schema.data_locks TO '${user}'@'localhost';`,
-            `GRANT SELECT ON performance_schema.data_lock_waits TO '${user}'@'localhost';` ]
+            `GRANT SELECT ON performance_schema.data_lock_waits TO '${user}'@'localhost';`,
+            `GRANT SELECT ON performance_schema.metadata_locks TO '${user}'@'localhost';`,
+            `CREATE USER '${limited.user}'@'localhost' IDENTIFIED BY '${limited.password}';`,
+            `CREATE USER '${setup.user}'@'localhost' IDENTIFIED BY '${setup.password}';`,
+            // Disposable provisioner only. Column grants cannot be issued until the real tables exist.
+            `GRANT SELECT, INSERT, UPDATE, DELETE ON ${database}.* TO '${setup.user}'@'localhost' WITH GRANT OPTION;` ]
         writeFileSync(init, bootstrap.join('\n') + '\n', { flag: 'wx', mode: 0o600 })
         const child = spawn(mysqld, [...args, `--init-file=${init}`, `--log-error=${log}`], { ...opts, stdio: 'ignore' })
         const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
@@ -307,7 +313,7 @@ async function run() {
             assert(lstatSync(socketPath).isSocket())
             const uuid = /^server-uuid=([0-9a-f-]{36})$/m.exec(readFileSync(join(data, 'auto.cnf'), 'utf8'))?.[1]
             assert(uuid, 'missing private datadir UUID')
-            const client = (path = socketPath, schema = database) => new PrismaClient({ adapter: new PrismaMariaDb({ socketPath: path, database: schema, user, password, collation,
+            const client = (path = socketPath, schema = database, login = { user, password }) => new PrismaClient({ adapter: new PrismaMariaDb({ socketPath: path, database: schema, ...login, collation,
                 cachingRsaPublicKey: join(data, 'public_key.pem'), allowPublicKeyRetrieval: false, connectionLimit: 1,
                 connectTimeout: 5000, acquireTimeout: 10000 }), transactionOptions: { timeout: 60_000, maxWait: 15_000 } })
             const writer = client(), observer = client(), migrated = client(socketPath, preapplied)
@@ -329,7 +335,17 @@ async function run() {
                 console.log('PASS: large snapshot / live drift / source isolation')
                 await exerciseReservations({ ...fixture, ...target, observer })
                 await exercise(writer, observer, database, uuid, dir, client)
-                await exerciseLargeExecutor({ ...fixture, ...target, observer, ghostTarget: { db: migrated, database: preapplied }, makeClient: client, collation })
+                const grantor = client(socketPath, database, setup), principal = `'${limited.user}'@'localhost'`
+                try {
+                    for (const table of ['NewsletterBatch','NewsletterMessages','NewsletterErrors','NewsletterNotifications']) {
+                        await grantor.$executeRawUnsafe(`GRANT SELECT, DELETE ON ${database}.${table} TO ${principal}`)
+                    }
+                    await grantor.$executeRawUnsafe(`GRANT SELECT, INSERT, UPDATE ON ${database}.NewsletterRetentionLargeJournal TO ${principal}`)
+                    await grantor.$executeRawUnsafe(`GRANT SELECT ON ${database}.NewsletterNotificationOrphan TO ${principal}`)
+                    await grantor.$executeRawUnsafe(`GRANT SELECT (id, messageId) ON ${database}.SystemMails TO ${principal}`)
+                } finally { await grantor.$disconnect() }
+                await exerciseLargeExecutor({ ...fixture, ...target, observer, ghostTarget: { db: migrated, database: preapplied }, makeClient: client, collation,
+                    restricted: { user:limited.user, client:() => client(socketPath, database, limited) } })
                 const tables = await observer.$queryRaw<{ name: string; coll: string }[]>`SELECT TABLE_NAME AS name, TABLE_COLLATION AS coll
                     FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND (TABLE_NAME LIKE 'Newsletter%' OR TABLE_NAME = 'FixtureKey')`
                 assert(tables.some(t => t.name === 'FixtureKey') && ['NewsletterBatch','NewsletterMessages','NewsletterErrors','NewsletterNotifications',

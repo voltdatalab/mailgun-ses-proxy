@@ -1,16 +1,16 @@
 import { createHash } from 'node:crypto'
 import { expect } from 'vitest'
 import { Prisma } from '../../lib/generated/index.js'
-import { sealPlan } from '../../service/newsletter-retention-large-plan.js'
+import { sealAttestedPlan, sealPlan } from '../../service/newsletter-retention-large-plan.js'
 import type { JournalDatabase, JournalTx, ScopedPartMutation } from '../../service/newsletter-retention-large-journal.js'
 
 export const hash = (s: string) => createHash('sha256').update(s).digest('hex')
 export const created = new Date('2024-01-01T00:00:00Z'), siteId = 'site', batchId = 'campaign'
-export function fixture(manifest = 'manifest', ghost = hash('ghost-state'), scope = {siteId, batchId}) {
-    return sealPlan({ ...scope, campaignSha256: hash(scope.batchId), manifestSha256: hash(manifest),
+export function fixture(manifest = 'manifest', ghost = hash('ghost-state'), scope = {siteId, batchId}, attested = false) {
+    return (attested ? sealAttestedPlan : sealPlan)({ ...scope, campaignSha256: hash(scope.batchId), manifestSha256: hash(manifest),
         ghostStateSha256: ghost, databaseName: 'proxy', serverUuid: 'server', cutoffUtc: '2025-01-01T00:00:00.000Z',
         expected: { B: 1, M: 2, E: 0, N: 0 } }, {
-        B: [{ id: 'b', ...scope, created }], M: ['m1', 'm2'].map(id => ({ id, messageId: `ses:${id}`, newsletterBatchId: 'b', created })), E: [], N: []
+        B: [{ id: 'b', ...scope, created }], M: ['m1', 'm2'].map(id => ({ id, messageId: `ses:${id}`, newsletterBatchId: 'b', created, digest: hash('one recipient') })), E: [], N: []
     })
 }
 
@@ -41,6 +41,8 @@ export class Model implements JournalDatabase<FakeTx> {
     attempted?: (kind: string) => void
     holdingClaim?: (kind: string) => Promise<void>
     timeout = 50
+    mdlTimeout = 31536000
+    ignoreMdlSet = false
     isolationLevel = 'REPEATABLE-READ'
     readOnly = 0
     ignoreSet = false
@@ -72,7 +74,7 @@ export class Model implements JournalDatabase<FakeTx> {
                 if (q === 'SELECT ordinal FROM NewsletterRetentionLargeJournal LIMIT 0') return [] as R
                 if (q.startsWith('SELECT c.COLUMN_NAME AS col,')) return ['planSha256','entrySha256','status','siteId','batchId']
                     .map((col,i) => ({ col, coll:i < 3 ? 'ascii_bin' : 'utf8mb4_unicode_ci', engine:'InnoDB' })) as R
-                if (q.includes('@@session.innodb_lock_wait_timeout')) return [{ sessionId:this.sessionId, lockSeconds:this.timeout,
+                if (q.includes('@@session.innodb_lock_wait_timeout')) return [{ sessionId:this.sessionId, lockSeconds:this.timeout, mdlSeconds:this.mdlTimeout,
                     isolationLevel:this.isolationLevel, readOnly:this.readOnly, nowUtc:this.now }] as R
                 if (q.startsWith('SELECT ? FROM ? LIMIT 0')) return [] as R
                 if (q === 'SELECT id FROM ? WHERE ? LIMIT 1') {
@@ -116,7 +118,11 @@ export class Model implements JournalDatabase<FakeTx> {
             $executeRaw: async (template, ...v) => {
                 const q = norm(template)
                 sql.push(q)
-                if (q === 'SET SESSION innodb_lock_wait_timeout = 1') { if (!this.ignoreSet) this.timeout = 1; return 0 }
+                if (q === 'SET SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1' || q === 'SET SESSION lock_wait_timeout = 1') {
+                    if (q.includes('innodb_lock_wait_timeout') && !this.ignoreSet) this.timeout = 1
+                    if (!this.ignoreMdlSet) this.mdlTimeout = 1
+                    return 0
+                }
                 if (q.startsWith('INSERT INTO NewsletterRetentionLargeJournal')) {
                     expect(q).toContain('UTC_TIMESTAMP(3)')
                     const status = q.includes('siteId, batchId') ? String(v[5]) : 'pending'

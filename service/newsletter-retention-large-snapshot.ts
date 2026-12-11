@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { Prisma, type PrismaClient } from '../lib/generated/index.js'
 import { readGhostSnapshotFile } from './newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from './newsletter-retention-ghost-state.mjs'
-import { normalizePartSize, sealPlan, type LargePlanScope } from './newsletter-retention-large-plan.js'
+import { normalizePartSize, sealAttestedPlan, type LargePlanScope } from './newsletter-retention-large-plan.js'
 
 type Tx = Pick<Prisma.TransactionClient, '$queryRaw'>
 type GhostPins = Parameters<typeof readGhostSnapshotFile>[1]
@@ -189,7 +189,7 @@ async function selectAndSeal(tx: Tx, scope: LargePlanScope, cutoff: Date, ghost:
         WHERE newsletterBatchId IN (${Prisma.join(keys.map(k => bindKey(k, coll)))}) ${after('newsletterBatchId', last, coll)} ORDER BY newsletterBatchId, id LIMIT ${limit}`,
         (r, keys) => check(keys.has(r.newsletterBatchId) && key(r.messageId) && digest(r.digest) && r.digest !== emptyDigest))
     const messages = await children('NewsletterMessages', scope.expected.M), errors = await children('NewsletterErrors', scope.expected.E)
-    const project = (r: Child) => ({ id: r.id, newsletterBatchId: r.newsletterBatchId, messageId: r.messageId, created: oldDate(r.created, cutoff) })
+    const project = (r: Child) => ({ id: r.id, newsletterBatchId: r.newsletterBatchId, messageId: r.messageId, digest: r.digest, created: oldDate(r.created, cutoff) })
     const M = messages.map(project), E = errors.map(project)
     const mids = M.map(r => r.messageId), eids = E.map(r => r.messageId), ids = [...mids, ...eids]
     check(new Set(ids).size === ids.length)
@@ -202,7 +202,7 @@ async function selectAndSeal(tx: Tx, scope: LargePlanScope, cutoff: Date, ghost:
         SELECT ${hexColumns(eventKeys)}, ${datetime('timestamp')} AS timestamp, ${datetime('created')} AS created
         FROM ${access('NewsletterNotifications', 'messageId')} WHERE messageId IN (${Prisma.join(keys.map(k => bindKey(k, coll)))}) ${after('messageId', last, coll)}
         ORDER BY messageId, id LIMIT ${limit}`, (r, keys) => check(keys.has(r.messageId) && key(r.notificationId) && key(r.type)))
-    const N = events.map(r => ({ id: r.id, notificationId: r.notificationId, messageId: r.messageId,
+    const N = events.map(r => ({ id: r.id, notificationId: r.notificationId, messageId: r.messageId, type: r.type,
         created: oldDate(r.created, cutoff), timestamp: oldDate(r.timestamp, cutoff) }))
     const nids = N.map(r => r.notificationId); check(new Set(nids).size === nids.length)
     await absent(tx, coll, 'NewsletterNotificationOrphan', 'notificationId', nids)
@@ -221,7 +221,7 @@ async function selectAndSeal(tx: Tx, scope: LargePlanScope, cutoff: Date, ghost:
         const state = outcomes.get(g.digest)
         check(state && state.delivered === (g.deliveredAt?.slice(0, 19) ?? null) && state.failed === (g.failedAt?.slice(0, 19) ?? null))
     }
-    return sealPlan(scope, { B, M, E, N })
+    return sealAttestedPlan(scope, { B, M, E, N })
 }
 const emptyDigest = sha('')
 

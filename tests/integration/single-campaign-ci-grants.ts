@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 
 // SHOW GRANTS can include an authentication hash on MariaDB. Never dump its rows.
-export function assertExactCiGrants(rows: string[], principal: string) {
+export function assertExactCiGrants(rows: string[], principal: string, database = 'mailgun_ci') {
+    assert.match(database, /^[a-z][a-z0-9_]{1,63}$/)
     const shapes = rows.map(row => {
         const [left, right] = row.split(' TO ')
         // Only MariaDB's optional native password hash on the no-privilege marker
@@ -13,12 +14,12 @@ export function assertExactCiGrants(rows: string[], principal: string) {
     })
     assert.deepEqual(shapes.sort(), [
         'GRANT USAGE ON *.*',
-        'GRANT SELECT, DELETE ON mailgun_ci.NewsletterBatch',
-        'GRANT SELECT, DELETE ON mailgun_ci.NewsletterMessages',
-        'GRANT SELECT, DELETE ON mailgun_ci.NewsletterErrors',
-        'GRANT SELECT, DELETE ON mailgun_ci.NewsletterNotifications',
-        'GRANT SELECT, INSERT, UPDATE ON mailgun_ci.NewsletterRetentionLargeJournal',
-        'GRANT SELECT ON mailgun_ci.NewsletterNotificationOrphan',
-        'GRANT SELECT (id, messageId) ON mailgun_ci.SystemMails',
+        `GRANT SELECT, DELETE ON ${database}.NewsletterBatch`,
+        `GRANT SELECT, DELETE ON ${database}.NewsletterMessages`,
+        `GRANT SELECT, DELETE ON ${database}.NewsletterErrors`,
+        `GRANT SELECT, DELETE ON ${database}.NewsletterNotifications`,
+        `GRANT SELECT, INSERT, UPDATE ON ${database}.NewsletterRetentionLargeJournal`,
+        `GRANT SELECT ON ${database}.NewsletterNotificationOrphan`,
+        `GRANT SELECT (id, messageId) ON ${database}.SystemMails`,
     ].sort())
 }

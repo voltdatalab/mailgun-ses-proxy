@@ -14,12 +14,12 @@ import { batchId, created, fixture, hash, mark, Model, type FakeTx, type Options
 vi.mock('../../service/newsletter-retention-large-residual.js', () => ({ assertLargeResidual: vi.fn(), deleteLargePart: vi.fn() }))
 const clean: string[] = []
 afterEach(async () => { vi.resetAllMocks(); await Promise.all(clean.splice(0).map(p => rm(p, { recursive:true, force:true }))) })
-async function scenario() {
+async function scenario(attested = true) {
     const w = new Model(), r = new Model(), ids = new WeakMap<object, 'reader' | 'writer'>()
     r.sessionId = BigInt(2)
     const pins = { campaignSha256:hash(batchId), databaseName:'ghost', serverUuid:'ghost-id', expected:{ recipients:1, delivered:1, failed:0, opened:0 } }
     const recipients = [{ digest:hash('one recipient'), deliveredAt:created.toISOString(), failedAt:null, openedAt:null }]
-    const plan = fixture('manifest', ghostStateSha256(pins, {totals:pins.expected,recipients}))
+    const plan = fixture('manifest', ghostStateSha256(pins, {totals:pins.expected,recipients}), undefined, attested)
     const dir = await mkdtemp(join(tmpdir(),'executor-')); clean.push(dir)
     r.now = new Date(Date.now() - 3_000); w.now = new Date(r.now.getTime() + 2_000)
     const flags = { paused:false, stale:false, drift:false, loseNextPartAck:false, loseCloseAck:false, loseSuspendAck:false }
@@ -64,6 +64,12 @@ async function scenario() {
 }
 
 describe('single-lane large executor (offline)', () => {
+    it('inspects but cannot execute an otherwise valid legacy journal', async () => {
+        const f = await scenario(false)
+        await expect(f.run()).rejects.toThrow('PAUSE verified; suspended')
+        expect(f.w.state.journal.map(r => r.status)).toEqual(['suspended','pending','pending'])
+        expect(assertLargeResidual).not.toHaveBeenCalled(); expect(deleteLargePart).not.toHaveBeenCalled()
+    })
     it('verifies partial, resumes only from a proved prefix, closes, and re-verifies a terminal receipt without replay', async () => {
         const f = await scenario()
         expect(await f.run()).toEqual({ state:'partial', committedThisRun:1, committedParts:1 })
@@ -76,10 +82,14 @@ describe('single-lane large executor (offline)', () => {
         expect(f.ghost.collect).toHaveBeenCalledTimes(5); expect(f.w.state.journal[0].finalEvidenceJson).toBe(evidence)
         expect(deleteLargePart).toHaveBeenCalledTimes(2); expect(f.control.pause).not.toHaveBeenCalled(); expect(f.disconnect).toHaveBeenCalledTimes(3)
         for (const { options, sql } of f.w.transactions) {
-            expect(sql[0]).toBe('SET SESSION innodb_lock_wait_timeout = 1'); expect(sql[1]).toContain('@@session.innodb_lock_wait_timeout')
+            expect(sql[0]).toBe('SET SESSION innodb_lock_wait_timeout = 1, SESSION lock_wait_timeout = 1')
+            expect(sql[1]).toContain('@@session.innodb_lock_wait_timeout'); expect(sql[1]).toContain('@@session.lock_wait_timeout')
             expect(sql.filter(q => q.startsWith('SET '))).toHaveLength(1)
             expect(options.isolationLevel).toBe('RepeatableRead')
             if (sql.some(q => q.includes("SET status = 'committed'"))) expect(options).toMatchObject({maxWait:1000,timeout:7000})
+        }
+        for (const { sql } of f.r.transactions) {
+            expect(sql[0]).toBe('SET SESSION lock_wait_timeout = 1'); expect(sql[1]).toContain('@@session.lock_wait_timeout')
         }
     })
     it.each(['already paused','suspended','manifest','stale Ghost','Ghost drift','invalid limit'] as const)('does not execute on %s', async which => {
@@ -93,14 +103,18 @@ describe('single-lane large executor (offline)', () => {
         expect(f.w.state.journal[0]).toMatchObject({status:'suspended',stateVersion:1}); expect(deleteLargePart).not.toHaveBeenCalled()
         expect(f.flags.paused).toBe(true); expect(f.disconnect).toHaveBeenCalledOnce()
     })
-    it.each(['same connection','non-RR','wrong timeout','wrong primary'] as const)('rejects %s before the first journal lock', async which => {
+    it.each(['same connection','non-RR','wrong timeout','wrong writer MDL','wrong reader MDL','wrong primary'] as const)('rejects %s before the first journal lock', async which => {
         const f = await scenario()
         if (which === 'same connection') f.w.sessionId = f.r.sessionId
         if (which === 'non-RR') f.w.isolationLevel = 'READ-COMMITTED'
         if (which === 'wrong timeout') f.w.ignoreSet = true
+        if (which === 'wrong writer MDL') f.w.ignoreMdlSet = true
+        if (which === 'wrong reader MDL') f.r.ignoreMdlSet = true
         if (which === 'wrong primary') f.w.readOnly = 1
         await expect(f.run()).rejects.toThrow('PAUSE verified; suspension unverified')
-        expect(f.w.transactions.every(t => !t.sql.some(q => q.includes('FOR UPDATE')))).toBe(true); expect(deleteLargePart).not.toHaveBeenCalled()
+        expect(f.w.transactions.every(t => !t.sql.some(q => q.includes('NewsletterRetentionLargeJournal')))).toBe(true)
+        if (which === 'wrong reader MDL') expect(f.r.transactions.every(t => !t.sql.some(q => q.includes('NewsletterRetentionLargeJournal')))).toBe(true)
+        expect(deleteLargePart).not.toHaveBeenCalled()
     })
     it.each(['generation','duplicate'] as const)('fences intervening %s after the independent snapshot but before mutation', async which => {
         const f = await scenario(), collect = f.ghost.collect.getMockImplementation()!
@@ -142,6 +156,16 @@ describe('single-lane large executor (offline)', () => {
         vi.mocked(assertLargeResidual).mockImplementation(async (...args) => { await prove(...args); if (f.calls.at(-1) === 'reader:1') throw Error('private residual') })
         await expect(f.run(2)).rejects.toThrow('PAUSE verified; suspended')
         expect(deleteLargePart).toHaveBeenCalledOnce(); expect(f.w.state.journal.map(r => r.status)).toEqual(['suspended','committed','pending'])
+    })
+    it('retains the committed prefix and pauses if readback cannot bound its new session MDL wait', async () => {
+        const f = await scenario(), del = vi.mocked(deleteLargePart).getMockImplementation()!
+        vi.mocked(deleteLargePart).mockImplementationOnce(async (...args) => {
+            const n = await del(...args); f.r.mdlTimeout = 30; f.r.ignoreMdlSet = true; return n
+        })
+        await expect(f.run(2)).rejects.toThrow('PAUSE verified; suspension unverified')
+        expect(f.w.state.journal.map(r => r.status)).toEqual(['suspended','committed','pending'])
+        for (const t of f.r.transactions.slice(1)) expect(t.sql).toHaveLength(2) // SET + verification, no table open
+        expect(deleteLargePart).toHaveBeenCalledOnce(); expect(f.disconnect).toHaveBeenCalledOnce()
     })
     it('attempts both fences independently and never exports driver data', async () => {
         const f = await scenario(); f.flags.loseSuspendAck = true

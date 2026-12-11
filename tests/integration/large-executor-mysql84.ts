@@ -5,17 +5,20 @@ import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Prisma, type PrismaClient } from '../../lib/generated/index.js'
 import { executeLargePlan } from '../../service/newsletter-retention-large-executor.js'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
 import { persistLargePlan, readLargeJournal } from '../../service/newsletter-retention-large-journal.js'
-import { sealPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
+import { sealAttestedPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
 import { loadLargeCampaignPlan } from '../../service/newsletter-retention-large-snapshot.js'
 import { assertFixture, type Fixture, type Target } from './large-mysql84-fixture.js'
+import { assertExactCiGrants } from './single-campaign-ci-grants.js'
 import { dropCommitAck } from './mysql84/commit-ack.js'
 
-type Input = Fixture & Target & { observer: PrismaClient; ghostTarget: Target; makeClient: (path?: string) => PrismaClient; collation: string }
+type Input = Fixture & Target & { observer: PrismaClient; ghostTarget: Target; makeClient: (path?: string) => PrismaClient; collation: string
+    restricted: { user: string; client: () => PrismaClient } }
 type Tx = Prisma.TransactionClient
 const sha = (s: string | Buffer) => createHash('sha256').update(s).digest('hex')
 const created = new Date('2020-03-20T12:00:00.321Z'), cutoffUtc = '2021-01-01T00:00:00.000Z'
@@ -87,12 +90,17 @@ async function seed(f: Input, ghostDb: PrismaClient, name: string, full = false)
     const expected = { B: B.length, M: M.length, E: E.length, N: N.length }
     const scope = { databaseName: f.database, serverUuid: f.uuid, siteId, batchId, campaignSha256, manifestSha256, cutoffUtc,
         ghostStateSha256: ghostStateSha256(pins, { recipients, totals: pins.expected }), expected, partSize: 500 as const }
-    const oracle = sealPlan(scope, { B, M, E, N })
+    const withDigest = (r: LargePlanRows['M'][number]) => ({ ...r, digest: sha(address(r.id)) })
+    const oracle = sealAttestedPlan(scope, { B, M: M.map(withDigest), E: E.map(withDigest), N })
     const plan = await loadLargeCampaignPlan({ proxy: reader, scope, ghost: { path: await ghost.collect(), pins }, priorPlanSha256: oracle.planSha256 })
     assert.deepEqual(plan, oracle); await persistLargePlan(writer, plan)
     const pauseFile = join(f.dir, `${name}.fixture-paused`)
     const control = { isPaused: async () => existsSync(pauseFile), pause: async () => { await writeFile(pauseFile, 'paused\n', { mode: 0o600 }) } }
-    const run = (maxParts: number, w = f.makeClient(), r = reader) => executeLargePlan({ writer: w, reader: r, ghost, control, maxParts, planSha256: plan.planSha256, manifestSha256 })
+    const run = async (maxParts: number, w = f.makeClient(), suppliedReader?: PrismaClient) => {
+        const r = suppliedReader ?? f.makeClient()
+        try { return await executeLargePlan({ writer: w, reader: r, ghost, control, maxParts, planSha256: plan.planSha256, manifestSha256 }) }
+        finally { if (!suppliedReader) await r.$disconnect() } // writer consumed; never lend the observer connection
+    }
     const read = async () => { const s = await readLargeJournal(reader, plan.planSha256); assert(s); return s }
     return { plan, expected, scope, run, read, control, ghost, files, batchId, B, M, E, N }
 }
@@ -127,7 +135,7 @@ function observe(db: PrismaClient, hook: Hook): PrismaClient {
                     const arg = args[0] as string | string[] | { sql: string }
                     const sql = (typeof arg === 'string' ? arg : Array.isArray(arg) ? arg.join('?') : arg.sql).replace(/`/g, '').replace(/\s+/g,' ').trim()
                     const partBudget = opts?.isolationLevel === 'RepeatableRead' && Number(opts?.timeout) > 0 && Number(opts?.maxWait) >= 0
-                        && Number(opts?.timeout) + Number(opts?.maxWait) <= 8000
+                        && Number(opts?.timeout) <= 7000 && Number(opts?.timeout) + Number(opts?.maxWait) <= 8000
                     if (deletes.test(sql)) assert(partBudget, 'application DELETE outside bounded RR part transaction')
                     return hook(tx, sql, () => Reflect.apply(method, tx, args),partBudget)
                 }
@@ -157,8 +165,44 @@ async function waitGraph(db: PrismaClient, waiter: bigint, holder: bigint, table
     assert.fail('expected InnoDB waiter, blocker, index and record not observed')
 }
 
+const mutable = ['event-type','old-event-time','message-recipient','error-recipient'] as const
+type Mutable = typeof mutable[number]
+async function changeParity(db: PrismaClient, s: Seed, name: Mutable, firstParent: boolean) {
+    const parent = s.B[firstParent ? 0 : s.B.length - 1].id
+    const m = s.M.find(r => r.newsletterBatchId === parent)!, e = s.E.find(r => r.newsletterBatchId === parent)!
+    const n = s.N.find(r => r.messageId === m.messageId && r.type === 'failed')!
+    const changed = name === 'event-type' ? await db.$executeRaw`UPDATE NewsletterNotifications SET type='delivered' WHERE id=${n.id}` :
+        name === 'old-event-time' ? await db.$executeRaw`UPDATE NewsletterNotifications SET timestamp=timestamp + INTERVAL 1 SECOND WHERE id=${n.id}` :
+        name === 'message-recipient' ? await db.$executeRaw`UPDATE NewsletterMessages SET toEmail='different@example.invalid' WHERE id=${m.id}` :
+        await db.$executeRaw`UPDATE NewsletterErrors SET toEmail='different@example.invalid' WHERE id=${e.id}`
+    assert.equal(changed, 1)
+}
+// After a clean writer RR view, commit the in-place change immediately BEFORE
+// the current read. For N the owner is a separate current FOR SHARE on M.
+async function lockedParity(f: Input, ghostDb: PrismaClient, name: Mutable) {
+    const s = await seed(f, ghostDb, 'locked-'+name), db = f.observer
+    if (name === 'error-recipient') assert.equal((await s.run(1)).state, 'partial') // E is next
+    const prior = await s.read(), target = name === 'message-recipient' ? 'NewsletterMessages' :
+        name === 'error-recipient' ? 'NewsletterErrors' : 'NewsletterNotifications'
+    let changed = 0, currentReads = 0, deletesIssued = 0, before: Awaited<ReturnType<typeof source>> | undefined
+    const watched = observe(f.db, async (_tx, sql, issue) => {
+        if (sql.includes(`FROM ${target} AS t FORCE INDEX`) && /FOR (SHARE|UPDATE)$/.test(sql)) {
+            assert.equal(changed++,0); await changeParity(db,s,name,true); before = await source(db,s)
+            const current = await issue() as { idHex: string; typeHex?: string; eventTime?: string; digest?: string }[]
+            const id = name === 'message-recipient' ? s.M[0].id : name === 'error-recipient' ? s.E[0].id : s.N[0].id
+            const row = current.find(r => r.idHex === Buffer.from(id).toString('hex').toUpperCase()); assert(row)
+            assert(name === 'event-type' ? row.typeHex === Buffer.from('delivered').toString('hex').toUpperCase() :
+                name === 'old-event-time' ? row.eventTime === '2020-03-20T12:00:01.321000Z' : row.digest === sha('different@example.invalid'))
+            currentReads++; return current
+        }
+        if (deletes.test(sql)) deletesIssued++
+        return issue()
+    })
+    await assert.rejects(s.run(1,watched)); assert.equal(changed,1); assert.equal(currentReads,1); assert.equal(deletesIssued,0)
+    await suspended(s,prior.receipts); assert(before && isDeepStrictEqual(await source(db,s),before))
+}
 const adverse = ['new-parent','old-event','late-event','late-insert','old-orphan','late-orphan-deleted-ses',
-    'equal-count-key','case-only-link','ghost-same-totals'] as const
+    'equal-count-key','case-only-link','ghost-same-totals', ...mutable] as const
 async function drift(f: Input, ghostDb: PrismaClient, name: typeof adverse[number]) {
     const s = await seed(f, ghostDb, name), db = f.observer
     // Exercise resume with a real, committed prefix; attack a DIFFERENT parent
@@ -169,6 +213,8 @@ async function drift(f: Input, ghostDb: PrismaClient, name: typeof adverse[numbe
     const b = s.B.at(-1)!, n = s.N.at(-1)!, id = `${s.batchId}-added`
     async function change() {
       switch (name) {
+        case 'event-type': case 'old-event-time': case 'message-recipient': case 'error-recipient':
+            await changeParity(db,s,name,false); break
         case 'new-parent': await db.newsletterBatch.create({ data: { ...b, id, fromEmail, contents } }); break
         case 'old-event': await db.newsletterNotifications.create({ data: { ...n, id, notificationId: id + '-sns', rawEvent } }); break
         case 'late-event': case 'late-insert':
@@ -200,9 +246,10 @@ async function drift(f: Input, ghostDb: PrismaClient, name: typeof adverse[numbe
     })
     await assert.rejects(s.run(1, watched)); await suspended(s, prior.receipts)
     assert(before); assert.equal(injected,name === 'ghost-same-totals' ? 0 : 1)
-    assert.equal(attempted, 0); assert.deepEqual(await source(db, s), before)
+    assert.equal(attempted, 0); assert(isDeepStrictEqual(await source(db,s),before))
     // Fresh caller cannot silently clear either the control or the durable journal stop.
     await assert.rejects(s.run(1)); await suspended(s, prior.receipts)
+    for (const field of mutable) if (name === field) await lockedParity(f,ghostDb,field)
 }
 
 async function targetLock(f: Input, ghostDb: PrismaClient) {
@@ -306,6 +353,72 @@ async function contention(f: Input, ghostDb: PrismaClient, holder: PrismaClient,
     } finally { finish.resolve(); await holding }
 }
 
+// Stage the DDL only after the actual part owns its header and pending row. Observe
+// all three physical sessions on one table; a 1205 alone could be a row timeout.
+async function metadataContention(f: Input, ghostDb: PrismaClient, holder: PrismaClient, ddl: PrismaClient, monitor: PrismaClient) {
+    const s = await seed(f, ghostDb, 'mdl-timeout'), before = await source(f.observer,s), marker = sha(s.batchId)
+    const locked: number[] = []
+    let waits = 0, deletesOrReceipts = 0, elapsed = Infinity, queuedAt = Infinity, errno: unknown
+    let alter: Promise<PromiseSettledResult<number>[]> | undefined, attempt: Promise<void> | undefined
+    try {
+        await holder.$transaction(async hold => {
+            await hold.$queryRaw`SELECT id FROM SystemMails LIMIT 1` // transaction-duration shared MDL
+            const [holding, altering] = await Promise.all([thread(hold), thread(ddl)])
+            async function queue(waiter?: bigint) {
+                const until = performance.now() + 2000
+                do {
+                    const locks = await monitor.$queryRaw<{ owner: bigint; kind: string; status: string }[]>`SELECT /*+ MAX_EXECUTION_TIME(500) */
+                        OWNER_THREAD_ID AS owner, LOCK_TYPE AS kind, LOCK_STATUS AS status FROM performance_schema.metadata_locks
+                        WHERE OBJECT_TYPE='TABLE' AND OBJECT_SCHEMA=DATABASE() AND OBJECT_NAME='SystemMails'`
+                    const has = (id: bigint, status: string, kinds: string[]) => locks.some(l => l.owner === id && l.status === status && kinds.includes(l.kind))
+                    if (has(holding,'GRANTED',['SHARED_READ']) && has(altering,'PENDING',['EXCLUSIVE']) &&
+                        (!waiter || has(waiter,'PENDING',['SHARED_READ','SHARED']))) return
+                    await sleep(10)
+                } while (performance.now() < until)
+                assert.fail('expected SystemMails MDL queue not observed')
+            }
+            const watched = observe(f.db, async (tx, sql, issue, partBudget) => {
+                if (deletes.test(sql) || sql.includes("SET status = 'committed'")) deletesOrReceipts++
+                if (partBudget && sql.includes('FROM NewsletterRetentionLargeJournal') && sql.endsWith('FOR UPDATE')) {
+                    const rows = await issue() as { ordinal: number }[]; locked.push(...rows.map(r => r.ordinal)); return rows
+                }
+                if (!partBudget || !sql.includes('SystemMails') || !sql.endsWith('LIMIT 0')) return issue()
+                assert.deepEqual(locked,[0,1]); assert.equal(waits++,0)
+                const waiter = await thread(tx); assert.equal(new Set([waiter,holding,altering]).size,3)
+                const [limits] = await tx.$queryRaw<{ mdl: bigint; rowSec: bigint }[]>`SELECT @@SESSION.lock_wait_timeout AS mdl, @@SESSION.innodb_lock_wait_timeout AS rowSec`
+                assert.deepEqual([Number(limits.mdl),Number(limits.rowSec)], [1,1])
+                // A server lock timeout rolls back the statement, not necessarily the
+                // transaction. This real marker must disappear with framework rollback.
+                assert.equal(await tx.$executeRaw`INSERT INTO FixtureSealProbe (id) VALUES (${marker})`,1)
+                alter = Promise.allSettled([ddl.$executeRaw`ALTER TABLE SystemMails COMMENT = 'fixture metadata timeout'`])
+                await queue(); queuedAt = performance.now()
+                const [statement, graph] = await Promise.allSettled([issue().finally(() => { elapsed = performance.now()-queuedAt }), queue(waiter)])
+                assert.equal(graph.status,'fulfilled'); assert.equal(statement.status,'rejected')
+                const e = statement.reason
+                errno = e.errno ?? e.meta?.driverAdapterError?.cause?.originalCode ?? e.meta?.code
+                throw e
+            })
+            attempt = assert.rejects(s.run(1,watched), /PAUSE verified; suspended;/)
+            // Even a regression to the server's default MDL wait must release this
+            // test's holder. Never use releasing it as the reason the executor stopped.
+            await Promise.race([attempt, sleep(16_000, undefined, {ref:false}).then(() => assert.fail('executor did not stop with DDL pending'))])
+            assert.equal(waits,1); assert.equal(String(errno),'1205'); assert(elapsed < 8000 && performance.now()-queuedAt < 8000)
+            assert.equal(deletesOrReceipts,0); await suspended(s,[])
+            await f.observer.$transaction(async tx => {
+                assert.deepEqual(await tx.$queryRaw`SELECT ordinal FROM NewsletterRetentionLargeJournal WHERE planSha256=CONVERT(${s.plan.planSha256} USING ascii) COLLATE ascii_bin
+                    AND ordinal IN (0,1) ORDER BY ordinal FOR UPDATE NOWAIT`, [{ordinal:0},{ordinal:1}])
+                assert.deepEqual(await tx.$queryRaw`SELECT id FROM FixtureSealProbe WHERE id=${marker} FOR UPDATE NOWAIT`, [])
+            })
+            await sleep(Math.max(0,8500-(performance.now()-queuedAt))); await queue()
+        }, { timeout:30_000 })
+    } finally {
+        if (alter) assert.equal((await alter)[0].status,'fulfilled', 'queued ALTER must complete after holder release')
+        if (attempt) await attempt
+    }
+    assert.deepEqual(await source(f.observer,s),before)
+    console.log(`Executor MDL: 1205 after ${Math.round(elapsed)}ms; rollback and header release with ALTER pending >8s`)
+}
+
 async function duplicate(f: Input, ghostDb: PrismaClient, contender: PrismaClient, monitor: PrismaClient, independentReader: PrismaClient) {
     const s = await seed(f, ghostDb, 'duplicate'), entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
     const [first, second] = await Promise.all([thread(f.db), thread(contender)])
@@ -390,10 +503,26 @@ async function fullCampaign(f: Input, ghostDb: PrismaClient) {
         if (deletes.test(sql)) { assert.equal(result,plan.parts[dml.length].rowCount); dml.push(Number(result)) }
         return result
     }
+    // Check the actual, single-connection clients used on EVERY window. No fixture
+    // setup rights on either execution lane, not even table-level SELECT on SystemMails.
+    const executionSessions = new Set<string>()
+    const restrictedRun = async (window: number) => {
+        const writer = f.restricted.client(), reader = f.restricted.client()
+        try {
+            for (const db of [writer,reader]) {
+                await assertFixture({ ...f, user:f.restricted.user }, { db, database:f.database })
+                const [lane] = await db.$queryRaw<{ id: bigint; c: string }[]>`SELECT CONNECTION_ID() AS id, @@collation_connection AS c`
+                assert.equal(lane.c,f.collation); assert(!executionSessions.has(String(lane.id))); executionSessions.add(String(lane.id))
+                const grants = await db.$queryRaw<Record<string,string>[]>`SHOW GRANTS`
+                assertExactCiGrants(grants.map(row => Object.values(row)[0]), `${f.restricted.user}@localhost`, f.database)
+            }
+            return await s.run(window, observe(writer,hook), reader)
+        } finally { await Promise.all([writer.$disconnect(),reader.$disconnect()]) }
+    }
     // A verified, bounded partial from one writer; a different physical writer
     // in the following window. The fixture never invokes a receipt writer itself.
     const start = performance.now()
-    assert.equal((await s.run(1, observe(f.db,hook))).state,'partial')
+    assert.equal((await restrictedRun(1)).state,'partial')
     const partial = await s.read(); assert.equal(partial.state,'open'); assert.equal(partial.finalEvidence,null)
     assert.equal(partial.receipts.length,1); assert.equal(partial.nextOrdinal,2)
     const afterOne = await source(f.observer,s), removed = new Set<string>((JSON.parse(plan.parts[0].bodyJson).rows as string[][]).map(([id]) => id))
@@ -402,7 +531,7 @@ async function fullCampaign(f: Input, ghostDb: PrismaClient) {
     const callsBeforeResume = s.files.length
     let count = 1
     while (count < plan.parts.length) {
-        const window = Math.min(16,plan.parts.length-count), result = await s.run(window,observe(f.makeClient(),hook))
+        const window = Math.min(16,plan.parts.length-count), result = await restrictedRun(window)
         count += window; assert.equal(dml.length,count)
         assert.deepEqual(result, { state: count === plan.parts.length ? 'closed' : 'partial', committedThisRun: window, committedParts: count })
     }
@@ -419,12 +548,12 @@ async function fullCampaign(f: Input, ghostDb: PrismaClient) {
     assert.equal(evidence.receiptSha256,sha(JSON.stringify(closed.receipts)))
     // A terminal replay is read-only: prove the result via public API as well as
     // immutable receipt/evidence readback, not merely an unchanged row count.
-    assert.deepEqual(await s.run(1, observe(f.makeClient(),hook)), { state:'closed', committedThisRun:0, committedParts:count })
+    assert.deepEqual(await restrictedRun(1), { state:'closed', committedThisRun:0, committedParts:count })
     assert.equal(dml.length,count); assert.deepEqual(await s.read(),closed)
-    console.log(`Executor scale: ${expected.B} parents, ${children} children, largest parent ${largest} children, ${count} exact receipts; ${Math.round(performance.now()-start)} ms`)
+    console.log(`Executor scale (both lanes on exact grants): ${expected.B} parents, ${children} children, largest parent ${largest} children, ${count} exact receipts; ${Math.round(performance.now()-start)} ms`)
 }
 
-const required = [...adverse, 'target-lock', 'rollback', 'paused-window', 'ack-loss', 'server-timeout', 'duplicate', 'concurrent-ingest', 'final-ghost', 'skew-close-resume']
+const required = [...adverse, 'target-lock', 'rollback', 'paused-window', 'ack-loss', 'server-timeout', 'metadata-timeout', 'duplicate', 'concurrent-ingest', 'final-ghost', 'skew-close-resume']
 export async function exerciseLargeExecutor(f: Input) {
     const ghostDb = f.ghostTarget.db
     assert.notEqual(f.ghostTarget.database,f.database)
@@ -449,11 +578,12 @@ export async function exerciseLargeExecutor(f: Input) {
         await run('paused-window', () => pausedWindow(f,ghostDb))
         await run('ack-loss', () => lostAck(f,ghostDb))
         await run('server-timeout', () => contention(f,ghostDb,contender,monitor))
+        await run('metadata-timeout', () => metadataContention(f,ghostDb,contender,independentReader,monitor))
         await run('duplicate', () => duplicate(f,ghostDb,contender,monitor,independentReader))
         await run('concurrent-ingest', () => arrival(f,ghostDb,contender))
         await run('final-ghost', () => finalGhost(f,ghostDb))
         await run('skew-close-resume', () => fullCampaign(f,ghostDb))
-        assert.deepEqual(done,required); assert.equal(new Set(done).size,18)
-        console.log(`EXECUTOR_SUITE_PASS ${f.collation} ${done.length}/18`)
+        assert.deepEqual(done,required); assert.equal(new Set(done).size,required.length)
+        console.log(`EXECUTOR_SUITE_PASS ${f.collation} ${done.length}/${required.length}`)
     } finally { await Promise.all([contender,monitor,independentReader].map(db => db.$disconnect())) }
 }
