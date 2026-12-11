@@ -2,93 +2,76 @@ import { describe, expect, it, vi, beforeEach } from 'vitest'
 
 const notificationUpsert = vi.hoisted(() => vi.fn())
 const orphanUpsert = vi.hoisted(() => vi.fn())
+const systemUpsert = vi.hoisted(() => vi.fn())
 
 vi.mock('@/lib/database', () => ({
     prisma: {
         newsletterNotifications: { upsert: notificationUpsert },
         newsletterNotificationOrphan: { upsert: orphanUpsert },
+        systemMailNotifications: { upsert: systemUpsert },
     },
 }))
 
-vi.mock('@/lib/core/aws-utils', () => ({}))
+import { parseNotificationEvent } from '@/lib/core/aws-utils'
 
-import { isNewsletterNotificationForeignKeyError, saveNewsletterNotification, saveNewsletterNotificationOrphan } from '@/service/database/db'
+import { isNewsletterNotificationForeignKeyError, saveNewsletterNotification, saveNewsletterNotificationOrphan, saveSystemEmailEvent } from '@/service/database/db'
 
 beforeEach(() => {
     vi.clearAllMocks()
 })
 
 describe('service/database/db newsletter notification persistence', () => {
-    it('saves newsletter notifications with only the tracked event fields', async () => {
-        const event = {
-            notificationId: 'notif-1',
-            messageId: 'message-1',
-            type: 'delivery',
-            timestamp: new Date('2026-01-01T00:00:00.000Z'),
-            raw: '{"eventType":"Delivery"}',
-        } as any
+    const timestamp = new Date('2026-01-01T00:00:00.000Z')
+    const fields = { notificationId: 'notif-1', messageId: 'message-1', timestamp }
 
+    function body(eventType: string, sns: boolean, tag = 'ghost-email') {
+        const direct = JSON.stringify({ eventType, mail: {
+            messageId: fields.messageId, timestamp, tags: { [tag]: ['true'] },
+            headers: [{ name: 'Subject', value: 'Not for the compact row' }],
+        } })
+        return sns ? JSON.stringify({ Type: 'Notification', Message: direct }) : direct
+    }
+
+    it.each([
+        ['Delivery', false, 'delivered', '{}'],
+        ['Bounce', true, 'failed', JSON.stringify({ Type: 'Notification', Message: '{"eventType":"Bounce"}' })],
+        ['unrecognized'.repeat(1000), false, 'unknown', '{}'],
+    ] as const)('compacts the linked event but retains the full diagnostic orphan (case %#)', async (eventType, sns, type, rawEvent) => {
+        const event = parseNotificationEvent(fields.notificationId, body(eventType, sns))
         await saveNewsletterNotification(event)
+        await saveNewsletterNotificationOrphan(event)
 
-        expect(notificationUpsert).toHaveBeenCalledOnce()
-        expect(notificationUpsert).toHaveBeenCalledWith({
-            where: { notificationId: 'notif-1' },
-            create: {
-                messageId: 'message-1',
-                notificationId: 'notif-1',
-                rawEvent: '{"eventType":"Delivery"}',
-                timestamp: new Date('2026-01-01T00:00:00.000Z'),
-                type: 'delivery',
-            },
-            update: {
-                messageId: 'message-1',
-                notificationId: 'notif-1',
-                rawEvent: '{"eventType":"Delivery"}',
-                timestamp: new Date('2026-01-01T00:00:00.000Z'),
-                type: 'delivery',
-            },
+        const where = { notificationId: fields.notificationId }
+        const create = { ...fields, type, rawEvent }
+        expect(notificationUpsert).toHaveBeenCalledExactlyOnceWith({ where, create, update: {} })
+        expect(orphanUpsert).toHaveBeenCalledExactlyOnceWith({
+            where, create: { ...create, rawEvent: event.raw, reason: 'missing_parent' }, update: {},
         })
     })
 
-    it('saves newsletter orphans with a fixed missing_parent reason and no FK fields', async () => {
-        const event = {
-            notificationId: 'notif-2',
-            messageId: 'message-2',
-            type: 'bounce',
-            timestamp: new Date('2026-01-01T00:00:00.000Z'),
-            raw: '{"eventType":"Bounce"}',
-        } as any
-
-        await saveNewsletterNotificationOrphan(event)
-
-        expect(orphanUpsert).toHaveBeenCalledOnce()
-        expect(orphanUpsert).toHaveBeenCalledWith({
-            where: { notificationId: 'notif-2' },
-            create: {
-                messageId: 'message-2',
-                notificationId: 'notif-2',
-                rawEvent: '{"eventType":"Bounce"}',
-                reason: 'missing_parent',
-                timestamp: new Date('2026-01-01T00:00:00.000Z'),
-                type: 'bounce',
-            },
-            update: {
-                messageId: 'message-2',
-                notificationId: 'notif-2',
-                rawEvent: '{"eventType":"Bounce"}',
-                reason: 'missing_parent',
-                timestamp: new Date('2026-01-01T00:00:00.000Z'),
-                type: 'bounce',
-            },
+    it.each([
+        [saveNewsletterNotification, notificationUpsert],
+        [saveNewsletterNotificationOrphan, orphanUpsert],
+    ] as const)('leaves a full pre-compaction row intact on redelivery (writer %#)', async (save, upsert) => {
+        const raw = body('Bounce', true)
+        const stored = { ...fields, type: 'failed', rawEvent: raw }
+        const before = { ...stored }
+        upsert.mockImplementationOnce(({ where, update }) => {
+            expect(where).toEqual({ notificationId: stored.notificationId })
+            return Object.assign(stored, update)
         })
-        expect(Object.keys(orphanUpsert.mock.calls[0][0].create).sort()).toEqual([
-            'messageId',
-            'notificationId',
-            'rawEvent',
-            'reason',
-            'timestamp',
-            'type',
-        ])
+        await save(parseNotificationEvent(stored.notificationId, raw))
+        expect(upsert).toHaveBeenCalledOnce()
+        expect(stored).toEqual(before)
+    })
+
+    it.each([false, true])('keeps transactional create and update raw byte-for-byte (SNS: %s)', async (sns) => {
+        const raw = body('Bounce', sns, 'transactional-email')
+        await saveSystemEmailEvent(parseNotificationEvent(fields.notificationId, raw))
+        const data = { ...fields, type: 'failed', rawEvent: raw }
+        expect(systemUpsert).toHaveBeenCalledExactlyOnceWith({
+            where: { notificationId: fields.notificationId }, create: data, update: data,
+        })
     })
 
     it('only classifies Prisma P2003 known request errors as missing-parent FK races', () => {
