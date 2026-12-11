@@ -11,7 +11,7 @@ jobs:
   retention-mysql84:
     name: Retention / MySQL 8.4.7
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -36,28 +36,39 @@ jobs:
           image=$(<"$context/image.id")
           [[ $image =~ ^sha256:[a-f0-9]{64}$ ]]
           printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
-      - name: Run journal tests against all three connection collations
+      - name: Require journal and executor suites for all three connection collations
         shell: bash
         env:
           IMAGE_ID: ${{ steps.fixture.outputs.image }}
         run: |
           set -euo pipefail
+          report=$(mktemp "$RUNNER_TEMP/executor.XXXXXXXX")
+          trap 'rm -f -- "$report"' EXIT
+          failed=0
           for collation in utf8mb4_0900_ai_ci utf8mb4_unicode_ci latin1_swedish_ci; do
             echo "Testing connection collation $collation"
-            env -i HOME=/nonexistent /usr/bin/docker --config /nonexistent --host unix:///var/run/docker.sock \
+            if ! env -i HOME=/nonexistent /usr/bin/docker --config /nonexistent --host unix:///var/run/docker.sock \
               run --pull=never --rm --init --network none --read-only --cap-drop ALL \
               --security-opt no-new-privileges --user mysql \
               --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=2g \
               --tmpfs /var/lib/mysql:rw,nosuid,nodev,size=1m -w /fixture \
               --entrypoint /usr/local/bin/bun "$IMAGE_ID" --no-env-file \
-              tests/integration/retention-large-journal-mysql84.integration.ts --disposable-mysql84 "$collation"
+              tests/integration/retention-large-journal-mysql84.integration.ts --disposable-mysql84 "$collation" | tee "$report"; then failed=1; fi
+            # Missing import, accidentally skipped hook, duplicate suite invocation: fail.
+            if [[ $(grep -Fxc "EXECUTOR_SUITE_PASS $collation 18/18" "$report") != 1 ]]; then failed=1; fi
           done
+          exit "$failed"
 
   single-campaign-mysql84:
-    name: Restricted single campaign / MySQL 8.4.7
+    name: Restricted single campaign / MySQL 8.4.7 / ${{ matrix.collation }}
+    strategy:
+      fail-fast: false
+      matrix:
+        collation: [utf8mb4_0900_ai_ci, utf8mb4_unicode_ci, latin1_swedish_ci]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
+      RETENTION_CI_COLLATION: ${{ matrix.collation }}
       DATABASE_URL: mysql://ci:ci-password@127.0.0.1:3306/mailgun_ci
     services:
       database:
@@ -129,12 +140,16 @@ jobs:
           jq -es --arg suite "$GITHUB_WORKSPACE/$suite" '
             length == 1 and (.[0] | .success == true and (.testResults | length == 1) and
               (.testResults[0] | .name == $suite and .status == "passed" and
-                (.assertionResults | length == 11 and all(.[]; .status == "passed") and
+                (.assertionResults | length == 15 and all(.[]; .status == "passed") and
                   (map(.title) | sort) == ([
                     "preflight preserves all rows; apply commits and verifies only the selected campaign",
                     "campaign-key race: runSingleCampaign commits",
                     "campaign-key race: persistLargePlan commits",
                     "campaign-key race: blocked Serializable small claim precedes the large part inserts",
+                    "simulate skips a committed open reservation without writing",
+                    "simulate skips a committed small_done reservation without writing",
+                    "forced deadlock on the small header",
+                    "forced deadlock on the large part",
                     "SystemMails source collision refuses both preflight and apply",
                     "NewsletterNotificationOrphan source collision refuses both preflight and apply",
                     "file preflight checks actual proxy parity; a file cannot certify Ghost after commit",
@@ -145,14 +160,14 @@ jobs:
                   ] | sort))))
           ' "$report" >/dev/null
       - name: Historical executor — require committed claim and rollback after child DELETE
-        if: ${{ !cancelled() && steps.restricted.outcome == 'success' }}
+        if: ${{ !cancelled() && matrix.collation == 'utf8mb4_0900_ai_ci' && steps.restricted.outcome == 'success' }}
         env:
           RETENTION_HISTORICAL_DB_CI: '1'
           RETENTION_HISTORICAL_DB_ENGINE: mysql84
           RETENTION_CI_PASSWORD: ${{ steps.restricted.outputs.password }}
         run: node scripts/test-retention-historical-db.mjs
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: ${{ always() && hashFiles('artifacts/retention-historical-db-report.json') != '' }}
+        if: ${{ always() && matrix.collation == 'utf8mb4_0900_ai_ci' && hashFiles('artifacts/retention-historical-db-report.json') != '' }}
         with:
           name: mysql84-retention-historical-db-report
           path: artifacts/retention-historical-db-report.json

@@ -12,6 +12,7 @@ import { PrismaMariaDb } from '@prisma/adapter-mariadb'
 import { Prisma, PrismaClient } from '../../lib/generated/index.js'
 import { applyLargeJournalPart, persistLargePlan, readLargeJournal, suspendLargeJournal, resumeLargeJournal, JournalCommitUnknown, JournalHeaderDeadlock, type JournalDatabase, type ScopedPartMutation } from '../../service/newsletter-retention-large-journal.js'
 import { sealPlan, type SealedPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
+import { exerciseLargeExecutor } from './large-executor-mysql84.js'
 import { exerciseLargeMigrations } from './large-migrations-mysql84.js'
 import { exerciseReservations, isLargeReservationConflict } from './large-reservations-mysql84.js'
 import { exerciseLargeSnapshot } from './large-snapshot-mysql84.js'
@@ -287,7 +288,8 @@ async function run() {
         const bootstrap = [ `CREATE USER '${user}'@'localhost' IDENTIFIED BY '${password}';`, ...[database, preapplied].flatMap(name => [
             `CREATE DATABASE ${name} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;`,
             `GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON ${name}.* TO '${user}'@'localhost';`
-        ]), `GRANT SELECT ON performance_schema.data_locks TO '${user}'@'localhost';` ]
+        ]), `GRANT SELECT ON performance_schema.data_locks TO '${user}'@'localhost';`,
+            `GRANT SELECT ON performance_schema.data_lock_waits TO '${user}'@'localhost';` ]
         writeFileSync(init, bootstrap.join('\n') + '\n', { flag: 'wx', mode: 0o600 })
         const child = spawn(mysqld, [...args, `--init-file=${init}`, `--log-error=${log}`], { ...opts, stdio: 'ignore' })
         const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
@@ -327,6 +329,7 @@ async function run() {
                 console.log('PASS: large snapshot / live drift / source isolation')
                 await exerciseReservations({ ...fixture, ...target, observer })
                 await exercise(writer, observer, database, uuid, dir, client)
+                await exerciseLargeExecutor({ ...fixture, ...target, observer, ghostTarget: { db: migrated, database: preapplied }, makeClient: client, collation })
                 const tables = await observer.$queryRaw<{ name: string; coll: string }[]>`SELECT TABLE_NAME AS name, TABLE_COLLATION AS coll
                     FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND (TABLE_NAME LIKE 'Newsletter%' OR TABLE_NAME = 'FixtureKey')`
                 assert(tables.some(t => t.name === 'FixtureKey') && ['NewsletterBatch','NewsletterMessages','NewsletterErrors','NewsletterNotifications',
@@ -343,7 +346,7 @@ async function run() {
 
 void run().then(() => console.log(`PASS: MySQL 8.4.7 journal, connection ${process.argv[3]}`)).catch(error => {
     // Print the failure location, not a driver/assertion message containing inputs.
-    const location = error instanceof Error && error.stack?.match(/(?:retention-large-journal-mysql84\.integration|large-(?:migrations|reservations|snapshot)-mysql84|large-mysql84-fixture|commit-ack)\.ts:\d+(?::\d+)?/)?.[0]
+    const location = error instanceof Error && error.stack?.match(/(?:retention-large-journal-mysql84\.integration|large-(?:migrations|reservations|snapshot|executor)-mysql84|large-mysql84-fixture|commit-ack)\.ts:\d+(?::\d+)?/)?.[0]
     console.error(`FAIL: disposable MySQL 8.4 large journal (${location || 'setup'}); SQL and credentials withheld`)
     process.exitCode = 1
 })
