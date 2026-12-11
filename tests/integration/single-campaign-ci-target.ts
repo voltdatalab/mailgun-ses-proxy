@@ -8,7 +8,11 @@ export function singleCampaignCiTarget(env: Readonly<Record<string, string | und
     const url = URL.canParse(env.DATABASE_URL ?? '') ? new URL(env.DATABASE_URL!) : null
     if (!url || url.protocol !== 'mysql:' || url.hostname !== '127.0.0.1' || url.port !== '3306' || url.pathname !== '/mailgun_ci'
         || url.username !== 'ci' || !url.password || url.search || url.hash) throw new Error('refusing non-fixture database target')
-    // Never forward a URL or accept adapter options from the environment.
+    const collation = job === 'single-campaign-mysql84' ? env.RETENTION_CI_COLLATION : undefined
+    if (job === 'single-campaign-mysql84' && !['utf8mb4_0900_ai_ci', 'utf8mb4_unicode_ci', 'latin1_swedish_ci'].includes(collation ?? '')) {
+        throw new Error('requires a fixed MySQL 8.4.7 fixture collation')
+    }
+    // Never forward a URL or accept arbitrary adapter options from the environment.
     return { engine, versionPattern, connection: { host: '127.0.0.1', port: 3306, database: 'mailgun_ci', user: 'ci',
-        password: decodeURIComponent(url.password), timezone: 'Z', connectionLimit: 1, connectTimeout: 5000, acquireTimeout: 5000 } }
+        ...(collation ? { collation } : {}), password: decodeURIComponent(url.password), timezone: 'Z', connectionLimit: 1, connectTimeout: 5000, acquireTimeout: 5000 } }
 }

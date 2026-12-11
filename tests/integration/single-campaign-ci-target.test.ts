@@ -9,10 +9,18 @@ test.each(['mysql', 'mariadb'])('permits only the fixed fixture in the %s job', 
     expect(singleCampaignCiTarget({ ...env, GITHUB_JOB: engine })).toMatchObject({ engine, connection: { database: 'mailgun_ci', host: '127.0.0.1', user: 'ci' } })
 })
 
+test.each(['utf8mb4_0900_ai_ci', 'utf8mb4_unicode_ci', 'latin1_swedish_ci'])(
+    'pins the restricted MySQL 8.4.7 connector collation to %s', collation => {
+    expect(singleCampaignCiTarget({ ...env, GITHUB_JOB: 'single-campaign-mysql84', RETENTION_CI_COLLATION: collation }).connection.collation).toBe(collation)
+})
+test.each([undefined, '', 'utf8mb4_bin', 'latin1_swedish_ci '])('refuses missing or non-matrix MySQL 8.4.7 collation %#', collation => {
+    expect(() => singleCampaignCiTarget({ ...env, GITHUB_JOB: 'single-campaign-mysql84', RETENTION_CI_COLLATION: collation })).toThrow(/fixture collation/)
+})
+
 test.each([
     ['single-campaign-mysql84', 'mysql', '8.4.7'], ['mysql', 'mysql', '8.0.45'], ['mariadb', 'mariadb', '11.4.8-MariaDB'],
 ])('%s binds both provisioner and test clients to its own server version', (job, engine, version) => {
-    const target = singleCampaignCiTarget({ ...env, GITHUB_JOB: job })
+    const target = singleCampaignCiTarget({ ...env, GITHUB_JOB: job, RETENTION_CI_COLLATION: 'utf8mb4_0900_ai_ci' })
     expect(target.engine).toBe(engine)
     for (const candidate of ['8.0.45', '8.4.7', '8.4.70', '8.4.8', '11.4.8-MariaDB']) {
         expect(target.versionPattern.test(candidate)).toBe(candidate === version)

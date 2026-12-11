@@ -12,6 +12,7 @@ import { PrismaMariaDb } from '@prisma/adapter-mariadb'
 import { Prisma, PrismaClient } from '../../lib/generated/index.js'
 import { applyLargeJournalPart, persistLargePlan, readLargeJournal, suspendLargeJournal, resumeLargeJournal, JournalCommitUnknown, JournalHeaderDeadlock, type JournalDatabase, type ScopedPartMutation } from '../../service/newsletter-retention-large-journal.js'
 import { sealPlan, type SealedPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
+import { exerciseLargeExecutor } from './large-executor-mysql84.js'
 import { exerciseLargeMigrations } from './large-migrations-mysql84.js'
 import { exerciseReservations, isLargeReservationConflict } from './large-reservations-mysql84.js'
 import { exerciseLargeSnapshot } from './large-snapshot-mysql84.js'
@@ -275,8 +276,11 @@ async function run() {
     const init = join(dir, 'bootstrap.sql'), log = join(dir, 'server.log')
     const database = `j${hex(12)}`, user = `u${hex(10)}`, password = hex(32)
     const preapplied = `d${hex(12)}`
+    const setup = { user:`g${hex(10)}`, password:hex(32) }, limited = { user:`e${hex(10)}`, password:hex(32) }
     const args = ['--no-defaults', `--datadir=${data}`, `--socket=${socketPath}`, `--pid-file=${pid}`, `--tmpdir=${dir}`,
         '--character-set-server=utf8mb4', '--collation-server=utf8mb4_0900_ai_ci',
+        '--innodb-buffer-pool-size=768M', '--performance-schema-instrument=transaction=ON',
+        '--performance-schema-consumer-events-transactions-current=ON', '--performance-schema-consumer-events-transactions-history-long=ON',
         '--skip-networking', '--mysqlx=OFF', '--skip-log-bin', '--secure-file-priv=NULL', '--persisted-globals-load=OFF']
     const opts = { cwd: dir, env: { HOME: dir, TMPDIR: dir, TZ: 'UTC', PATH: '/usr/bin:/bin', NODE_ENV: 'test' as const } }
     try {
@@ -287,7 +291,14 @@ async function run() {
         const bootstrap = [ `CREATE USER '${user}'@'localhost' IDENTIFIED BY '${password}';`, ...[database, preapplied].flatMap(name => [
             `CREATE DATABASE ${name} CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;`,
             `GRANT CREATE, ALTER, DROP, INDEX, REFERENCES, SELECT, INSERT, UPDATE, DELETE ON ${name}.* TO '${user}'@'localhost';`
-        ]), `GRANT SELECT ON performance_schema.data_locks TO '${user}'@'localhost';` ]
+        ]), `GRANT SELECT ON performance_schema.data_locks TO '${user}'@'localhost';`,
+            `GRANT SELECT ON performance_schema.data_lock_waits TO '${user}'@'localhost';`,
+            `GRANT SELECT ON performance_schema.events_transactions_history_long TO '${user}'@'localhost';`,
+            `GRANT SELECT ON performance_schema.metadata_locks TO '${user}'@'localhost';`,
+            `CREATE USER '${limited.user}'@'localhost' IDENTIFIED BY '${limited.password}';`,
+            `CREATE USER '${setup.user}'@'localhost' IDENTIFIED BY '${setup.password}';`,
+            // Disposable provisioner only. Column grants cannot be issued until the real tables exist.
+            `GRANT SELECT, INSERT, UPDATE, DELETE ON ${database}.* TO '${setup.user}'@'localhost' WITH GRANT OPTION;` ]
         writeFileSync(init, bootstrap.join('\n') + '\n', { flag: 'wx', mode: 0o600 })
         const child = spawn(mysqld, [...args, `--init-file=${init}`, `--log-error=${log}`], { ...opts, stdio: 'ignore' })
         const closed = new Promise<void>(resolve => child.once('close', () => resolve()))
@@ -305,7 +316,7 @@ async function run() {
             assert(lstatSync(socketPath).isSocket())
             const uuid = /^server-uuid=([0-9a-f-]{36})$/m.exec(readFileSync(join(data, 'auto.cnf'), 'utf8'))?.[1]
             assert(uuid, 'missing private datadir UUID')
-            const client = (path = socketPath, schema = database) => new PrismaClient({ adapter: new PrismaMariaDb({ socketPath: path, database: schema, user, password, collation,
+            const client = (path = socketPath, schema = database, login = { user, password }) => new PrismaClient({ adapter: new PrismaMariaDb({ socketPath: path, database: schema, ...login, collation,
                 cachingRsaPublicKey: join(data, 'public_key.pem'), allowPublicKeyRetrieval: false, connectionLimit: 1,
                 connectTimeout: 5000, acquireTimeout: 10000 }), transactionOptions: { timeout: 60_000, maxWait: 15_000 } })
             const writer = client(), observer = client(), migrated = client(socketPath, preapplied)
@@ -327,6 +338,17 @@ async function run() {
                 console.log('PASS: large snapshot / live drift / source isolation')
                 await exerciseReservations({ ...fixture, ...target, observer })
                 await exercise(writer, observer, database, uuid, dir, client)
+                const grantor = client(socketPath, database, setup), principal = `'${limited.user}'@'localhost'`
+                try {
+                    for (const table of ['NewsletterBatch','NewsletterMessages','NewsletterErrors','NewsletterNotifications']) {
+                        await grantor.$executeRawUnsafe(`GRANT SELECT, DELETE ON ${database}.${table} TO ${principal}`)
+                    }
+                    await grantor.$executeRawUnsafe(`GRANT SELECT, INSERT, UPDATE ON ${database}.NewsletterRetentionLargeJournal TO ${principal}`)
+                    await grantor.$executeRawUnsafe(`GRANT SELECT ON ${database}.NewsletterNotificationOrphan TO ${principal}`)
+                    await grantor.$executeRawUnsafe(`GRANT SELECT (id, messageId) ON ${database}.SystemMails TO ${principal}`)
+                } finally { await grantor.$disconnect() }
+                await exerciseLargeExecutor({ ...fixture, ...target, observer, ghostTarget: { db: migrated, database: preapplied }, makeClient: client, collation,
+                    restricted: { user:limited.user, client:() => client(socketPath, database, limited) } })
                 const tables = await observer.$queryRaw<{ name: string; coll: string }[]>`SELECT TABLE_NAME AS name, TABLE_COLLATION AS coll
                     FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND (TABLE_NAME LIKE 'Newsletter%' OR TABLE_NAME = 'FixtureKey')`
                 assert(tables.some(t => t.name === 'FixtureKey') && ['NewsletterBatch','NewsletterMessages','NewsletterErrors','NewsletterNotifications',
@@ -343,7 +365,7 @@ async function run() {
 
 void run().then(() => console.log(`PASS: MySQL 8.4.7 journal, connection ${process.argv[3]}`)).catch(error => {
     // Print the failure location, not a driver/assertion message containing inputs.
-    const location = error instanceof Error && error.stack?.match(/(?:retention-large-journal-mysql84\.integration|large-(?:migrations|reservations|snapshot)-mysql84|large-mysql84-fixture|commit-ack)\.ts:\d+(?::\d+)?/)?.[0]
+    const location = error instanceof Error && error.stack?.match(/(?:retention-large-journal-mysql84\.integration|large-(?:migrations|reservations|snapshot|executor|message-deadlock)-mysql84|large-mysql84-fixture|commit-ack)\.ts:\d+(?::\d+)?/)?.[0]
     console.error(`FAIL: disposable MySQL 8.4 large journal (${location || 'setup'}); SQL and credentials withheld`)
     process.exitCode = 1
 })

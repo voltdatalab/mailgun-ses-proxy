@@ -18,6 +18,14 @@ test('manual template is inert, has no password literal and specifies precisely 
     assertExactCiGrants([`${usage} IDENTIFIED BY PASSWORD '*${'A'.repeat(40)}'`, ...example], principal)
 })
 
+test('exact grants follow only the independently pinned disposable executor schema', () => {
+    const database = 'j0123456789abcdef'
+    const rows = [usage, ...example.map(g => g.replace('`mailgun_ci`', '`' + database + '`'))]
+    assertExactCiGrants(rows, principal, database)
+    expect(() => assertExactCiGrants(rows, principal, 'another_schema')).toThrow()
+    expect(() => assertExactCiGrants([...rows, `GRANT SELECT ON ${database}.SystemMails TO ${quoted}`], principal, database)).toThrow()
+})
+
 test('published DBA checksums match the actual reviewed SQL bytes', () => {
     const bytes = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url))
     const digest = (path: string) => createHash('sha256').update(bytes(path)).digest('hex')

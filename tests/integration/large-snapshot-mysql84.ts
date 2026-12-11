@@ -6,7 +6,7 @@ import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { PrismaClient } from '../../lib/generated/index.js'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
-import { sealPlan, verifySealedPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
+import { sealAttestedPlan, verifySealedPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
 import { loadLargeCampaignPlan } from '../../service/newsletter-retention-large-snapshot.js'
 import { assertFixture, type Fixture, type Target } from './large-mysql84-fixture.js'
 
@@ -40,7 +40,8 @@ export function snapshotSeed() {
         recipients.push({ digest: sha(address(id)), deliveredAt: null, failedAt: null, openedAt: null })
     }
     N[0].notificationId += '-東京' // impossible to return as ordinary text over a latin1 result connection
-    const rows = { B, M, E, N }, totals = { recipients: 12012, delivered: 11988, failed: 12, opened: 12 }
+    const withDigest = (r: LargePlanRows['M'][number]) => ({ ...r, digest: sha(address(r.id)) })
+    const rows = { B, M: M.map(withDigest), E: E.map(withDigest), N }, totals = { recipients: 12012, delivered: 11988, failed: 12, opened: 12 }
     return { rows, recipients, totals }
 }
 async function insert<T>(rows: T[], write: (data: T[]) => PromiseLike<{ count: number }>) {
@@ -59,8 +60,8 @@ export async function exerciseLargeSnapshot(f: Fixture & Target & { observer: Pr
     const sentinels = [{ ...B[0], id: 'ls-other-batch', batchId: 'other' }, { ...B[0], id: 'ls-other-site', siteId: 'other' }]
     await insert([...B, ...sentinels], data => db.newsletterBatch.createMany({ data: data.map(r => ({ ...r, fromEmail, contents })) }))
     await insert([...M, ...sentinels.map(s => ({ ...M[0], id: s.id + '-m', newsletterBatchId: s.id, messageId: s.id + '-ses' }))],
-        data => db.newsletterMessages.createMany({ data: data.map(r => ({ ...r, toEmail: ` ${address(r.id).toUpperCase()} `, formatedContents })) }))
-    await insert(E, data => db.newsletterErrors.createMany({ data: data.map(r => ({ ...r, toEmail: address(r.id), error: '{}', formatedContents })) }))
+        data => db.newsletterMessages.createMany({ data: data.map(({ id, newsletterBatchId, messageId, created }) => ({ id, newsletterBatchId, messageId, created, toEmail: ` ${address(id).toUpperCase()} `, formatedContents })) }))
+    await insert(E, data => db.newsletterErrors.createMany({ data: data.map(({ id, newsletterBatchId, messageId, created }) => ({ id, newsletterBatchId, messageId, created, toEmail: address(id), error: '{}', formatedContents })) }))
     await insert(N, data => db.newsletterNotifications.createMany({ data: data.map(r => ({ ...r, rawEvent,
         notificationId: r === N[0] ? 'ls-temp-sns' : r.notificationId })) }))
     // Seed on the server, not via a possibly lossy connection-encoded text argument.
@@ -77,7 +78,7 @@ export async function exerciseLargeSnapshot(f: Fixture & Target & { observer: Pr
     const scope = { databaseName: f.database, serverUuid: f.uuid, siteId, batchId, campaignSha256, expected,
         ghostStateSha256: ghostStateSha256(pins, snapshot), manifestSha256: sha('ls-manifest'), partSize: 500 as const,
         cutoffUtc: '2021-01-01T00:00:00.000Z' }
-    const ghost = { path, pins }, oracle = sealPlan(scope, rows)
+    const ghost = { path, pins }, oracle = sealAttestedPlan(scope, rows)
     const load = (priorPlanSha256?: string, proxy = db) => loadLargeCampaignPlan({ proxy, ghost, scope, priorPlanSha256 })
     const refused = { message: 'large campaign snapshot rejected' }
     const plan = await load(oracle.planSha256)
@@ -99,7 +100,7 @@ export async function exerciseLargeSnapshot(f: Fixture & Target & { observer: Pr
     assert.equal((await load(plan.planSha256, during as unknown as PrismaClient)).planSha256, plan.planSha256)
     assert(replaced, 'second session must commit before the event projection')
     await assert.rejects(load(plan.planSha256), refused)
-    const changed = sealPlan(scope, { ...rows, N: [{ ...N[0], id: replacement }, ...N.slice(1)] })
+    const changed = sealAttestedPlan(scope, { ...rows, N: [{ ...N[0], id: replacement }, ...N.slice(1)] })
     assert.notEqual(changed.planSha256, plan.planSha256)
     assert.equal((await load()).planSha256, changed.planSha256)
     assert.equal(await db.$executeRaw`UPDATE NewsletterNotifications SET id = ${old} WHERE id = ${replacement}`, 1)

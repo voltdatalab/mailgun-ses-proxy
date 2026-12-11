@@ -119,8 +119,24 @@ describe('large campaign snapshot loader (injected proxy, synthetic Ghost file)'
         expect(sql.replaceAll('SHA2(LOWER(TRIM(toEmail)), 256)', '')).not.toContain('toEmail')
         expect(sql).toContain('WHERE siteId = ? AND batchId = ?'); expect(sql).not.toContain(f.scope.batchId)
         expect(sql).not.toMatch(/WHERE (?:created|timestamp)\s*</)
-        expect(JSON.stringify(plan)).not.toContain(f.snap.recipients[0].digest)
+        expect(JSON.parse(plan.headerJson).domain).toBe('newsletter-retention/large-plan/header/v2')
+        const states = [ [[f.rows[M][0].digest, Buffer.from(f.rows[N][0].type).toString('hex').toUpperCase(), wire]],
+            [[f.rows[E][0].digest]], [[f.rows[M][0].digest]], [] ]
+        for (const [i, p] of plan.parts.entries()) {
+            const b = JSON.parse(p.bodyJson)
+            expect(b.domain).toBe('newsletter-retention/large-plan/part/v2')
+            expect(b.stateSha256).toBe(sha(JSON.stringify(['newsletter-retention/large-plan/parity/v1', b.table, b.parentId, b.ordinal, states[i]])))
+            for (const privateValue of [f.rows[M][0].digest, f.rows[E][0].digest, wire]) expect(p.bodyJson).not.toContain(privateValue)
+        }
         await expect(f.run(plan.planSha256)).resolves.toEqual(plan)
+    })
+    it('a still-old millisecond change leaves Ghost parity intact but invalidates the pinned seal', async () => {
+        const f = await fixture(), original = await f.run()
+        f.rows[N][0].timestamp = '2024-01-01T10:01:02.322000Z'
+        const updated = await f.run()
+        expect(updated.parts[0].partSha256).not.toBe(original.parts[0].partSha256)
+        expect(updated.parts.slice(1)).toEqual(original.parts.slice(1))
+        await expect(f.run(original.planSha256)).rejects.toThrow(denied)
     })
     it('transports Unicode key bytes and binds them under the verified indexed collation', async () => {
         const f = await fixture(), nid = '\uFEFF東京 ' // preserve an actual leading BOM and trailing space
@@ -140,6 +156,10 @@ describe('large campaign snapshot loader (injected proxy, synthetic Ghost file)'
         expect(regime.parts).toEqual(pilot.parts)
         await expect(f.run(pilot.planSha256)).rejects.toThrow(denied)
         await expect(f.run(regime.planSha256)).resolves.toEqual(regime)
+    })
+    it('rejects the first unbenchmarked aggregate before opening the proxy or reading Ghost', async () => {
+        const f = await fixture(); f.input.scope.expected = { B:13, M:10_800, E:13, N:49_188 }
+        await expect(f.run()).rejects.toThrow(denied); expect(f.transaction).not.toHaveBeenCalled()
     })
     it('rejects unsupported part sizes before opening a snapshot', async () => {
         const f = await fixture(); Object.assign(f.input.scope, { partSize: 250 })

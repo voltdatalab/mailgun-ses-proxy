@@ -23,7 +23,7 @@ and observer pools. The database/server default is `utf8mb4_0900_ai_ci`;
 Newsletter tables and FixtureKey must use `utf8mb4_unicode_ci`. Session
 collation is selected at handshake on **every** pooled connection, not via a
 one-off `SET` on a random connection. The workflow supplies all three
-collations and fails on the first failure; a green check requires all three.
+collations and checks every result; a green check requires all three.
 
 The harness invokes `exerciseLargeMigrations` on two exclusively owned empty
 schemas (clean deploy and manually preapplied journal, including drift refusal).
