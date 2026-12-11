@@ -1,155 +1,22 @@
-import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
 import { claimSmallCampaign } from '../../service/newsletter-retention-campaign-claim.js'
-import { proveLargeCampaignAbsent, type AbsenceTx } from '../../service/newsletter-retention-large-absence.js'
+import { proveLargeCampaignAbsent } from '../../service/newsletter-retention-large-absence.js'
 import { describe, expect, it, vi } from 'vitest'
 import { ColumnTypeEnum, DriverAdapterError, mockAdapter, mockAdapterFactory } from '@prisma/driver-adapter-utils'
 import { PrismaClient } from '../../lib/generated/index.js'
 import { sealPlan } from '../../service/newsletter-retention-large-plan.js'
 import { applyLargeJournalPart, JournalCommitUnknown, JournalHeaderDeadlock, persistLargePlan, readLargeJournal, closeLargeJournal, resumeLargeJournal, suspendLargeJournal,
-    type JournalDatabase, type JournalTx, type ScopedPartMutation } from '../../service/newsletter-retention-large-journal.js'
+    type JournalDatabase, type JournalTx } from '../../service/newsletter-retention-large-journal.js'
 
 // Compile-time compatibility. The runtime Prisma test below uses only a mock adapter.
 type Compatible<T extends JournalDatabase> = T
 export type PrismaInteractiveJournal = Compatible<PrismaClient>
 
-const hash = (s: string) => createHash('sha256').update(s).digest('hex')
-const created = new Date('2024-01-01T00:00:00Z'), siteId = 'site', batchId = 'campaign'
-function fixture(manifest = 'manifest', ghost = hash('ghost-state'), scope = {siteId, batchId}) {
-    return sealPlan({ ...scope, campaignSha256: hash(scope.batchId), manifestSha256: hash(manifest),
-        ghostStateSha256: ghost, databaseName: 'proxy', serverUuid: 'server', cutoffUtc: '2025-01-01T00:00:00.000Z',
-        expected: { B: 1, M: 2, E: 0, N: 0 } }, {
-        B: [{ id: 'b', ...scope, created }], M: ['m1', 'm2'].map(id => ({ id, messageId: `ses:${id}`, newsletterBatchId: 'b', created })), E: [], N: []
-    })
-}
-
-type Row = {
-    planSha256: string; ordinal: number; siteId: string | null; batchId: string | null; entrySha256: string; bodyJson: string
-    rowCount: number; status: string; stateVersion: number; finalEvidenceJson: string | null; createdAtUtc: Date; affectedRows: number | null; committedAtUtc: Date | null
-}
-// Row IDs are only unique within a table. Keep a colliding ID on a different
-// table and parent in the model so scope is more than a count assertion.
-const unrelated = 'E:other-parent:m1'
-type State = { journal: Row[]; present: Set<string> }
-const norm = (sql: TemplateStringsArray) => sql.join('?').replace(/\s+/g, ' ').trim()
-type FakeTx = JournalTx & { mark(scope: Parameters<ScopedPartMutation<JournalTx>>[1]): number }
-type Options = Parameters<JournalDatabase['$transaction']>[1]
-const identityQuery = 'SELECT DATABASE() AS databaseName, @@server_uuid AS serverUuid'
-const identity = { databaseName: 'proxy', serverUuid: 'server' }
-const privateDriverError = () => Object.assign(Error('retention journal: private SQL', { cause: Error('private cause') }), { meta: 'private driver data' })
-
-/** In-memory transactional model, not an SQL engine. Locking reads / exclusive
- * header insert acquire the model writer mutex BEFORE taking the working copy;
- * nonlocking reads see only committed state. Failed callbacks discard BOTH
- * staged business-row changes and receipts. No global-client mutation method. */
-class Model implements JournalDatabase<FakeTx> {
-    state: State = { journal: [], present: new Set(['B:b:b', 'M:b:m1', 'M:b:m2', unrelated]) }
-    identityRows: unknown[] = [identity]
-    sessionId = BigInt(1)
-    now = new Date()
-    attempted?: (kind: string) => void
-    holdingClaim?: (kind: string) => Promise<void>
-    transactions: { options: Options; sql: string[] }[] = []
-    fault: '' | 'lateInsert' | 'sealReadback' | 'receiptWrite' | 'receiptReadback' | 'lostAck' | 'identityRead' = ''
-    private tail: Promise<void> = Promise.resolve()
-    async $transaction<T>(fn: (tx: FakeTx) => Promise<T>, options: Options) {
-        expect(options.isolationLevel).toBe('RepeatableRead')
-        const sql: string[] = []; this.transactions.push({ options, sql })
-        let staged: State | undefined, release: (() => void) | undefined, closed = false
-        const lock = async () => {
-            if (staged) return
-            const before = this.tail
-            this.tail = new Promise(resolve => { release = resolve })
-            await before
-            staged = structuredClone(this.state)
-        }
-        const writable = () => {
-            if (closed || !staged) throw Error('missing transaction lock')
-            return staged
-        }
-        const tx: FakeTx = {
-            $queryRaw: async <R>(template: TemplateStringsArray, ...v: unknown[]) => {
-                const q = norm(template)
-                sql.push(q)
-                if (q.startsWith('SELECT c.TABLE_NAME AS tbl,')) {
-                    const columns = {NewsletterBatch:['id','siteId','batchId'],NewsletterMessages:['id','messageId','newsletterBatchId'],
-                        NewsletterErrors:['id','messageId','newsletterBatchId'],NewsletterNotifications:['id','messageId','notificationId'],
-                        NewsletterNotificationOrphan:['notificationId','messageId'],SystemMails:['messageId'],NewsletterRetentionLargeJournal:['siteId','batchId']}
-                    return Object.entries(columns).flatMap(([tbl,ns]) => ns.map(col => ({ tbl,col,coll:'utf8mb4_unicode_ci' }))) as R
-                }
-                if (q === 'SELECT CONNECTION_ID() AS sessionId, UTC_TIMESTAMP(3) AS nowUtc, @@global.read_only AS readOnly') {
-                    return [{ sessionId: this.sessionId, nowUtc: this.now, readOnly: 0 }] as R
-                }
-                if (q === identityQuery) {
-                    expect(v).toEqual([])
-                    if (this.fault === 'identityRead') throw privateDriverError()
-                    return this.identityRows as R
-                }
-                if (q.endsWith('FOR UPDATE')) {
-                    expect(q).toBe('SELECT * FROM NewsletterRetentionLargeJournal WHERE planSha256 = ? AND ordinal = ? FOR UPDATE')
-                    if (v[1] === 0) await lock()
-                    const rows = writable().journal.filter(r => r.planSha256 === v[0] && r.ordinal === v[1]).map(r => ({ ...r }))
-                    if (this.fault === 'receiptReadback' && rows[0]?.status === 'committed') rows[0].affectedRows = -1
-                    return rows as R
-                }
-                if (q.startsWith('SELECT ordinal,')) {
-                    expect(q).toBe('SELECT ordinal, entrySha256, rowCount, status, affectedRows, committedAtUtc FROM NewsletterRetentionLargeJournal WHERE planSha256 = ? AND ordinal > 0 ORDER BY ordinal ASC LOCK IN SHARE MODE')
-                    return writable().journal.filter(r => r.planSha256 === v[0] && r.ordinal > 0).sort((a, b) => a.ordinal - b.ordinal) as R
-                }
-                expect(q).toBe('SELECT * FROM NewsletterRetentionLargeJournal WHERE planSha256 = ? ORDER BY ordinal ASC')
-                const rows = (staged ?? this.state).journal.filter(r => r.planSha256 === v[0]).sort((a, b) => a.ordinal - b.ordinal).map(r => ({ ...r }))
-                if (this.fault === 'sealReadback') rows.at(-1)!.bodyJson += '!'
-                return rows as R
-            },
-            $executeRaw: async (template, ...v) => {
-                const q = norm(template)
-                sql.push(q)
-                if (q.startsWith('INSERT INTO NewsletterRetentionLargeJournal')) {
-                    expect(q).toContain('UTC_TIMESTAMP(3)')
-                    const status = q.includes('siteId, batchId') ? String(v[5]) : 'pending'
-                    const header = status !== 'pending'
-                    if (header) { this.attempted?.(status); await lock(); await this.holdingClaim?.(status) }
-                    const rows = writable().journal
-                    const row = { planSha256: String(v[0]), ordinal: header ? 0 : Number(v[1]), siteId: header ? String(v[1]) : null,
-                        batchId: header ? String(v[2]) : null, entrySha256: String(v[header ? 3 : 2]), bodyJson: String(v[header ? 4 : 3]),
-                        rowCount: header ? 0 : Number(v[4]), status, stateVersion: 0, finalEvidenceJson: null, createdAtUtc: created, committedAtUtc: null, affectedRows: null }
-                    if (rows.some(r => r.planSha256 === row.planSha256 && r.ordinal === row.ordinal || header && r.siteId === row.siteId && r.batchId === row.batchId)) throw Object.assign(Error('private duplicate key'), { code:'P2010', meta:{driverAdapterError:{cause:{originalCode:'1062'}}} })
-                    if (row.ordinal === 2 && this.fault === 'lateInsert') throw Error('insert rejected')
-                    rows.push(row); return 1
-                }
-                if (q.includes('stateVersion = stateVersion + 1')) {
-                    const close = q.includes("SET status = 'closed'")
-                    const [sha, from, version] = close ? [v[1], 'open', v[2]] : v.slice(1)
-                    const row = writable().journal.find(r => r.planSha256 === sha && r.ordinal === 0 && r.status === from && r.stateVersion === version)
-                    if (!row) return 0
-                    if (close) { row.finalEvidenceJson = String(v[0]); row.committedAtUtc = this.now }
-                    row.status = close ? 'closed' : String(v[0]); row.stateVersion++; return 1
-                }
-                expect(q).toBe("UPDATE NewsletterRetentionLargeJournal SET status = 'committed', committedAtUtc = UTC_TIMESTAMP(3), affectedRows = ? WHERE planSha256 = ? AND ordinal = ? AND entrySha256 = ? AND rowCount = ? AND status = 'pending' AND committedAtUtc IS NULL AND affectedRows IS NULL")
-                const [affected, sha, ordinal, digest, count] = v
-                const row = writable().journal.find(r => r.planSha256 === sha && r.ordinal === ordinal && r.entrySha256 === digest && r.rowCount === count && r.status === 'pending' && r.affectedRows === null && r.committedAtUtc === null)
-                if (!row || this.fault === 'receiptWrite') return 0
-                Object.assign(row, { status: 'committed', committedAtUtc: created, affectedRows: affected }); return 1
-            },
-            mark(part) {
-                const { parentId, table, rows } = JSON.parse(part.bodyJson)
-                expect(parentId).toBe('b'); expect(JSON.parse(part.headerJson).scope.siteId).toBe(siteId)
-                return (rows as string[][]).filter(([id]) => writable().present.delete(`${table}:${parentId}:${id}`)).length
-            }
-        }
-        try {
-            const result = await fn(tx)
-            if (staged) this.state = staged
-            if (this.fault === 'lostAck') throw privateDriverError()
-            return result
-        } finally { closed = true; release?.() }
-    }
-}
-const mark: ScopedPartMutation<FakeTx> = (tx, part) => Promise.resolve(tx.mark(part))
+import { hash, created, siteId, batchId, fixture, Model, mark, unrelated, identityQuery, identity, privateDriverError, type FakeTx } from './newsletter-retention-large-journal-model.js'
 
 describe('large journal (offline)', () => {
     it('declares one additive InnoDB table with the uniqueness constraints modeled below', () => {
@@ -354,19 +221,16 @@ describe('large journal (offline)', () => {
             databaseName:'proxy', serverUuid:'server', cutoffUtc:'2025-01-01T00:00:00.000Z',expected:{B:1,M:1,E:1,N:1}}, {
             B:[{id:'p', siteId, batchId, created}],M:[{id:'m', messageId:'mid', newsletterBatchId:'p', created}],
             E:[{id:'e', messageId:'eid', newsletterBatchId:'p', created}],N:[{id:'n', messageId:'mid', notificationId:'nid', timestamp:created, created}] })
-        const probes: string[] = [], tables = ['newsletterBatch','newsletterMessages','newsletterErrors','systemMails','newsletterNotifications','newsletterNotificationOrphan']
-        const delegates = Object.fromEntries(tables.map(table => [table,{ findFirst: ({where,select}: {where:object;select:object}) => {
-            expect(select).toEqual({id:true}); probes.push(`${table} ${JSON.stringify(where)}`); return null
-        }}])) as unknown as AbsenceTx
         const db = new Model()
-        await db.$transaction(tx => proveLargeCampaignAbsent(Object.assign(tx, delegates), plan), { isolationLevel:'RepeatableRead',maxWait:1000,timeout:7000 })
-        expect(probes.sort()).toEqual([
-            ['newsletterBatch',{siteId,batchId}], ['newsletterBatch',{id:{in:['p']}}],
-            ['newsletterMessages',{newsletterBatchId:{in:['p']}}], ['newsletterErrors',{newsletterBatchId:{in:['p']}}],
-            ['newsletterMessages',{id:{in:['m']}}], ['newsletterErrors',{id:{in:['e']}}], ['newsletterNotifications',{id:{in:['n']}}],
-            ['newsletterNotifications',{notificationId:{in:['nid']}}], ['newsletterNotificationOrphan',{notificationId:{in:['nid']}}],
-            ...tables.filter(t => t !== 'newsletterBatch').map(t => [t,{messageId:{in:['eid','mid']}}]),
-        ].map(([table,where]) => `${table} ${JSON.stringify(where)}`).sort())
+        await db.$transaction(tx => proveLargeCampaignAbsent(tx, plan), { isolationLevel:'RepeatableRead',maxWait:1000,timeout:7000 })
+        expect(db.probes).toEqual([
+            ['NewsletterBatch','siteId,batchId',[siteId,batchId]], ['NewsletterBatch','id',['p']],
+            ['NewsletterMessages','newsletterBatchId',['p']], ['NewsletterErrors','newsletterBatchId',['p']],
+            ['NewsletterMessages','id',['m']], ['NewsletterErrors','id',['e']], ['NewsletterNotifications','id',['n']],
+            ['NewsletterNotifications','notificationId',['nid']], ['NewsletterNotificationOrphan','notificationId',['nid']],
+            ...['NewsletterMessages','NewsletterErrors','NewsletterNotifications','NewsletterNotificationOrphan','SystemMails']
+                .map(t => [t,'messageId',['eid','mid']]),
+        ])
     })
     it('closes only after independent primary absence and fresh scoped Ghost parity; closed rejects all replay', async () => {
         const pins = { campaignSha256: hash(batchId), databaseName:'ghost', serverUuid:'ghost-id', expected:{recipients:1, delivered:1, failed:0, opened:0} }
@@ -376,15 +240,10 @@ describe('large journal (offline)', () => {
         const now = new Date(Date.now() - 1000), proxyTime = new Date(now.getTime() - 1000)
         writer.now = now; observer.now = proxyTime; observer.sessionId = BigInt(2)
         let residual = false
-        const probes: string[] = []
-        const delegates = Object.fromEntries(['newsletterBatch','newsletterMessages','newsletterErrors','systemMails','newsletterNotifications','newsletterNotificationOrphan']
-            .map(table => [table,{ findFirst: ({where,select}: {where:object;select:object}) => {
-                expect(select).toEqual({id:true}); probes.push(`${table}:${JSON.stringify(where)}`)
-                return residual && table === 'newsletterNotificationOrphan' ? {id:'late'} : null
-            } }])) as unknown as AbsenceTx
-        const reader: JournalDatabase<JournalTx & AbsenceTx> = { $transaction(fn, options) {
+        observer.absentResidual = t => residual && t === 'NewsletterNotificationOrphan'
+        const reader: JournalDatabase<JournalTx> = { $transaction(fn, options) {
             observer.state = structuredClone(writer.state)
-            return observer.$transaction(tx => fn(Object.assign(tx, delegates)), options)
+            return observer.$transaction(fn, options)
         } }
         const dir = await mkdtemp(join(tmpdir(), 'close-proof-')), file = join(dir,'private.json')
         let at = now, drift = false, changeGeneration = false
@@ -401,7 +260,7 @@ describe('large journal (offline)', () => {
             await applyLargeJournalPart(writer,plan,2,mark)
             expect(await readLargeJournal(writer,plan.planSha256)).toMatchObject({state:'open',nextOrdinal:null,finalEvidence:null})
             residual = true; await expect(close()).rejects.toThrow('final observation failed'); expect(collect).not.toHaveBeenCalled()
-            expect(probes).toContain('newsletterNotificationOrphan:{"messageId":{"in":["ses:m1","ses:m2"]}}')
+            expect(observer.probes).toContainEqual(['NewsletterNotificationOrphan','messageId',['ses:m1','ses:m2']])
             residual = false; observer.identityRows = [{...identity,serverUuid:'other'}]
             await expect(close()).rejects.toThrow('instance binding mismatch'); observer.identityRows = [identity]
             at = proxyTime; await expect(close()).rejects.toThrow('stale or divergent'); at = now

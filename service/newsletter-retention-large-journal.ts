@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { insertCampaignHeader, headerFailure } from './newsletter-retention-campaign-claim.js'
-import { proveLargeCampaignAbsent, type AbsenceTx } from './newsletter-retention-large-absence.js'
+import { proveLargeCampaignAbsent } from './newsletter-retention-large-absence.js'
 import { readGhostSnapshotFile } from './newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from './newsletter-retention-ghost-state.mjs'
 import { verifySealedPlan, type SealedPlan } from './newsletter-retention-large-plan.js'
@@ -130,7 +130,7 @@ function receiptOf(row: Row, sha: string, part: Part): PartReceipt | null {
     return { planSha256: sha, ordinal: part.ordinal, partSha256: part.partSha256, affectedRows: row.affectedRows, committedAtUtc: row.committedAtUtc.toISOString() }
 }
 async function snapshot(tx: JournalTx, sha: string): Promise<JournalSnapshot | null> {
-    const rows = await tx.$queryRaw<Row[]>`SELECT * FROM NewsletterRetentionLargeJournal WHERE planSha256 = ${sha} ORDER BY ordinal ASC`
+    const rows = await tx.$queryRaw<Row[]>`SELECT * FROM NewsletterRetentionLargeJournal WHERE planSha256 = CONVERT(${sha} USING ascii) COLLATE ascii_bin ORDER BY ordinal ASC`
     if (!rows.length) return null
     const [header, ...parts] = rows
     const plan: SealedPlan = { planSha256: sha, headerJson: header.bodyJson, parts: parts.map(p => ({
@@ -160,6 +160,15 @@ async function snapshot(tx: JournalTx, sha: string): Promise<JournalSnapshot | n
         nextOrdinal: state === 'open' ? plan.parts[receipts.length]?.ordinal ?? null : null }
 }
 
+/** Same transaction as the caller's retained-key proof. Absence of a header
+ * is never evidence that an unacknowledged transaction rolled back. */
+export async function readLargeJournalTx(tx: JournalTx, sha: string) {
+    digest(sha)
+    const stored = await snapshot(tx, sha)
+    if (stored) await verifyInstance(tx, stored.plan)
+    return stored
+}
+
 /** Use a fresh, independently pinned primary connection. Null has no header
  * against which to check the instance: it is nonauthoritative, not proof of
  * rollback or permission to replay. */
@@ -171,8 +180,7 @@ async function readOnce(db: JournalDatabase, sha: string) {
     try {
         let finished = false
         const result = await db.$transaction(async tx => {
-            const stored = await snapshot(tx, sha)
-            if (stored) await verifyInstance(tx, stored.plan)
+            const stored = await readLargeJournalTx(tx, sha)
             finished = true
             return stored
         }, { ...fullBudget })
@@ -229,7 +237,7 @@ export async function persistLargePlan(db: JournalDatabase, input: SealedPlan): 
     })
 }
 async function lockRow(tx: JournalTx, sha: string, ordinal: number): Promise<Row> {
-    const rows = await tx.$queryRaw<Row[]>`SELECT * FROM NewsletterRetentionLargeJournal WHERE planSha256 = ${sha} AND ordinal = ${ordinal} FOR UPDATE`
+    const rows = await tx.$queryRaw<Row[]>`SELECT * FROM NewsletterRetentionLargeJournal WHERE planSha256 = CONVERT(${sha} USING ascii) COLLATE ascii_bin AND ordinal = ${ordinal} FOR UPDATE`
     check(rows.length === 1, 'missing journal row')
     return rows[0]
 }
@@ -237,10 +245,11 @@ async function lockRow(tx: JournalTx, sha: string, ordinal: number): Promise<Row
 // Check the complete, compact receipt prefix under the header mutex, not just
 // the predecessor: a later receipt across a gap is evidence against replaying
 // the missing ordinal. Do not fetch every part's LONGTEXT to inspect progress.
-async function committedPrefix(tx: JournalTx, plan: SealedPlan): Promise<number> {
+type ExpectedProgress = Pick<JournalSnapshot, 'stateVersion' | 'receipts'>
+async function committedPrefix(tx: JournalTx, plan: SealedPlan, expected?: ExpectedProgress): Promise<number> {
     type Progress = Pick<Row, 'ordinal' | 'entrySha256' | 'rowCount' | 'status' | 'affectedRows' | 'committedAtUtc'>
     const rows = await tx.$queryRaw<Progress[]>`SELECT ordinal, entrySha256, rowCount, status, affectedRows, committedAtUtc
-        FROM NewsletterRetentionLargeJournal WHERE planSha256 = ${plan.planSha256} AND ordinal > 0 ORDER BY ordinal ASC LOCK IN SHARE MODE`
+        FROM NewsletterRetentionLargeJournal WHERE planSha256 = CONVERT(${plan.planSha256} USING ascii) COLLATE ascii_bin AND ordinal > 0 ORDER BY ordinal ASC LOCK IN SHARE MODE`
     check(rows.length === plan.parts.length, 'incomplete progress')
     let committed = 0
     for (const [i, row] of rows.entries()) {
@@ -248,24 +257,33 @@ async function committedPrefix(tx: JournalTx, plan: SealedPlan): Promise<number>
         check(row.ordinal === p.ordinal && row.entrySha256 === p.partSha256 && row.rowCount === p.rowCount, 'part metadata mismatch')
         if (row.status === 'committed') {
             check(committed === i && row.affectedRows === p.rowCount && timestamp(row.committedAtUtc), 'invalid receipt prefix')
+            if (expected) {
+                const prior = expected.receipts[i]
+                check(prior && prior.ordinal === row.ordinal && prior.planSha256 === plan.planSha256 && prior.partSha256 === p.partSha256
+                    && prior.affectedRows === row.affectedRows && prior.committedAtUtc === row.committedAtUtc.toISOString(), 'receipt prefix changed')
+            }
             committed++
         } else check(row.status === 'pending' && row.affectedRows === null && row.committedAtUtc === null, 'invalid pending receipt')
     }
+    check(!expected || expected.receipts.length === committed, 'receipt prefix changed')
     return committed
 }
 
 /** The journal owns the interactive transaction boundary. The immutable header
  * is the shared mutex for every part of this plan. No standalone receipt writer;
  * no mutation callback on duplicate, conflict, failed seal, or out-of-order part. */
-export async function applyLargeJournalPart<Tx extends JournalTx>(db: JournalDatabase<Tx>, input: SealedPlan, ordinal: number, mutate: ScopedPartMutation<Tx>):
+export async function applyLargeJournalPart<Tx extends JournalTx>(db: JournalDatabase<Tx>, input: SealedPlan, ordinal: number, mutate: ScopedPartMutation<Tx>, prior?: ExpectedProgress):
 Promise<{ outcome: 'committed' | 'alreadyCommitted'; receipt: PartReceipt }> {
     const plan = pin(input), sha = plan.planSha256
     check(Number.isSafeInteger(ordinal) && ordinal > 0 && ordinal <= plan.parts.length, 'ordinal outside plan')
-    const p = plan.parts[ordinal - 1]
+    const p = plan.parts[ordinal - 1], expected = prior && { stateVersion: prior.stateVersion, receipts: structuredClone(prior.receipts) }
     return writeOnce(db, sha, ordinal, async tx => {
         await verifyInstance(tx, plan)
-        check(verifyHeader(await lockRow(tx, sha, 0), plan) === 'open', 'plan is not open')
-        const committed = await committedPrefix(tx, plan)
+        const header = await lockRow(tx, sha, 0)
+        check(verifyHeader(header, plan) === 'open', 'plan is not open')
+        check(!expected || expected.stateVersion === header.stateVersion, 'state changed before mutation')
+        const committed = await committedPrefix(tx, plan, expected)
+        check(!expected || ordinal === committed + 1, 'duplicate part refused')
         check(ordinal <= committed + 1, 'previous part not committed')
         const existing = receiptOf(await lockRow(tx, sha, ordinal), sha, p)
         check(Boolean(existing) === (ordinal <= committed), 'receipt changed during verification')
@@ -274,8 +292,8 @@ Promise<{ outcome: 'committed' | 'alreadyCommitted'; receipt: PartReceipt }> {
         check(affected === p.rowCount, 'affected count mismatch')
         check(await tx.$executeRaw`UPDATE NewsletterRetentionLargeJournal
             SET status = 'committed', committedAtUtc = UTC_TIMESTAMP(3), affectedRows = ${affected}
-            WHERE planSha256 = ${sha} AND ordinal = ${ordinal} AND entrySha256 = ${p.partSha256}
-            AND rowCount = ${p.rowCount} AND status = 'pending' AND committedAtUtc IS NULL AND affectedRows IS NULL` === 1, 'receipt transition failed')
+            WHERE planSha256 = CONVERT(${sha} USING ascii) COLLATE ascii_bin AND ordinal = ${ordinal} AND entrySha256 = CONVERT(${p.partSha256} USING ascii) COLLATE ascii_bin
+            AND rowCount = ${p.rowCount} AND status = CONVERT('pending' USING ascii) COLLATE ascii_bin AND committedAtUtc IS NULL AND affectedRows IS NULL` === 1, 'receipt transition failed')
         const receipt = receiptOf(await lockRow(tx, sha, ordinal), sha, p)
         check(receipt, 'receipt readback missing')
         return { outcome: 'committed', receipt }
@@ -293,7 +311,7 @@ async function changeState(db: JournalDatabase, input: SealedPlan, version: numb
         check(verifyHeader(row, plan) === from && row.stateVersion === version, 'state transition refused')
         await committedPrefix(tx, plan)
         check(await tx.$executeRaw`UPDATE NewsletterRetentionLargeJournal SET status = ${to}, stateVersion = stateVersion + 1
-            WHERE planSha256 = ${sha} AND ordinal = 0 AND status = ${from} AND stateVersion = ${version}` === 1, 'state transition failed')
+            WHERE planSha256 = CONVERT(${sha} USING ascii) COLLATE ascii_bin AND ordinal = 0 AND status = CONVERT(${from} USING ascii) COLLATE ascii_bin AND stateVersion = ${version}` === 1, 'state transition failed')
         const after = await lockRow(tx, sha, 0)
         check(verifyHeader(after, plan) === to && after.stateVersion === version + 1, 'state readback mismatch')
     })
@@ -316,8 +334,9 @@ export type FinalGhostSource = {
  * must see every committed receipt and prove absence by the retained keys.
  * Only then collect the post-snapshot (private file, not just a claimed digest).
  * CAS on version + exact receipts rejects any intervening state transition. */
-export async function closeLargeJournal(writer: JournalDatabase, reader: JournalDatabase<JournalTx & AbsenceTx>, input: SealedPlan, ghost: FinalGhostSource) {
+export async function closeLargeJournal(writer: JournalDatabase, reader: JournalDatabase, input: SealedPlan, ghost: FinalGhostSource, prior?: ExpectedProgress) {
     const plan = pin(input), sha = plan.planSha256
+    const expected = prior && { stateVersion: prior.stateVersion, receipts: structuredClone(prior.receipts) }
     let evidence: FinalEvidence, sessionId: string, version: number
     try {
         const { collect } = ghost, pins = structuredClone(ghost.pins), { scope } = JSON.parse(plan.headerJson)
@@ -327,6 +346,8 @@ export async function closeLargeJournal(writer: JournalDatabase, reader: Journal
             await verifyInstance(tx, plan)
             const journal = await snapshot(tx, sha)
             check(journal?.state === 'open' && journal.receipts.length === plan.parts.length, 'incomplete or inactive plan')
+            check(!expected || (journal.stateVersion === expected.stateVersion && receiptHash(journal.receipts) === receiptHash(expected.receipts)),
+                'progress changed before final proof')
             await proveLargeCampaignAbsent(tx, plan)
             const point = await observation(tx)
             observed = true
@@ -350,11 +371,15 @@ export async function closeLargeJournal(writer: JournalDatabase, reader: Journal
         const current = await snapshot(tx, sha)
         check(current?.state === 'open' && current.receipts.length === plan.parts.length && receiptHash(current.receipts) === evidence.receiptSha256,
             'receipts changed before close')
+        // Catch arrivals already visible when taking the close mutex. The executor
+        // still needs independent post-ACK readback; arrivals cannot be ruled out forever.
+        if (expected) await proveLargeCampaignAbsent(tx, plan)
         check(await tx.$executeRaw`UPDATE NewsletterRetentionLargeJournal SET status = 'closed', stateVersion = stateVersion + 1,
             finalEvidenceJson = ${JSON.stringify(evidence)}, committedAtUtc = UTC_TIMESTAMP(3)
-            WHERE planSha256 = ${sha} AND ordinal = 0 AND status = 'open' AND stateVersion = ${version}` === 1, 'close transition failed')
+            WHERE planSha256 = CONVERT(${sha} USING ascii) COLLATE ascii_bin AND ordinal = 0 AND status = CONVERT('open' USING ascii) COLLATE ascii_bin AND stateVersion = ${version}` === 1, 'close transition failed')
         const after = await snapshot(tx, sha)
         check(after?.state === 'closed' && after.stateVersion === version + 1 && after.finalEvidence?.receiptSha256 === evidence.receiptSha256
             && JSON.stringify(after.finalEvidence) === JSON.stringify(evidence), 'close readback mismatch')
     })
+    return evidence
 }
