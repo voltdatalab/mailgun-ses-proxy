@@ -16,6 +16,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Record and verify tested revision
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          test "$actual" = "$EXPECTED_HEAD"
+          printf 'TESTED_HEAD %s\n' "$actual"
       - name: Build private fixture image (no push)
         id: fixture
         shell: bash
@@ -70,8 +78,8 @@ jobs:
             ' "$report" >/dev/null; then failed=1; fi
             # Missing import, accidentally skipped hook, duplicate suite invocation: fail.
             cases=$(grep -Fc 'PASS executor case: ' "$report" || :)
-            if [[ $cases -ne 24 || $(grep -Fxc "EXECUTOR_SUITE_PASS $collation $cases/$cases" "$report") != 1 ]]; then failed=1; fi
-            for name in event-type old-event-time message-recipient error-recipient metadata-timeout skew-close-resume; do
+            if [[ $cases -ne 27 || $(grep -Fxc "EXECUTOR_SUITE_PASS $collation $cases/$cases" "$report") != 1 ]]; then failed=1; fi
+            for name in event-type old-event-time message-recipient error-recipient metadata-timeout current-membership parent-boundary eight-part-checkpoint message-deadlock concurrent-ingest skew-close-resume; do
               if [[ $(grep -Fxc "PASS executor case: $name ($collation)" "$report") != 1 ]]; then failed=1; fi
             done
           done
@@ -105,6 +113,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Record and verify tested revision
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          test "$actual" = "$EXPECTED_HEAD"
+          printf 'TESTED_HEAD %s\n' "$actual"
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: 22

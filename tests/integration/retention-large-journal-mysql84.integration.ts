@@ -365,7 +365,7 @@ async function run() {
 
 void run().then(() => console.log(`PASS: MySQL 8.4.7 journal, connection ${process.argv[3]}`)).catch(error => {
     // Print the failure location, not a driver/assertion message containing inputs.
-    const location = error instanceof Error && error.stack?.match(/(?:retention-large-journal-mysql84\.integration|large-(?:migrations|reservations|snapshot|executor)-mysql84|large-mysql84-fixture|commit-ack)\.ts:\d+(?::\d+)?/)?.[0]
+    const location = error instanceof Error && error.stack?.match(/(?:retention-large-journal-mysql84\.integration|large-(?:migrations|reservations|snapshot|executor|message-deadlock)-mysql84|large-mysql84-fixture|commit-ack)\.ts:\d+(?::\d+)?/)?.[0]
     console.error(`FAIL: disposable MySQL 8.4 large journal (${location || 'setup'}); SQL and credentials withheld`)
     process.exitCode = 1
 })
