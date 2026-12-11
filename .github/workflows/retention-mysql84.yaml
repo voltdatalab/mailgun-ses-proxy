@@ -89,7 +89,10 @@ jobs:
             # Missing import, accidentally skipped hook, duplicate suite invocation: fail.
             cases=$(grep -Fc 'PASS executor case: ' "$report" || :)
             if [[ $cases -ne 31 || $(grep -Fxc "EXECUTOR_SUITE_PASS $collation $cases/$cases" "$report") != 1 ]]; then failed=1; fi
-            for name in event-type old-event-time message-recipient error-recipient metadata-timeout current-membership parent-boundary eight-part-checkpoint resumed-eight-part-checkpoint message-deadlock concurrent-ingest pre-close-arrival pre-commit-close-arrival skew-close-resume sole-close-resume; do
+            for name in new-parent old-event late-event late-insert old-orphan late-orphan-deleted-ses equal-count-key case-only-link ghost-same-totals \
+              event-type old-event-time message-recipient error-recipient target-lock rollback message-deadlock paused-window ack-loss server-timeout \
+              metadata-timeout duplicate concurrent-ingest current-membership parent-boundary eight-part-checkpoint resumed-eight-part-checkpoint \
+              pre-close-arrival pre-commit-close-arrival final-ghost skew-close-resume sole-close-resume; do
               if [[ $(grep -Fxc "PASS executor case: $name ($collation)" "$report") != 1 ]]; then failed=1; fi
             done
           done

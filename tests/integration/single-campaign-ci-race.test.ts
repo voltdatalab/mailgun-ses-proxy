@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { isCampaignRecord, raceBarrier } from './single-campaign-ci-race'
 
 test('matches complete campaign-key fields, including MySQL hex rendering', () => {
@@ -35,4 +35,26 @@ test('contender failure during setup aborts the held transaction without startin
         try { await hold(); steps.push('part attempted') } finally { steps.push('holder settled') }
     }, async () => { throw new Error('setup failed') }, false, async () => { steps.push('checked wait') })).rejects.toThrow('setup failed')
     expect(steps).toEqual(['holder settled'])
+})
+
+test.each(['actor ended', 'stalled observer', 'stale edge'] as const)('never release a holder on a lost observation race: %s', async mode => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    const { interleave, hold, inserting } = raceBarrier(30_000)
+    const issued = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>(), edge = Promise.withResolvers<void>()
+    let writes = 0
+    try {
+        const run = interleave(async () => { try { await hold(); writes++ } finally { finish.resolve() } },
+            async () => { inserting.resolve(); await finish.promise }, false, async deadline => {
+                issued.resolve()
+                if (mode === 'stale edge') vi.spyOn(performance, 'now').mockReturnValue(deadline)
+                await edge.promise
+            })
+        const stopped = expect(run).rejects.toThrow(mode === 'actor ended' ? /contender completed/ : /observation expired/)
+        await issued.promise
+        if (mode === 'actor ended') finish.resolve()
+        else if (mode === 'stale edge') edge.resolve() // timer has not run yet
+        else await vi.advanceTimersByTimeAsync(20_000)
+        await stopped
+        expect(writes).toBe(0)
+    } finally { edge.resolve(); vi.restoreAllMocks(); vi.useRealTimers() }
 })

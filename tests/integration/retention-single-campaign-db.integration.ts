@@ -17,7 +17,7 @@ import { sealPlan } from '../../service/newsletter-retention-large-plan'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
 import { singleCampaignCiTarget } from './single-campaign-ci-target'
 import { assertExactCiGrants } from './single-campaign-ci-grants'
-import { assertRaceSession, assertBatchRefusal, isCampaignRecord, observationMs, observeWrites, raceBarrier, sessionWrites, stageWeight, weightCount } from './single-campaign-ci-race'
+import { assertRaceSession, assertBatchRefusal, isCampaignRecord, observeWrites, raceBarrier, sessionWrites, stageWeight, weightCount } from './single-campaign-ci-race'
 import { readGhostSnapshotFile } from '../../service/newsletter-retention-ghost-snapshot'
 
 const old = new Date('2020-01-01T00:00:00.000Z')
@@ -154,8 +154,7 @@ test('preflight preserves all rows; apply commits and verifies only the selected
 // One connection per pool. Only the fixture reader can inspect both actors.
 // Match the blocking transaction via its own table IX: a duplicate-key probe
 // can materialize the blocker's implicit record lock on the requester's thread.
-async function waitForCampaignLock(small: bigint, large: bigint, smallFirst: boolean, siteId: string, batchId: string) {
-    const deadline = performance.now() + observationMs
+async function waitForCampaignLock(small: bigint, large: bigint, smallFirst: boolean, siteId: string, batchId: string, deadline: number) {
     do {
         const rows = await fixture.$queryRaw<{ smallIsolation: string; largeIsolation: string; lockData: string | null }[]>`SELECT /*+ MAX_EXECUTION_TIME(1000) */
                 t.ISOLATION_LEVEL AS smallIsolation, u.ISOLATION_LEVEL AS largeIsolation, l.LOCK_DATA AS lockData
@@ -271,7 +270,7 @@ test.runIf(process.env.GITHUB_JOB === 'single-campaign-mysql84').each(['runSingl
         const small = () => run(target, true, smallFirst ? heldSmall as unknown as PrismaClient : loser)
         const large = () => persistLargePlan(smallFirst ? loser : heldLarge, plan)
         const [won, lost] = await interleave(async () => smallFirst ? small() : large(), async () => smallFirst ? large() : small(),
-            smallFirst, () => waitForCampaignLock(smallId, largeId, smallFirst, siteId, batchId))
+            smallFirst, deadline => waitForCampaignLock(smallId, largeId, smallFirst, siteId, batchId, deadline))
         if (won.status === 'rejected') throw won.reason
         assert(lost.status === 'rejected' && lost.reason instanceof Error)
         assert.equal(lost.reason.message, 'campaign_reserved')
@@ -372,8 +371,8 @@ async function exerciseHeaderRace(target: Campaign, f: Awaited<ReturnType<typeof
         }
     })
     const [seal, claim] = await interleave(() => persistLargePlan(largeDb, plan), () => run(target, true, smallDb), false,
-        async () => {
-            await waitForCampaignLock(smallId, largeId, false, siteId, batchId)
+        async deadline => {
+            await waitForCampaignLock(smallId, largeId, false, siteId, batchId, deadline)
             assert.equal(partAttempts.length, 0)
             waitObserved = true
         })

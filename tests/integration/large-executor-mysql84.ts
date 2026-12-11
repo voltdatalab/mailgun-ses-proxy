@@ -390,10 +390,12 @@ async function contention(f: Input, ghostDb: PrismaClient, holder: PrismaClient,
     try {
         await Promise.race([entered.promise, holding.then(() => assert.fail('holder ended'))])
         let serverMs = 0, serverWait = 0, errno: unknown
+        const locking = Promise.withResolvers<void>()
         const writer = observe(f.db, async (tx, sql, issue) => {
             if (!/FOR UPDATE|FOR SHARE|LOCK IN SHARE MODE|^DELETE /i.test(sql) || !sql.includes('NewsletterNotifications')) return issue()
             const [settings] = await tx.$queryRaw<{ n: bigint }[]>`SELECT @@SESSION.innodb_lock_wait_timeout AS n`
             const start = performance.now()
+            locking.resolve()
             try { return await issue() } catch (error) {
                 const e = error as { errno?: number; meta?: { code?: string; driverAdapterError?: { cause?: { originalCode?: string } } } }
                 errno = e.errno ?? e.meta?.driverAdapterError?.cause?.originalCode ?? e.meta?.code
@@ -403,11 +405,12 @@ async function contention(f: Input, ghostDb: PrismaClient, holder: PrismaClient,
         let stopped = false
         const attempt = assert.rejects(s.run(1, writer)).then(() => { stopped = true })
         const outcomes = await Promise.allSettled([attempt, (async () => {
+            await Promise.race([locking.promise, attempt.then(() => assert.fail('missing target lock attempt'))])
             await waitGraph(monitor, waiterId, holderId, 'NewsletterNotifications', 'PRIMARY', key)
             await sleep(8500) // strictly longer than the entire part budget; no shortening by the fixture
             assert.equal(String(errno), '1205', 'the actual server error must arrive while holder still owns the key')
             assert(stopped, 'executor must stop while the holder is still active')
-            assert(serverWait >= 1 && serverWait < 7); assert(serverMs < 8000, 'SQL did not stop inside part budget')
+            assert.equal(serverWait,1); assert(serverMs < partBudgetMs, 'SQL did not stop inside part budget')
         })().finally(() => finish.resolve())])
         for (const result of outcomes) if (result.status === 'rejected') throw result.reason
         await suspended(s, []); assert.deepEqual(await source(f.observer, s), before)
@@ -487,15 +490,32 @@ async function duplicate(f: Input, ghostDb: PrismaClient, contender: PrismaClien
     let firstDml = 0, otherDml = 0
     const holder = observe(f.db, async (_tx, sql, issue) => {
         const n = await issue()
-        if (deletes.test(sql)) { firstDml++; assert.equal(n,s.plan.parts[0].rowCount); entered.resolve(); await release.promise }
+        if (deletes.test(sql)) { assert.equal(n,s.plan.parts[0].rowCount); firstDml++; entered.resolve(); await release.promise }
         return n
     })
-    const other = observe(contender, async (_tx, sql, issue) => { if (deletes.test(sql)) otherDml++; return issue() })
+    // Let the contender finish its preflight/Ghost work before starting the
+    // holder's 7s part. Start sampling only at the actual competing lock SQL.
+    const ready = Promise.withResolvers<void>(), locking = Promise.withResolvers<void>()
+    const other = observe(contender, async (_tx, sql, issue, budget) => {
+        if (budget === 'part' && sql.includes('FROM NewsletterRetentionLargeJournal') && sql.endsWith('FOR UPDATE')) locking.resolve()
+        if (deletes.test(sql)) otherDml++
+        return issue()
+    }, async budget => { if (budget === 'part') { ready.resolve(); await entered.promise } })
+    const b = s.run(1, other, independentReader)
+    const bEnded = b.then(() => assert.fail('contender ended before the header wait'))
+    await Promise.race([ready.promise,bEnded])
     const a = s.run(1, holder)
-    await Promise.race([entered.promise, a.then(() => assert.fail('missing first DELETE'))])
-    const attempts = Promise.allSettled([a,s.run(1, other, independentReader)])
-    try { await waitGraph(monitor, second, first, 'NewsletterRetentionLargeJournal', 'PRIMARY', s.plan.planSha256, 0) }
-    finally { release.resolve(); await attempts }
+    const attempts = Promise.allSettled([a,b])
+    try {
+        const aEnded = a.then(() => assert.fail('holder ended before the header wait'))
+        await Promise.race([locking.promise,aEnded,bEnded])
+        await Promise.race([waitGraph(monitor, second, first, 'NewsletterRetentionLargeJournal', 'PRIMARY', s.plan.planSha256, 0),aEnded,bEnded])
+        release.resolve()
+    } catch (error) {
+        if (firstDml) release.reject(error)
+        else entered.reject(error) // contender never began its transaction
+        throw error
+    } finally { await attempts }
     const [,loser] = await attempts
     assert.equal(loser.status,'rejected'); assert.equal(firstDml,1); assert.equal(otherDml,0)
     const stored = await s.read(); assert.equal(stored.receipts.length,1); assert.equal(stored.receipts[0].partSha256,s.plan.parts[0].partSha256)

@@ -24,7 +24,7 @@ export function isCampaignRecord(lockData: string | null, siteId: string, batchI
         fields?.[i]?.toLowerCase() === '0x' + Buffer.from(key).toString('hex'))
 }
 
-export const observationMs = 20_000
+const observationMs = 20_000
 const holderMs = 45_000
 
 // First actor pauses inside its transaction; the second announces its actual
@@ -37,27 +37,36 @@ export function raceBarrier(smallTimeoutMs: number) {
         holding.resolve()
         try { await release.promise } finally { clearTimeout(timer) }
     }
-    async function interleave<A, B>(first: () => Promise<A>, second: () => Promise<B>, smallFirst: boolean, observe: () => Promise<void>) {
+    async function interleave<A, B>(first: () => Promise<A>, second: () => Promise<B>, smallFirst: boolean, observe: (deadline: number) => Promise<void>) {
         const started = performance.now(), holder = first()
         const early = (actor: string) => () => assert.fail(`${actor} completed before its campaign-key wait`)
         const holderEnded = holder.then(early('holder'))
         await Promise.race([holding.promise, holderEnded])
         const secondStarted = performance.now(), contender = second()
         const results = Promise.allSettled([holder, contender] as const)
+        const contenderEnded = contender.then(early('contender'))
+        let timer: ReturnType<typeof setTimeout> | undefined
         try {
-            await Promise.race([inserting.promise, holderEnded, contender.then(early('contender'))])
+            await Promise.race([inserting.promise, holderEnded, contenderEnded])
             // Both actors still use the real transaction options: 118s seal,
             // 30s small apply. Reserve the full observation window even when
             // setup was slow. A 5s acquisition timeout is not a tx lifetime.
-            const until = performance.now() + observationMs + 1_000 // final bounded P_S query
+            const deadline = performance.now() + observationMs
+            const until = deadline + 1_000 // headroom even for the final bounded P_S query
             assert(until < started + holderMs && until < (smallFirst ? started : secondStarted) + smallTimeoutMs,
                 'fixture setup left insufficient live transaction time for observation')
-            await observe()
+            // A server-side SELECT limit does not cover pool acquisition or return
+            // to JS. Do not release on a stale edge if a timer/actor won in flight.
+            const expired = () => new Error('fixture campaign-key observation expired')
+            await Promise.race([holderEnded, contenderEnded, observe(deadline), new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(expired()), Math.max(0, deadline - performance.now()))
+            })])
+            if (performance.now() >= deadline) throw expired()
             release.resolve()
         } catch (error) {
             release.reject(error) // abort the held callback, never issue the next statement
             throw error
-        } finally { await results }
+        } finally { clearTimeout(timer); await results }
         return results
     }
     return { hold, inserting, interleave }
