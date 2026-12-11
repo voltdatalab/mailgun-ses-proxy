@@ -224,6 +224,13 @@ jobs:
                     "a divergent affected-row count after real child DML rolls back the transaction"
                   ] | sort))))
           ' "$report" >/dev/null
+      - name: Check pilot worker, independent policy inputs and default-off controller contract
+        if: ${{ matrix.collation == 'utf8mb4_0900_ai_ci' }}
+        run: |
+          unset DATABASE_URL
+          npm run typecheck
+          node --test tests/scripts/retention-{pilot-inputs,pilot-routing,routine,ops}.node.mjs
+          node node_modules/vitest/vitest.mjs run --retry=0 tests/scripts/retention-pilot-worker.test.ts tests/scripts/retention-pilot-preseal.test.ts
       - name: Historical executor — require committed claim and rollback after child DELETE
         if: ${{ !cancelled() && matrix.collation == 'utf8mb4_0900_ai_ci' && steps.restricted.outcome == 'success' }}
         env:
