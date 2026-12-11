@@ -112,6 +112,10 @@ function project(record) {
 function pilotReportParts(s) {
     const finished = s.status === 'completed', partial = s.status === 'partial', halted = s.status === 'halted'
     const reason = s.reason
+    if (['pilot_night_claimed','lock_exists','pause_present','worker_budget_exceeded','control_path_failed'].includes(reason)) {
+        check(s.status === (reason === 'lock_exists' ? 'locked' : reason === 'pause_present' ? 'paused' : 'halted') && s.attempted === 0 && s.succeeded === 0)
+        return [`Núcleo retention\nmode=pilot status=${s.status} reason=${reason} attempted=0 succeeded=0`]
+    }
     check((finished && s.state === 'closed' && reason === 'ok') ||
         (partial && s.state === 'partial_verified' && ['row_budget','time_budget'].includes(reason)) ||
         (halted && ['closed','suspended','unknown'].includes(s.state) &&
@@ -132,7 +136,7 @@ function pilotReportParts(s) {
     const fields = ['status','state','reason','parts','rows','partP95Ms','partMaxMs','closeMs','waits','backlogStart','backlogEnd','backlogNet']
     return ['Núcleo retention\nmode=pilot ' + fields.map(k => `${k}=${s[k] === null ? 'unknown' : s[k]}`).join(' ')]
 }
-function reportParts(summary) {
+export function reportParts(summary) {
     if (summary?.mode === 'pilot') return pilotReportParts(summary)
     const lines = ['Núcleo retention', project(summary)]
     if (['simulate','simulation','apply'].includes(summary?.mode)) lines.push(`mode=${summary.mode}`)

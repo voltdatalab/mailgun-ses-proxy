@@ -13,7 +13,6 @@ const input = new URL('../../scripts/retention-pilot-inputs.mjs?fixture',import.
 const ops = new URL('../../scripts/retention-ops.mjs?fixture',import.meta.url).href
 const hook = registerHooks({load(url,context,next) {
     const result = next(url,context)
-    if (url === ops) return {...result,source:String(result.source)+'\nexport { reportParts }'}
     if (url !== input) return result
     const src = String(result.source).replace("import * as fs from 'node:fs'",'const fs = globalThis.fixtureFS')
         .replace("import { setTimeout as sleep } from 'node:timers/promises'",'const sleep = n => globalThis.fixture.sleep(n)')
@@ -138,7 +137,7 @@ test('reject missing coverage, replay, reset, stale/future, wrong origin/scope, 
     for (const mutate of [d=>{d.frames=[]},d=>{d.version++},d=>{d.proxy.siteId='other'},d=>{d.proxy.serverUuid='other'},d=>{d.metricVersion='other'},d=>{d.approvalSha256=H('other')},
         d=>{d.backlogSourceId=d.sourceId},d=>{d.sourceId='other'},d=>{d.runId='1'.repeat(32)},d=>{d.invocationId='1'.repeat(32)},d=>{d.epochId='1'.repeat(32)},
         (d,f)=>{f.seq++},(d,f)=>{f.fromMs++},(d,f)=>{f.complete=false},(d,f)=>{f.dropped=1},(d,f)=>{f.windowFromMs--},(d,f)=>{f.backlogAtMs--},(d,f)=>{f.backlogRows=null},
-        (d,f)=>{f.send.n=99},(d,f)=>{f.create.p99Ms=1},(d,f)=>{f.interval.waits=1},(d,f)=>{f.cumulative.errno1205=1},(d,f)=>{delete f.interval.errno1213},
+        (d,f)=>{f.send.n=99},(d,f)=>{f.create.n=199},(d,f)=>{f.send.n=199},(d,f)=>{f.create.p99Ms=1},(d,f)=>{f.interval.waits=1},(d,f)=>{f.cumulative.errno1205=1},(d,f)=>{delete f.interval.errno1213},
         (d,f)=>{f.endMonoMs+=1001},(d,f)=>{f.endMonoMs=d.originMonoMs},(d,f,x)=>{x.now+=10001;x.mono+=10001},(d,f,x)=>{x.now--},(d,f,x)=>{x.now+=1001},(d,f,x)=>{x.mono--}]) {
         const f=setup(t), a=f.load(); mutate(f.doc,f.doc.frames[0],f); f.sample(); assert.deepEqual(await f.read(a),unknown,String(mutate))
     }

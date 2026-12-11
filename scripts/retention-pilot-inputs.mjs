@@ -224,7 +224,8 @@ function evaluate(doc,h,now,mono) {
             Math.abs((f.endMonoMs-doc.originMonoMs)-(f.endMs-a.startMs)) <= 1000 && f.windowFromMs === f.endMs-WINDOW &&
             f.backlogAtMs === f.endMs && count(f.backlogRows))
         for (const k of routes) {
-            quantiles(f[k]); latency ||= f[k].p95Ms > b[k].p95Ms || f[k].p99Ms > b[k].p99Ms
+            quantiles(f[k]); check(f[k].n >= b[k].n) // approved minimum normal-window population, per route
+            latency ||= f[k].p95Ms > b[k].p95Ms || f[k].p99Ms > b[k].p99Ms
         }
         keys(f.interval,'waits errno1205 errno1213'); keys(f.cumulative,'waits errno1205 errno1213')
         totals = counters.map((k,j) => {

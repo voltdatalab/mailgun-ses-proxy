@@ -92,7 +92,11 @@ test('fixed live protocol: constrained env/fds/clock; no stdout+stderr ambiguity
         good({...partial,parts:1}),good({...partial,private:'forbidden'}),{...good(partial),stdout:JSON.stringify(partial)}]) {
         assert.throws(()=>dispatchPilot(ctx,()=>result))
     }
-    assert.throws(()=>checkPilotReport({...closed,closeMs:-1})); assert.equal(pilotTopicSummary({reason:'pilot_night_claimed'}).reason,'limit_reached')
+    assert.throws(()=>checkPilotReport({...closed,closeMs:-1}))
+    assert.throws(()=>checkPilotReport({...partial,state:'suspended',status:'halted'}))
+    const duplicate = {mode:'pilot',status:'halted',reason:'pilot_night_claimed',attempted:0,succeeded:0}
+    assert.deepEqual(pilotTopicSummary({...duplicate,private:'forbidden'}),duplicate)
+    assert.throws(()=>pilotTopicSummary({...duplicate,attempted:1}))
 })
 test('real Node TypeScript worker rejects a bare invocation without touching any state',()=>{
     const loader=fileURLToPath(new URL('../../scripts/retention-pilot-typescript.mjs',import.meta.url))

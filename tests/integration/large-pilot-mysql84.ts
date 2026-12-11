@@ -6,7 +6,8 @@ import type { Pool } from 'mariadb'
 import { runRoutine } from '../../scripts/retention-routine.mjs'
 import { discover } from '../../scripts/retention-discovery.mjs'
 import { freshPilotGate, ghostSource } from '../../scripts/retention-pilot-live.mjs'
-import { operationalGate } from '../../scripts/retention-ops.mjs'
+import { operationalGate, reportParts } from '../../scripts/retention-ops.mjs'
+import { pilotTopicSummary } from '../../scripts/retention-pilot-dispatch.mjs'
 import { runLargePilotNight, type PilotReport } from '../../service/newsletter-retention-large-pilot.js'
 import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -147,12 +148,19 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
     const deps = { root, utcNow:() => wall, now:() => clockOffset + performance.now()-started,
         discover, openPool: async () => { discovery++; return openPool() }, ghostTotals:() => assert.fail('sealed campaign must not enter discovery'),
         spawn:() => assert.fail('unexpected external command'), observe:() => assert.fail('unexpected legacy gate'),
-        report:async (summary: unknown) => {
+        report:async (summary: {mode:string;reason:string|null}) => {
             assert(existsSync(join(root,'RUNNING')))
             const wire = JSON.stringify(summary)+'\n', file = join(root,`report-${reports.length}.json`)
             await writeFile(file,wire,{mode:0o600,flag:'wx'})
             assert.equal((await stat(file)).mode & 0o777,0o600); assert.equal(await readFile(file,'utf8'),wire)
             assert(!wire.includes(s.batchId) && !wire.includes(s.scope.campaignSha256) && !wire.includes('@example.invalid'))
+            if (summary.mode === 'pilot') {
+                const [text] = reportParts(pilotTopicSummary(summary))
+                assert(text.startsWith('Núcleo retention\nmode=pilot '))
+                assert(!text.includes(s.batchId) && !text.includes(s.scope.campaignSha256) && !text.includes('@example.invalid'))
+                if (summary.reason === 'pilot_night_claimed') assert.equal(text,
+                    'Núcleo retention\nmode=pilot status=halted reason=pilot_night_claimed attempted=0 succeeded=0')
+            }
             reports.push(JSON.parse(wire))
         },
         pilotWorker:async (ctx:Context) => {
@@ -167,10 +175,12 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
             const input:typeof handoff = JSON.parse(received.toString())
             assert(s.manifestFile); assert.equal((await stat(s.manifestFile)).mode & 0o777,0o600)
             assert.equal(sha(await readFile(s.manifestFile)),input.manifestSha256)
-            const w = f.restricted.client(), r = f.restricted.client(), ghost = fixtureGhost(root,s,input.ghost)
+            const w = f.restricted.client(), r = f.restricted.client(), gatePool = openPool(), ghost = fixtureGhost(root,s,input.ghost)
             let ownWriter = true
             try {
-                assert.notEqual(await checkClient(f,w),await checkClient(f,r))
+                const [gateSession] = await gatePool.query('SELECT CONNECTION_ID() AS id, CURRENT_USER() AS account, @@collation_connection AS c')
+                assert.deepEqual([gateSession.account,gateSession.c],[`${f.restricted.user}@localhost`,f.collation])
+                assert.equal(new Set([await checkClient(f,w),await checkClient(f,r),gateSession.id].map(String)).size,3)
                 const telemetry = async () => {
                     // No external gate may execute under a writer transaction.
                     assert.equal(trace.active,0); if (blocked) { blocked++; assert.fail('gate retried after refusal') }
@@ -198,20 +208,20 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
                     if (scenario === 'missing') { blocked++; return {ok:true,reason:'ok' as const,waits:null,backlog:null} }
                     return {ok:true,reason:'ok' as const,waits:0,backlog:n}
                 }
-                const gate = freshPilotGate({pool:r,env,root,approval:input,control:ctx.control,telemetry,
-                    observe:async () => { const options = {env,sqs:{send:async (cmd:{input:{QueueUrl:string}}) => {
+                const gate = freshPilotGate({pool:gatePool,env,root,approval:input,control:ctx.control,telemetry,
+                    observe:async (pool:Pool,site:string) => { assert.equal(pool,gatePool); assert.equal(site,input.proxy.siteId); const options = {env,sqs:{send:async (cmd:{input:{QueueUrl:string}}) => {
                         const name = cmd.input.QueueUrl.split('/').at(-1); assert(name)
                         const arn = 'arn:aws:sqs:us-east-1:123456789012:'
                         return {Attributes:{QueueArn:arn+name,ApproximateNumberOfMessages:
                             scenario === 'queue' && trace.deletes.length === 1 && name === 'a' ? '1' : '0',
                             ApproximateNumberOfMessagesNotVisible:'0',ApproximateNumberOfMessagesDelayed:'0',
                             ...(name.length === 1 ? {RedrivePolicy:JSON.stringify({deadLetterTargetArn:arn+name+'-dlq'})} : {})}}
-                    }}}; return operationalGate(r,input.proxy.siteId,options) }})
+                    }}}; return operationalGate(pool,site,options) }})
                 ownWriter = false // the executor consumes this lane; never retry its disconnect
                 return await runLargePilotNight({writer:tracedWriter(w,trace),reader:r,proxyPins:ctx.config.proxy,
                     planSha256:input.planSha256,manifestSha256:input.manifestSha256,campaignSha256:input.campaignSha256,
                     expectedCounts:input.counts,ghost,control:ctx.control,gate,nowMs:ctx.nowMs,deadlineMs:ctx.deadlineMs})
-            } finally { try { ghost.cleanup() } finally { await Promise.all([ownWriter && w.$disconnect(),r.$disconnect()]) } }
+            } finally { try { ghost.cleanup() } finally { await Promise.all([ownWriter && w.$disconnect(),r.$disconnect(),gatePool.end()]) } }
         },
     }
     return { trace,arrivalId,outsideId,env,root,reports, calls:() => calls,discovery:() => discovery,blocked:() => blocked,

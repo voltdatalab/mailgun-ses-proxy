@@ -194,6 +194,7 @@ export async function runRoutine(argv, env = process.env, deps = live) {
     if (argv.length === 1 && argv[0] === '--help') return {help:usage}
     const {root} = deps, {action,mode,manifest,limit,pilot} = command(argv,env,root)
     const work = path.join(root,'RUNNING'), pause = path.join(root,'PAUSE')
+    const noDispatch = pilot ? {mode:'pilot',attempted:0,succeeded:0} : {mode}
     let locked = false, attemptedReport, pool, callbacks
     async function report(summary) {
         check(!attemptedReport); attemptedReport = summary
@@ -210,10 +211,10 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         privateDir(root)
         try { mkdirSync(work,{mode:0o700}); locked = true } catch (err) {
             if (err.code !== 'EEXIST') throw err
-            return await report({status:'locked',reason:'lock_exists',mode})
+            return await report({status:'locked',reason:'lock_exists',...noDispatch})
         }
         const paused = () => lstatSync(pause,{throwIfNoEntry:false}) !== undefined
-        if (paused()) return await report({status:'paused',reason:'pause_present',mode})
+        if (paused()) return await report({status:'paused',reason:'pause_present',...noDispatch})
         if (pilot) {
             // No discovery, saved legacy manifest, legacy executor or DB pool on this lane.
             const invoke = deps.pilotWorker ?? (await import('./retention-pilot-dispatch.mjs')).dispatchPilot

@@ -16,7 +16,7 @@ export function checkPilotReport(r) {
         r.backlogNet === (r.backlogStart === null || r.backlogEnd === null ? null : r.backlogStart-r.backlogEnd) && bools.every(k => typeof r[k] === 'boolean'))
     check((r.status === 'completed' && r.state === 'closed' && r.reason === 'ok') ||
         (r.status === 'partial' && r.state === 'partial_verified' && ['row_budget','time_budget'].includes(r.reason)) ||
-        (r.status === 'halted' && ['unknown','closed','suspended'].includes(r.state) && r.reason !== 'ok'))
+        (r.status === 'halted' && ['unknown','closed','suspended'].includes(r.state) && !['ok','row_budget','time_budget'].includes(r.reason)))
     check(r.status === 'halted' || (!r.pauseVerified && !r.quarantineWriter && !r.prefixReconciled))
     check(r.rows <= r.parts*100 && (r.partP95Ms === null) === (r.partMaxMs === null) &&
         (r.partMaxMs === null || (r.parts > 0 && r.partP95Ms <= r.partMaxMs)) && (r.status === 'halted' || !r.parts || r.partMaxMs !== null) &&
@@ -24,12 +24,12 @@ export function checkPilotReport(r) {
         (r.reason !== 'lock_wait' || (count(r.waits) && r.waits > 0)))
     return Object.fromEntries(keys.map(k => [k,r[k]]))
 }
-// System-control refusals are not executor receipts. Use the existing topic
-// vocabulary; retain the exact controller reason and worker receipt privately.
+// Controller refusals never have a worker receipt or measured telemetry.
+// Preserve their pilot identity and exact reason, without inventing a legacy apply.
 export function pilotTopicSummary(s) {
-    if (s.reason === 'pilot_night_claimed') return {mode:'apply',status:'skipped',reason:'limit_reached',attempted:0,succeeded:0}
-    if (['lock_exists','pause_present','worker_budget_exceeded','control_path_failed'].includes(s.reason)) {
-        return {mode:'apply',status:s.status,reason:s.reason,attempted:0,succeeded:0}
+    if (['pilot_night_claimed','lock_exists','pause_present','worker_budget_exceeded','control_path_failed'].includes(s.reason)) {
+        check(s.attempted === 0 && s.succeeded === 0 && !s.pilot)
+        return {mode:'pilot',status:s.status,reason:s.reason,attempted:0,succeeded:0}
     }
     if (s.reason === 'pilot_execution_failed' || (s.status === 'halted' && s.state === 'partial_verified')) {
         return {...s, mode:'pilot',status:'halted',reason:s.reason === 'paused' ? 'paused' : 'executor',
