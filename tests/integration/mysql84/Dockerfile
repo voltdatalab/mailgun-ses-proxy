@@ -21,10 +21,11 @@ COPY --from=deps /fixture/vendor ./vendor
 COPY --from=deps /fixture/lib/generated ./lib/generated
 COPY prisma ./prisma
 COPY service ./service
+COPY scripts ./scripts
 COPY tests/integration ./tests/integration
 USER mysql
 # Check native runtime/loader dependencies on Oracle Linux while building; no DB.
 RUN /usr/local/bin/node --version && /usr/local/bin/bun --version \
     && /fixture/node_modules/@prisma/engines/schema-engine-rhel-openssl-3.0.x --version \
-    && /usr/local/bin/bun --no-env-file -e "import { exerciseLargeExecutor } from './tests/integration/large-executor-mysql84.ts'; if (typeof exerciseLargeExecutor !== 'function') throw Error('fixture import failed')"
+    && /usr/local/bin/bun --no-env-file -e "import { exerciseLargeExecutor } from './tests/integration/large-executor-mysql84.ts'; import { exerciseLargePilot } from './tests/integration/large-pilot-mysql84.ts'; if ([exerciseLargeExecutor,exerciseLargePilot].some(fn => typeof fn !== 'function')) throw Error('fixture import failed')"
 ENTRYPOINT ["/usr/local/bin/bun"]

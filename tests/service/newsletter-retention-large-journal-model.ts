@@ -160,7 +160,8 @@ export class Model implements JournalDatabase<FakeTx> {
             },
             mark(part) {
                 const { parentId, table, rows } = JSON.parse(part.bodyJson)
-                expect(parentId).toBe('b'); expect(JSON.parse(part.headerJson).scope.siteId).toBe(siteId)
+                expect(JSON.parse(part.headerJson).parents.map((p: {parentId:string}) => p.parentId)).toContain(parentId)
+                expect(JSON.parse(part.headerJson).scope.siteId).toBe(siteId)
                 return (rows as string[][]).filter(([id]) => writable().present.delete(`${table}:${parentId}:${id}`)).length
             }
         }

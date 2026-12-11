@@ -107,7 +107,33 @@ function project(record) {
     }
     return out.join(' ') || 'details_unavailable'
 }
+// Separate projection: never pass a pilot receipt through project(), including
+// its digest, generic counts, arbitrary reason maps or nested receipt handling.
+function pilotReportParts(s) {
+    const finished = s.status === 'completed', partial = s.status === 'partial', halted = s.status === 'halted'
+    const reason = s.reason
+    check((finished && s.state === 'closed' && reason === 'ok') ||
+        (partial && s.state === 'partial_verified' && ['row_budget','time_budget'].includes(reason)) ||
+        (halted && ['closed','suspended','unknown'].includes(s.state) &&
+            ['queue','ingestion','latency','lock_wait','lock_error','telemetry','paused','scope','executor','commit_unknown'].includes(reason)))
+    for (const k of ['pauseVerified','prefixReconciled','quarantineWriter']) {
+        if (Object.hasOwn(s,k)) check(typeof s[k] === 'boolean' && (!(finished || partial) || !s[k]))
+    }
+    check(isCount(s.parts) && isCount(s.rows) && s.rows <= 10_000 && s.parts <= s.rows && s.rows <= s.parts*100)
+    const optional = x => x === null || isCount(x)
+    check([s.partP95Ms,s.partMaxMs,s.closeMs,s.waits,s.backlogStart,s.backlogEnd].every(optional))
+    check((s.partP95Ms === null) === (s.partMaxMs === null) && (s.partMaxMs === null || (s.parts > 0 && s.partP95Ms <= s.partMaxMs)))
+    check(halted || !s.parts || s.partMaxMs !== null)
+    // Closed may be a readback of *prior* closure; don't invent a close duration.
+    check(s.closeMs === null || s.state === 'closed')
+    check((s.backlogStart === null || s.backlogEnd === null) ? s.backlogNet === null : s.backlogNet === s.backlogStart - s.backlogEnd)
+    check(!(finished || partial) || (s.waits === 0 && s.backlogNet !== null))
+    check(reason !== 'lock_wait' || (isCount(s.waits) && s.waits > 0))
+    const fields = ['status','state','reason','parts','rows','partP95Ms','partMaxMs','closeMs','waits','backlogStart','backlogEnd','backlogNet']
+    return ['Núcleo retention\nmode=pilot ' + fields.map(k => `${k}=${s[k] === null ? 'unknown' : s[k]}`).join(' ')]
+}
 function reportParts(summary) {
+    if (summary?.mode === 'pilot') return pilotReportParts(summary)
     const lines = ['Núcleo retention', project(summary)]
     if (['simulate','simulation','apply'].includes(summary?.mode)) lines.push(`mode=${summary.mode}`)
     const reasons = new Map()

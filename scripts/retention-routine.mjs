@@ -9,7 +9,7 @@ import { ghostStateSha256 } from '../service/newsletter-retention-ghost-state.mj
 import { childTimeoutMs, socketTimeoutMs, workerBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
 import { campaignErrorFrom } from '../service/newsletter-retention-diagnostic.mjs'
 import { discover, loadManifest, saveManifest } from './retention-discovery.mjs'
-import { runBatch } from './retention-batch.mjs'
+import { runBatch, runPilotBatch } from './retention-batch.mjs'
 
 const ROOT = '/var/lib/nucleo-retention', BUN = '/opt/nucleo-retention/bin/bun'
 const script = name => fileURLToPath(new URL(name, import.meta.url))
@@ -17,7 +17,8 @@ const snapshotScript = script('./newsletter-retention-ghost-snapshot.mjs'), sing
 const usage = `Usage: node scripts/retention-routine.mjs discover MANIFEST | simulate MANIFEST | apply MANIFEST | nightly
 MANIFEST: a .json filename under ${ROOT}/manifests, or its absolute path.
 nightly discovers a new manifest; RETENTION_MODE defaults to simulate. Only explicit apply enables deletion.
-RETENTION_LIMIT: 1..100 campaigns (default 10). No automatic retries; RUNNING and PAUSE require operator reconciliation after an uncertain run.`
+RETENTION_LIMIT: 1..100 campaigns (default 10). No automatic retries; RUNNING and PAUSE require operator reconciliation after an uncertain run.
+Exact RETENTION_LARGE_PILOT=1 is nightly-only and requires explicit apply/1 plus a pre-approved existing v2 plan; it never discovers a campaign.`
 const tables = ['batches','messages','errors','notifications'], totals = ['recipients','delivered','failed','opened']
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
@@ -40,7 +41,11 @@ function command(argv, env, root) {
     const manifest = path.join(dir,base)
     check(matches(base,/^[A-Za-z0-9][A-Za-z0-9._-]{0,155}\.json$/) && (nightly || file === base || file === manifest), 'invalid_arguments')
     const limit = env.RETENTION_LIMIT ?? '10'; check(matches(limit,/^(?:[1-9]\d?|100)$/), 'invalid_configuration')
-    return { action, mode, manifest, limit:Number(limit) }
+    const flag = env.RETENTION_LARGE_PILOT
+    check(flag === undefined || flag === '0' || flag === '1')
+    const pilot = flag === '1'
+    check(!pilot || (nightly && mode === 'apply' && env.RETENTION_LIMIT === '1'))
+    return { action, mode, manifest, limit:Number(limit), pilot }
 }
 
 // A real, non-replaceable path. A root-owned sticky temp root is safe for
@@ -55,7 +60,7 @@ function privateDir(dir, credential = false) {
         if (part === dir) check(credential ? !(s.mode & 0o077) : s.uid === uid && (s.mode & 0o7777) === 0o700, 'unsafe_state')
     }
 }
-function privateBytes(file, max, credential = false) {
+export function privateBytes(file, max, credential = false) {
     const fd = openSync(file,F.O_RDONLY | F.O_NOFOLLOW | F.O_NONBLOCK)
     let keep = false
     try {
@@ -82,7 +87,7 @@ export function proxyOptions(env) {
     return { host:'127.0.0.1', port:3306, user:'newsletter_retention', database, password, connectionLimit:1, cachingRsaPublicKey:'/etc/nucleo-retention/proxy-rsa-public.pem',
         minimumIdle:0, connectTimeout:5000, acquireTimeout:5000, socketTimeout:socketTimeoutMs, multipleStatements:false, timezone:'Z' }
 }
-function pins(env) {
+export function pins(env) {
     const proxy = {siteId:env.NUCLEO_SITE_ID,databaseName:env.NUCLEO_PROXY_DATABASE_NAME,serverUuid:env.NUCLEO_PROXY_SERVER_UUID}
     const ghost = {databaseName:env.NUCLEO_GHOST_DATABASE_NAME,serverUuid:env.NUCLEO_GHOST_SERVER_UUID}
     check(matches(proxy.siteId,/^[a-zA-Z0-9._-]{1,191}$/) && [proxy,ghost].every(p => matches(p.databaseName,/^[a-zA-Z0-9_-]{1,64}$/)) &&
@@ -177,13 +182,17 @@ const live = {
     root: ROOT, spawn:spawnSync, discover, ghostTotals:readPinnedGhostTotals,
     openPool: async sql => (await import('mariadb')).default.createPool(sql),
     observe: async (...args) => (await import('./retention-ops.mjs')).operationalGate(...args),
-    report: async summary => (await import('./retention-ops.mjs')).sendTopicReport(summary),
+    report: async summary => {
+        const { sendTopicReport } = await import('./retention-ops.mjs')
+        if (summary.mode !== 'pilot') return sendTopicReport(summary)
+        return sendTopicReport((await import('./retention-pilot-dispatch.mjs')).pilotTopicSummary(summary))
+    },
 }
 // Dependency injection is programmatic and offline only: CLI accepts no hooks,
 // executable paths, credential values, DB URLs, state roots or transport overrides.
 export async function runRoutine(argv, env = process.env, deps = live) {
     if (argv.length === 1 && argv[0] === '--help') return {help:usage}
-    const {root} = deps, {action,mode,manifest,limit} = command(argv,env,root)
+    const {root} = deps, {action,mode,manifest,limit,pilot} = command(argv,env,root)
     const work = path.join(root,'RUNNING'), pause = path.join(root,'PAUSE')
     let locked = false, attemptedReport, pool, callbacks
     async function report(summary) {
@@ -205,6 +214,12 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         }
         const paused = () => lstatSync(pause,{throwIfNoEntry:false}) !== undefined
         if (paused()) return await report({status:'paused',reason:'pause_present',mode})
+        if (pilot) {
+            // No discovery, saved legacy manifest, legacy executor or DB pool on this lane.
+            const invoke = deps.pilotWorker ?? (await import('./retention-pilot-dispatch.mjs')).dispatchPilot
+            return await runPilotBatch({root, report, retainRunning:() => { locked = false }, now:deps.now, utcNow:deps.utcNow,
+                execute: ctx => invoke({ ...ctx, root, env, config:pins(env) })})
+        }
         const dir = path.dirname(manifest)
         try { mkdirSync(dir,{mode:0o700}) } catch (err) { if (err.code !== 'EEXIST') throw err }
         privateDir(dir)

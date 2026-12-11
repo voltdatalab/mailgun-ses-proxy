@@ -211,7 +211,7 @@ export class JournalCommitUnknown extends Error {
         void cause // Retain constructor compatibility without exposing driver data.
     }
 }
-async function writeOnce<Tx extends JournalTx, T>(db: JournalDatabase<Tx>, sha: string, ordinal: number, budget: TransactionOptions, work: (tx: Tx) => Promise<T>): Promise<T> {
+async function writeOnce<Tx extends JournalTx, T>(db: JournalDatabase<Tx>, sha: string, ordinal: number, budget: TransactionOptions, work: (tx: Tx) => Promise<T>, preDmlStop?: Error): Promise<T> {
     let entered = false, callbackFinished = false
     try {
         const result = await db.$transaction(async tx => {
@@ -225,6 +225,8 @@ async function writeOnce<Tx extends JournalTx, T>(db: JournalDatabase<Tx>, sha: 
         return result
     } catch (error) {
         if (callbackFinished) throw new JournalCommitUnknown(sha, ordinal, undefined)
+        // Only the invocation's own pre-DML refusal may request a clean partial.
+        if (preDmlStop && error === preDmlStop) throw preDmlStop
         throw sanitized(error, 'write failed')
     }
 }
@@ -306,7 +308,7 @@ export async function assertLargePartJournalTx(tx: JournalTx, plan: SealedPlan, 
 /** The journal owns the interactive transaction boundary. The immutable header
  * is the shared mutex for every part of this plan. No standalone receipt writer;
  * no mutation callback on duplicate, conflict, failed seal, or out-of-order part. */
-export async function applyLargeJournalPart<Tx extends JournalTx>(db: JournalDatabase<Tx>, input: SealedPlan, ordinal: number, mutate: ScopedPartMutation<Tx>, prior?: ExpectedProgress):
+export async function applyLargeJournalPart<Tx extends JournalTx>(db: JournalDatabase<Tx>, input: SealedPlan, ordinal: number, mutate: ScopedPartMutation<Tx>, prior?: ExpectedProgress, preDmlStop?: Error):
 Promise<{ outcome: 'committed' | 'alreadyCommitted'; receipt: PartReceipt }> {
     const plan = pin(input), sha = plan.planSha256
     check(Number.isSafeInteger(ordinal) && ordinal > 0 && ordinal <= plan.parts.length, 'ordinal outside plan')
@@ -331,7 +333,7 @@ Promise<{ outcome: 'committed' | 'alreadyCommitted'; receipt: PartReceipt }> {
         const receipt = receiptOf(await lockRow(tx, sha, ordinal), sha, p)
         check(receipt, 'receipt readback missing')
         return { outcome: 'committed', receipt }
-    })
+    }, preDmlStop)
 }
 
 // A stale operator decision must not resume a later suspension (ABA). Both
@@ -390,7 +392,8 @@ async function absenceView(reader: JournalDatabase, plan: SealedPlan, inspect: (
  * coexist with durable closure, so require independent post-ACK readback.
  * The executor's dedicated writer lane sets and verifies 1s row/metadata
  * lock waits before opening any table, independent of the Prisma timeout. */
-export async function closeLargeJournal(writer: JournalDatabase, reader: JournalDatabase, input: SealedPlan, ghost: FinalGhostSource, prior?: ExpectedProgress) {
+export async function closeLargeJournal(writer: JournalDatabase, reader: JournalDatabase, input: SealedPlan, ghost: FinalGhostSource, prior?: ExpectedProgress,
+    admission?: { beforeDispatch(): Promise<void>; beforeDml(): void; stop: Error }) {
     const plan = pin(input), sha = plan.planSha256
     const expected = prior && { stateVersion: prior.stateVersion, receipts: structuredClone(prior.receipts) }
     const { scope } = JSON.parse(plan.headerJson)
@@ -414,6 +417,7 @@ export async function closeLargeJournal(writer: JournalDatabase, reader: Journal
             ghostFileSha256: file.sha256, ghostStateSha256: state }
     } catch (error) { throw sanitized(error, 'final observation failed') }
     const version = proxy.stateVersion
+    await admission?.beforeDispatch() // fresh, after both external proofs; no write transaction/locks
     const writerId = await writeOnce(writer, sha, 0, closeBudget, async tx => {
         await verifyInstance(tx, plan)
         const row = await lockRow(tx, sha, 0)
@@ -429,6 +433,7 @@ export async function closeLargeJournal(writer: JournalDatabase, reader: Journal
         const local = await observation(tx)
         const freshAt = (time: number) => utcMs(evidence.ghostReadAtUtc) <= time && time - proxy.now.getTime() <= 3_600_000
         check(local.sessionId !== proxy.sessionId && freshAt(local.now.getTime()), 'invalid final observation')
+        admission?.beforeDml() // local clock only; never poll external telemetry under locks
         check(await tx.$executeRaw`UPDATE NewsletterRetentionLargeJournal SET status = 'closed', stateVersion = stateVersion + 1,
             finalEvidenceJson = ${JSON.stringify(evidence)}, committedAtUtc = UTC_TIMESTAMP(3)
             WHERE planSha256 = CONVERT(${sha} USING ascii) COLLATE ascii_bin AND ordinal = 0 AND status = CONVERT('open' USING ascii) COLLATE ascii_bin AND stateVersion = ${version}` === 1, 'close transition failed')
@@ -436,7 +441,7 @@ export async function closeLargeJournal(writer: JournalDatabase, reader: Journal
         check(verifyHeader(after, plan) === 'closed' && after.stateVersion === version + 1 && after.finalEvidenceJson === JSON.stringify(evidence)
             && freshAt(after.committedAtUtc!.getTime()), 'close readback mismatch')
         return local.sessionId
-    })
+    }, admission?.stop)
     const postClose = await absenceView(reader, plan, journal => {
         check(journal.state === 'closed' && journal.stateVersion === version + 1 && JSON.stringify(journal.finalEvidence) === JSON.stringify(evidence),
             'close readback mismatch')

@@ -36,7 +36,9 @@ jobs:
           git ls-files -z -- package.json package-lock.json prisma.config.ts prisma/schema.prisma \
             'vendor/braces/**' 'prisma/migrations/**/migration.sql' prisma/migrations/migration_lock.toml \
             service/newsletter-retention-campaign-claim.ts service/newsletter-retention-diagnostic.mjs \
-            'service/newsletter-retention-large-*' 'service/newsletter-retention-ghost-*' \
+            'service/newsletter-retention-large-*' 'service/newsletter-retention-ghost-*' service/newsletter-retention-campaign-budget.mjs \
+            scripts/retention-routine.mjs scripts/retention-batch.mjs scripts/retention-discovery.mjs scripts/newsletter-retention-ghost-snapshot.mjs \
+            'scripts/retention-pilot-*.mjs' scripts/retention-ops.mjs scripts/retention-queue-refs.mjs \
             tests/integration/single-campaign-ci-grants.ts 'tests/integration/retention-large-*' 'tests/integration/large-*mysql84*.ts' 'tests/integration/mysql84/**' | \
             tar --null -T - -cf - | tar -xf - -C "$context"
           docker build --file "$context/tests/integration/mysql84/Dockerfile" \
@@ -44,7 +46,7 @@ jobs:
           image=$(<"$context/image.id")
           [[ $image =~ ^sha256:[a-f0-9]{64}$ ]]
           printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
-      - name: Require journal and executor suites for all three connection collations
+      - name: Require journal, executor and nightly pilot suites for all three connection collations
         shell: bash
         env:
           IMAGE_ID: ${{ steps.fixture.outputs.image }}
@@ -94,6 +96,13 @@ jobs:
               metadata-timeout duplicate concurrent-ingest current-membership parent-boundary eight-part-checkpoint resumed-eight-part-checkpoint \
               pre-close-arrival pre-commit-close-arrival final-ghost skew-close-resume sole-close-resume; do
               if [[ $(grep -Fxc "PASS executor case: $name ($collation)" "$report") != 1 ]]; then failed=1; fi
+            done
+            pilot_cases=(default-off-legacy latency-before-first queue-between-parts missing-signal-no-retry
+              arrival-suspends time-budget-safe-return row-cap-overflow-partial same-night-no-dispatch next-night-exact-close)
+            if [[ $(grep -Fc 'PASS pilot case: ' "$report" || :) -ne ${#pilot_cases[@]} ||
+                  $(grep -Fxc "PILOT_SUITE_PASS $collation ${#pilot_cases[@]}/${#pilot_cases[@]}" "$report") != 1 ]]; then failed=1; fi
+            for name in "${pilot_cases[@]}"; do
+              if [[ $(grep -Fxc "PASS pilot case: $name ($collation)" "$report") != 1 ]]; then failed=1; fi
             done
           done
           exit "$failed"

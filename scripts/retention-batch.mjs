@@ -1,5 +1,5 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, rmdirSync } from 'node:fs'
-import { basename, dirname, resolve } from 'node:path'
+import { closeSync, constants, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, rmdirSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { campaignFailure } from '../service/newsletter-retention-diagnostic.mjs'
 import { campaignFits, childTimeoutMs, workerBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
 
@@ -101,6 +101,74 @@ function receiptFrom(raw, campaign, mode) {
     const counts = fields(raw.counts, tables)
     requireThat(tables.every(k => counts[k] === campaign.counts[k]))
     return Object.freeze({ campaignSha256: campaign.campaignSha256, state, counts, ghostSnapshotSha256, ghostStateSha256 })
+}
+
+// Separate from the legacy executor: never infer a pilot from a manifest row.
+// A claim is an empty permanent 0600 inode. File + parent are synced BEFORE
+// dispatch. No PID/age takeover, no deletion on errors or on clean partials.
+export async function runPilotBatch({root, execute, report, retainRunning = () => {}, now = () => performance.now(), utcNow = Date.now}) {
+    const summary = {mode:'pilot', limit:1, status:'halted', state:'unknown', reason:'control_path_failed', attempted:0, succeeded:0,
+        parts:0,rows:0,partP95Ms:null,partMaxMs:null,closeMs:null,waits:null,backlogStart:null,backlogEnd:null,backlogNet:null,
+        pauseVerified:false,prefixReconciled:false,quarantineWriter:false}
+    const work = join(root,'RUNNING'), lock = join(work,'BATCH')
+    let lc, pc, claimFd, claimPath, batchFd, owns = false, retain = false
+    const matchesFd = (file,fd) => { const s = lstatSync(file), bound = fstatSync(fd); return s.dev === bound.dev && s.ino === bound.ino }
+    function ownedEmptyLock() {
+        return matchesFd(lc.target,batchFd) && readdirSync(`/proc/self/fd/${batchFd}`).length === 0 &&
+            readdirSync(`/proc/self/fd/${lc.fd}`).every(k => k === 'BATCH')
+    }
+    const pause = () => { try { latch(pc.target); fsyncSync(pc.fd) } catch { retain = true; throw new Error('control_path_failed') } }
+    function stop(status, reason) { summary.status = status; summary.reason = reason }
+    async function run() {
+        lc = bindControl(lock); pc = bindControl(join(root,'PAUSE'))
+        try { mkdirSync(lc.target,{mode:0o700}); owns = true }
+        catch (e) { if (e.code !== 'EEXIST') throw e; return stop('locked','lock_exists') }
+        batchFd = openSync(lc.target,constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW)
+        if (paused(pc.target)) return stop('paused','pause_present')
+        const at = now(), wall = utcNow(), day = new Date(wall).toISOString().slice(0,10)
+        // Never spend a second day's quota under yesterday's fence. Leave tail
+        // for disconnect, protocol delivery, topic report and systemd teardown.
+        const deadlineMs = Math.floor(Math.min(workerBudgetMs-60_000, at+15*60_000, at+Date.parse(day+'T00:00:00Z')+86_400_000-wall-60_000))
+        if (!Number.isFinite(at) || at < 0 || deadlineMs <= at) return stop('halted','worker_budget_exceeded')
+        claimPath = `/proc/self/fd/${pc.fd}/PILOT-NIGHT-${day}`
+        try { claimFd = openSync(claimPath,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600) }
+        catch (e) { if (e.code !== 'EEXIST') throw e; return stop('halted','pilot_night_claimed') }
+        fsyncSync(claimFd); fsyncSync(pc.fd)
+        const control = {isPaused:async () => paused(pc.target), pause:async () => pause()}
+        if (await control.isPaused()) return stop('paused','pause_present')
+        if (now() >= deadlineMs || new Date(utcNow()).toISOString().slice(0,10) !== day) return stop('halted','worker_budget_exceeded')
+        summary.attempted = 1
+        const pilot = await execute({control,nowMs:now,deadlineMs,day,claimFd,batchFd})
+        // The fixed worker's receipt is a strict projection, including the
+        // service result on a verified stop. Never forward a raw exception.
+        const {checkPilotReport} = await import('./retention-pilot-dispatch.mjs')
+        summary.pilot = checkPilotReport(pilot) // immutable worker evidence, even if a later cleanup or report fails
+        Object.assign(summary,summary.pilot)
+        requireThat(matchesFd(claimPath,claimFd) && ownedEmptyLock())
+        if (summary.status === 'halted') pause()
+        if (paused(pc.target)) {
+            summary.pauseVerified = true
+            if (summary.status !== 'halted') stop('halted','paused')
+        }
+        if (summary.status === 'completed') summary.succeeded = 1
+    }
+    try {
+        try { await run() } catch {
+            stop('halted',summary.attempted ? 'pilot_execution_failed' : 'control_path_failed')
+            if (owns) try { pause(); summary.pauseVerified = paused(pc.target) } catch { /* retain BATCH */ }
+        }
+        try { await report(structuredClone(summary)) } catch {
+            if (owns) try { pause() } catch { /* retain BATCH */ }
+            throw new Error('report_failed')
+        }
+        return summary
+    } finally {
+        try {
+            if (owns && (retain || batchFd === undefined || !ownedEmptyLock())) retainRunning()
+            else if (owns) rmdirSync(lc.target)
+        } catch { retainRunning(); throw new Error('unsafe_state') }
+        finally { for (const fd of [batchFd,claimFd,pc?.fd,lc?.fd]) if (fd !== undefined) closeSync(fd) }
+    }
 }
 
 /**

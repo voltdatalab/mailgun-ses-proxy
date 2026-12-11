@@ -57,6 +57,29 @@ const fixture = (t, campaignCounts = counts, campaigns = [campaign]) => {
     return {run:(...args) => runRoutine(args,env,deps),root,work,pause,pw,creds,calls,snapshots,reports,sql,reads,env,deps}
 }
 
+test('absent and exact zero produce identical discovery, simulation/apply and nightly reports; never open a pilot input', async t => {
+    const {registerHooks} = await import('node:module')
+    const hook = registerHooks({resolve(s,ctx,next) {
+        if (/retention-(?:large-)?pilot/.test(s)) assert.fail('disabled pilot import')
+        return next(s,ctx)
+    }})
+    try {
+        const runs=[]
+        for (const flag of [undefined,'0']) {
+            const f=fixture(t,counts,[])
+            if(flag !== undefined) f.env.RETENTION_LARGE_PILOT = flag
+            Object.defineProperty(f.deps,'pilotWorker',{get:() => assert.fail('disabled worker read')})
+            const results=[]
+            for(const cmd of ['discover','simulate','apply']) results.push(await f.run(cmd,'compare.json'))
+            results.push(await f.run('nightly'));f.env.RETENTION_MODE='apply';results.push(await f.run('nightly'))
+            assert.deepEqual(f.reports,results);assert.equal(f.sql.length,5);assert.deepEqual(f.calls,[])
+            assert.deepEqual(readdirSync(f.root).sort(),['creds','manifests']);assert.equal(readdirSync(path.join(f.root,'manifests')).length,3)
+            runs.push(results)
+        }
+        assert.deepEqual(...runs)
+    } finally {hook.deregister()}
+})
+
 test('real CLI help and bad invocation are offline and redact argv', () => {
     for (const [args,status] of [[['--help'],0],[['apply','../unsafe-private.json'],1],[['nightly','--apply'],1],[['nightly'],1]]) {
         const result = spawnSync(process.execPath,[cli,...args],{encoding:'utf8',env:{RETENTION_MODE:'APPLY'}})
