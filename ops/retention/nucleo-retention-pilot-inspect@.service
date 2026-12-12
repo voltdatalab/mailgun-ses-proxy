@@ -1,0 +1,39 @@
+[Unit]
+Description=Núcleo newsletter manual seal inspect worker (%i)
+# Instance is the controller's invocation ID and fixed mode. Never start directly.
+AssertPathExists=/run/netns/.nucleo-retention-state/%i/ready
+
+[Service]
+Type=oneshot
+User=nuclia
+WorkingDirectory=/opt/nucleo-retention/release
+StateDirectory=nucleo-retention
+StateDirectoryMode=0700
+EnvironmentFile=/etc/nucleo-retention/pins.env
+UnsetEnvironment=LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT NODE_OPTIONS NODE_PATH
+LoadCredential=seal-reader-password:/etc/nucleo-retention/secrets/seal-reader-password
+NetworkNamespacePath=/run/netns/nucleo-retention-proxy
+# The program independently checks its namespace. No shell, argv expansion from
+# the operator, application startup or nightly controller; no extra credentials.
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin LANG=C INVOCATION_ID=${INVOCATION_ID} CREDENTIALS_DIRECTORY=${CREDENTIALS_DIRECTORY} \
+    NUCLEO_SITE_ID=${NUCLEO_SITE_ID} NUCLEO_PROXY_DATABASE_NAME=${NUCLEO_PROXY_DATABASE_NAME} NUCLEO_PROXY_SERVER_UUID=${NUCLEO_PROXY_SERVER_UUID} \
+    NUCLEO_GHOST_DATABASE_NAME=${NUCLEO_GHOST_DATABASE_NAME} NUCLEO_GHOST_SERVER_UUID=${NUCLEO_GHOST_SERVER_UUID} \
+    /opt/nucleo-retention/bin/node --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --experimental-transform-types \
+    --import /opt/nucleo-retention/release/scripts/retention-pilot-typescript.mjs /opt/nucleo-retention/release/scripts/retention-pilot-seal.ts inspect
+StandardOutput=null
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+InaccessiblePaths=-/run/docker.sock -/run/containerd
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LimitCORE=0
+MemoryMax=512M
+MemorySwapMax=0
+Restart=no
+TimeoutStartSec=8min

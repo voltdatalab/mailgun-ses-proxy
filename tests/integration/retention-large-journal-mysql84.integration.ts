@@ -9,10 +9,14 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { PrismaMariaDb } from '@prisma/adapter-mariadb'
+import mariadb from 'mariadb'
 import { Prisma, PrismaClient } from '../../lib/generated/index.js'
 import { applyLargeJournalPart, persistLargePlan, readLargeJournal, suspendLargeJournal, resumeLargeJournal, JournalCommitUnknown, JournalHeaderDeadlock, type JournalDatabase, type ScopedPartMutation } from '../../service/newsletter-retention-large-journal.js'
 import { sealPlan, type SealedPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
 import { exerciseLargeExecutor } from './large-executor-mysql84.js'
+import { exerciseLargePilot } from './large-pilot-mysql84.js'
+import { exerciseNativePilotGate } from './large-pilot-native-gate-mysql84.js'
+import { exerciseManualResume } from './large-resume-mysql84.js'
 import { exerciseLargeMigrations } from './large-migrations-mysql84.js'
 import { exerciseReservations, isLargeReservationConflict } from './large-reservations-mysql84.js'
 import { exerciseLargeSnapshot } from './large-snapshot-mysql84.js'
@@ -347,8 +351,15 @@ async function run() {
                     await grantor.$executeRawUnsafe(`GRANT SELECT ON ${database}.NewsletterNotificationOrphan TO ${principal}`)
                     await grantor.$executeRawUnsafe(`GRANT SELECT (id, messageId) ON ${database}.SystemMails TO ${principal}`)
                 } finally { await grantor.$disconnect() }
-                await exerciseLargeExecutor({ ...fixture, ...target, observer, ghostTarget: { db: migrated, database: preapplied }, makeClient: client, collation,
-                    restricted: { user:limited.user, client:() => client(socketPath, database, limited) } })
+                const executorFixture = { ...fixture, ...target, observer, ghostTarget: { db: migrated, database: preapplied }, makeClient: client, collation,
+                    restricted: { user:limited.user, client:() => client(socketPath, database, limited) } }
+                await exerciseLargeExecutor(executorFixture)
+                const openPilotPool = () => mariadb.createPool({ socketPath, database, collation, ...limited,
+                    cachingRsaPublicKey:join(data,'public_key.pem'), allowPublicKeyRetrieval:false, connectionLimit:1,
+                    minimumIdle:0, connectTimeout:5000, acquireTimeout:10000 })
+                await exerciseNativePilotGate(executorFixture,openPilotPool)
+                await exerciseLargePilot(executorFixture,openPilotPool)
+                await exerciseManualResume(executorFixture)
                 const tables = await observer.$queryRaw<{ name: string; coll: string }[]>`SELECT TABLE_NAME AS name, TABLE_COLLATION AS coll
                     FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND (TABLE_NAME LIKE 'Newsletter%' OR TABLE_NAME = 'FixtureKey')`
                 assert(tables.some(t => t.name === 'FixtureKey') && ['NewsletterBatch','NewsletterMessages','NewsletterErrors','NewsletterNotifications',
@@ -365,7 +376,7 @@ async function run() {
 
 void run().then(() => console.log(`PASS: MySQL 8.4.7 journal, connection ${process.argv[3]}`)).catch(error => {
     // Print the failure location, not a driver/assertion message containing inputs.
-    const location = error instanceof Error && error.stack?.match(/(?:retention-large-journal-mysql84\.integration|large-(?:migrations|reservations|snapshot|executor|message-deadlock)-mysql84|large-mysql84-fixture|commit-ack)\.ts:\d+(?::\d+)?/)?.[0]
+    const location = error instanceof Error && error.stack?.match(/(?:retention-large-journal-mysql84\.integration|large-(?:migrations|reservations|snapshot|executor|pilot-native-gate|pilot|resume|message-deadlock)-mysql84|large-pilot-small-lane|retention-pilot-resume(?:-lock)?|large-mysql84-fixture|commit-ack)\.ts:\d+(?::\d+)?/)?.[0]
     console.error(`FAIL: disposable MySQL 8.4 large journal (${location || 'setup'}); SQL and credentials withheld`)
     process.exitCode = 1
 })

@@ -5,10 +5,12 @@ import { open, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { GetQueueAttributesCommand, SQSClient } from '@aws-sdk/client-sqs'
 
+import { projectPilotReport } from '../service/newsletter-retention-pilot-report.mjs'
+import { campaignDriverCode } from '../service/newsletter-retention-diagnostic.mjs'
 import { fromPolicy, mainQueues, roles } from './retention-queue-refs.mjs'
 const countAttrs = ['ApproximateNumberOfMessages', 'ApproximateNumberOfMessagesNotVisible', 'ApproximateNumberOfMessagesDelayed']
 const labels = Object.keys(roles).flatMap(k => [k, `${k}Dlq`])
-const gateCodes = ['database_unavailable', 'recent_batches', 'queue_config_invalid', 'newsletter_nonempty', 'newsletter_notifications_over_limit',
+const gateCodes = ['database_unavailable', 'lock_error', 'recent_batches', 'queue_config_invalid', 'newsletter_nonempty', 'newsletter_notifications_over_limit',
     ...labels.map(k => `${k}_unavailable`), ...Object.keys(roles).map(k => `${k}Dlq_nonempty`)]
 function check(value) { if (!value) throw new Error('check_failed') }
 const isCount = n => Number.isSafeInteger(n) && n >= 0
@@ -75,12 +77,76 @@ export async function observeQueues(env, injected) {
 
 /** Always check `result.ok === true`. SQS counts are approximate point-in-time observations, not a lock. */
 export async function operationalGate(proxy, siteId, { env = process.env, sqs } = {}) {
+    let dbFailure = 'database_unavailable'
     const [database, { queues, reasons }] = await Promise.all([
-        observeDb(proxy, siteId, env).catch(() => null), observeQueues(env, sqs),
+        observeDb(proxy, siteId, env).catch(error => {
+            if (['1205','1213'].includes(campaignDriverCode(error))) dbFailure = 'lock_error'
+            return null
+        }), observeQueues(env, sqs),
     ])
-    if (!database) reasons.unshift('database_unavailable')
+    if (!database) reasons.unshift(dbFailure)
     else if (database.recentBatches !== 0) reasons.unshift('recent_batches')
     return { ok: reasons.length === 0, reasons, database, queues }
+}
+
+// Pilot only. Keep one physical read-only observation session for the entire
+// dispatch: a reconnect, server restart or lost connection cannot establish a
+// new zero. InnoDB status is server-wide, not attributable to this campaign;
+// it measures row waits, not metadata locks. SHOW STATUS needs no PROCESS or
+// performance_schema grants. Never reset the server counters.
+/** @param {*} pool @param {*} proxy @param {{env: object, sqs?: object}} options */
+export function createPilotObserver(pool, proxy, options) {
+    const {env, sqs} = options
+    let conn, first, last, closed = false, measuring = false, failed = false
+    const result = (reason, waits = null) => ({ok:reason === 'ok', reason, waits})
+    async function locks() {
+        check(!closed)
+        const rows = await conn.query("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_row_lock_current_waits','Innodb_row_lock_waits')")
+        check(Array.isArray(rows) && rows.length === 2)
+        const get = name => count(rows.find(row => row.Variable_name === name)?.Value)
+        return {active:get('Innodb_row_lock_current_waits'), total:get('Innodb_row_lock_waits')}
+    }
+    async function sample() {
+        check(proxy.databaseName === env.NUCLEO_PROXY_DATABASE_NAME && proxy.serverUuid === env.NUCLEO_PROXY_SERVER_UUID)
+        if (!conn) {
+            const client = await pool.getConnection()
+            if (closed) { await client.release(); throw new Error('observer_closed') }
+            conn = client
+        }
+        // Cover waits that start and resolve during the very first ingestion read.
+        if (!first) { first = await locks(); last = first.total }
+        const database = await observeDb(conn,proxy.siteId,env)
+        check(!closed)
+        const {queues,reasons} = await observeQueues(env,sqs)
+        const end = await locks()
+        check(!closed && end.total >= last); last = end.total
+        const waits = Math.max(end.active, first.active + (end.total-first.total))
+        check(isCount(waits))
+        if (waits) return result('lock_wait',waits)
+        // Transactional main is observational. Keep all existing DLQ gates,
+        // and require all three notification counters zero for pilot (only).
+        if (labels.some(k => !queues[k]) || reasons.some(r => r.endsWith('_unavailable') || r === 'queue_config_invalid')) return result('gate_unavailable',waits)
+        if (database.recentBatches !== 0) return result('ingestion',waits)
+        const n = queues.newsletterNotifications
+        if (reasons.length || n.visible || n.inflight || n.delayed) return result('queue',waits)
+        return result('ok',waits)
+    }
+    return { async observe() {
+        if (closed || failed || measuring) { failed = true; return result('gate_unavailable') }
+        measuring = true
+        try {
+            const value = await sample()
+            if (failed || closed) return result('gate_unavailable')
+            failed = !value.ok; return value
+        } catch (error) {
+            failed = true
+            return result(['1205','1213'].includes(campaignDriverCode(error)) ? 'lock_error' : 'gate_unavailable')
+        } finally { measuring = false }
+    }, close() {
+        closed = true
+        const held = conn; conn = undefined
+        return held?.release() // ordinary pool return, never issue KILL to cancel a slow gate
+    } }
 }
 
 const chatId = -1003911081648, threadId = 43569
@@ -107,9 +173,26 @@ function project(record) {
     }
     return out.join(' ') || 'details_unavailable'
 }
-function reportParts(summary) {
+// Separate projection: never pass a pilot receipt through project(), including
+// its digest, generic counts, arbitrary reason maps or nested receipt handling.
+function pilotReportParts(s) {
+    const reason = s.reason
+    if (['pilot_night_claimed','lock_exists','pause_present','worker_budget_exceeded','control_path_failed','worker_not_launched','small_gate_blocked'].includes(reason)) {
+        check(s.status === (reason === 'lock_exists' ? 'locked' : reason === 'pause_present' ? 'paused' : ['worker_not_launched','small_gate_blocked'].includes(reason) ? 'skipped' : 'halted') && s.attempted === 0 && s.succeeded === 0)
+        return [`Núcleo retention\nmode=pilot status=${s.status} reason=${reason} attempted=0 succeeded=0`]
+    }
+    s = projectPilotReport(s)
+    const fields = ['status','state','reason','parts','rows','partP95Ms','partMaxMs','partWriterMaxMs','closeMs','waits','backlogStart','backlogEnd','backlogNet','writeDispatched']
+    return ['Núcleo retention\nmode=pilot ' + fields.map(k => `${k}=${s[k] === null ? 'unknown' : s[k]}`).join(' ')]
+}
+export function reportParts(summary) {
+    if (summary?.mode === 'pilot') return pilotReportParts(summary)
     const lines = ['Núcleo retention', project(summary)]
     if (['simulate','simulation','apply'].includes(summary?.mode)) lines.push(`mode=${summary.mode}`)
+    // Never echo an unknown option or warning key/value from the environment.
+    for (const warning of ['invalid_large_pilot_flag','large_pilot_requires_apply']) {
+        if (summary?.warnings?.[warning] === 1) lines.push(`warnings: ${warning}=1`)
+    }
     const reasons = new Map()
     function addReason(reason, n) {
         const key = safeStatus(reason), next = (reasons.get(key) ?? 0) + n

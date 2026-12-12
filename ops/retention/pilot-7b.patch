@@ -1,0 +1,229 @@
+--- 7B.md
++++ 7B-pilot.md
+@@ -23,14 +23,15 @@
+      -o UpdateHostKeys=no -o IdentitiesOnly=yes -i "$SSH_ID" -o ForwardAgent=no
+      -o ClearAllForwardings=yes -o ControlMaster=no -o ControlPath=none -o RequestTTY=no)
+ RUN=$(mktemp -d "$PRIVATE_PARENT/backup-7B.XXXXXXXX"); chmod 700 "$RUN"
+-# APPROVAL_FILE: cópia privada dos bytes selados em 8B; SHA por registro independente de Felippe.
++# APPROVAL_FILE: bytes originais privados do piloto; MANIFEST_SHA e CAMPAIGN_SHA do aceite independente.
+ : "${APPROVAL_FILE:?}" "${MANIFEST_SHA:?}" "${NUCLEO_SITE_ID:?}" "${SCHEMA:?}" "${UUID:?}"
+ [[ $MANIFEST_SHA =~ ^[0-9a-f]{64}$ && -f $APPROVAL_FILE && ! -L $APPROVAL_FILE ]]
+ (set -C; cat -- "$APPROVAL_FILE" >"$RUN/manifesto.json")
+ sum=$(shasum -a 256 < "$RUN/manifesto.json"); [[ ${sum%% *} == "$MANIFEST_SHA" ]]
+-jq -e --arg site "$NUCLEO_SITE_ID" --arg db "$SCHEMA" --arg uuid "$UUID" '
++[[ ${CAMPAIGN_SHA:?} =~ ^[0-9a-f]{64}$ ]]
++jq -e --arg h "$CAMPAIGN_SHA" --arg site "$NUCLEO_SITE_ID" --arg db "$SCHEMA" --arg uuid "$UUID" '
+   .version==1 and .siteId==$site and .databaseName==$db and .serverUuid==$uuid and
+-  (.siteId|test("^[a-zA-Z0-9._-]+$")) and (.campaigns|length>=3) and
++  (.siteId|test("^[a-zA-Z0-9._-]+$")) and (.skips==[] and (.campaigns|type=="array") and [.campaigns[].campaignSha256]==[$h]) and
+   ([.campaigns[].campaignSha256] | all(test("^[0-9a-f]{64}$")) and length==(unique|length))' "$RUN/manifesto.json" >/dev/null
+ PART=$RUN/snapshot.sql.gz.age.partial; FINAL=$RUN/snapshot.sql.gz.age
+ TABLES=(NewsletterBatch NewsletterMessages NewsletterErrors NewsletterNotifications NewsletterNotificationOrphan SystemMails)
+@@ -115,17 +116,18 @@
+ ```bash
+ : "${PREP7_SEC:?}" "${DUMP7_SEC:?}" "${RESTORE7_SEC:?}" "${ACEITE7_SEC:?}" "${DESPACHO7_SEC:?}"
+ FOLGA7_SEC=${FOLGA7_SEC:-900}
+-readonly PREP7_SEC DUMP7_SEC RESTORE7_SEC ACEITE7_SEC DESPACHO7_SEC FOLGA7_SEC MANIFEST_SHA
++readonly PREP7_SEC DUMP7_SEC RESTORE7_SEC ACEITE7_SEC DESPACHO7_SEC FOLGA7_SEC MANIFEST_SHA CAMPAIGN_SHA
+ prazo7b() {
+-  python3 -I - "$RUN/manifesto.json" "$MANIFEST_SHA" "$1" "$PREP7_SEC" "$DUMP7_SEC" "$RESTORE7_SEC" "$ACEITE7_SEC" "$DESPACHO7_SEC" "$FOLGA7_SEC" <<'PY'
++  python3 -I - "$RUN/manifesto.json" "$MANIFEST_SHA" "$CAMPAIGN_SHA" "$1" "$PREP7_SEC" "$DUMP7_SEC" "$RESTORE7_SEC" "$ACEITE7_SEC" "$DESPACHO7_SEC" "$FOLGA7_SEC" <<'PY'
+ import hashlib,json,re,sys
+ from datetime import datetime,timedelta,timezone
+ from pathlib import Path
+-path,pin,etapa,*orcamentos=sys.argv[1:]
++path,pin,campaign,etapa,*orcamentos=sys.argv[1:]
+ def exigir(ok):
+     if not ok: raise SystemExit('7B bloqueada: SHA, horário ou margem insuficiente; não abrir/iniciar dump.')
+ b=Path(path).read_bytes(); exigir(re.fullmatch('[0-9a-f]{64}',pin) and hashlib.sha256(b).hexdigest()==pin)
+-t=json.loads(b)['createdAtUtc']; exigir(isinstance(t,str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z',t))
++m=json.loads(b); exigir(m['skips']==[] and [c['campaignSha256'] for c in m['campaigns']]==[campaign])
++t=m['createdAtUtc']; exigir(isinstance(t,str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z',t))
+ criado=datetime.strptime(t,'%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc)
+ exigir(etapa in ('abrir','dump') and len(orcamentos)==6 and all(re.fullmatch('[1-9][0-9]{0,4}',v) for v in orcamentos))
+ prep,dump,restauro,aceite,despacho,folga=map(int,orcamentos); exigir(folga>=900)
+@@ -162,13 +164,26 @@
+ SQL7=''; IFS= read -r -d '' SQL7 <<'PY' || [[ $? == 1 && -n $SQL7 ]]
+ import hashlib,json,re,sys
+ from pathlib import Path
+-mode,path,pin,site,db,uuid,ver,vendor,plugin,cap,pkt,rowcap=sys.argv[1:]
++mode,path,pin,site,db,uuid,ver,vendor,plugin,cap,pkt,rowcap,campaign=sys.argv[1:]
+ def need(ok):
+     if not ok: raise SystemExit(1)
+ def valid(p,s): return re.fullmatch(p,s,re.ASCII) is not None
+-raw=Path(path).read_bytes(); need(0<len(raw)<=1048576 and valid('[0-9a-f]{64}',pin) and hashlib.sha256(raw).hexdigest()==pin)
++raw=Path(path).read_bytes(); need(0<len(raw)<=16384 and valid('[0-9a-f]{64}',pin) and hashlib.sha256(raw).hexdigest()==pin)
+ m=json.loads(raw); need(m['version']==1 and (m['siteId'],m['databaseName'],m['serverUuid'])==(site,db,uuid))
+-hs=[c['campaignSha256'] for c in m['campaigns']]; need(3<=len(hs)<=100 and len(hs)==len(set(hs)) and all(valid('[0-9a-f]{64}',h) for h in hs))
++hs=[c['campaignSha256'] for c in m['campaigns']]; need(hs==[campaign] and m['skips']==[] and all(valid('[0-9a-f]{64}',h) for h in hs))
++# Same compact UTF-8 envelope as preseal. Validate BEFORE generating any SQL.
++need(raw==(json.dumps(m,ensure_ascii=False,separators=(',',':'))+'\n').encode())
++need(set(m)==set('version siteId databaseName serverUuid createdAtUtc cutoffUtc campaigns skips'.split()) and type(m['version']) is int)
++c=m['campaigns'][0]; need(set(c)=={'campaignSha256','counts','ghost'})
++fields='batches messages errors notifications'.split(); need(set(c['counts'])==set(fields))
++v=[c['counts'][k] for k in fields]+[0,0]; B,M,E,N=v[:4]
++g=c['ghost']; need(set(g)==set('recipients delivered failed opened'.split()))
++need(all(type(n) is int and n>=0 for n in [*v,*g.values()]) and 0<B<=256 and M+E+N<=60000 and (B>4 or M+E+N>10000))
++need(0<g['recipients']<=min(20000,M+E) and max(g.values())==g['recipients'])
++from datetime import datetime,timedelta
++for t in ('createdAtUtc','cutoffUtc'): need(valid(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z',m[t]))
++need(datetime.fromisoformat(m['cutoffUtc'][:-1])+timedelta(days=90)==datetime.fromisoformat(m['createdAtUtc'][:-1]))
++cutoff=m['cutoffUtc'][:-1].replace('T',' ')
+ need(valid('[A-Za-z0-9._-]{1,191}',site) and valid('[A-Za-z0-9_-]{1,64}',db) and valid('[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}',uuid))
+ need(valid(r'8\.(0|4)\.[0-9]+([-+][A-Za-z0-9._+-]+)?',ver) and valid('MySQL [A-Za-z0-9 .()+_-]+',vendor) and valid('[a-z0-9_]+',plugin))
+ need(mode in ('packet','plan','estimate','dump') and valid('[0-9]{1,15}',cap) and (mode!='dump' or int(cap)>0))
+@@ -198,6 +213,7 @@
+ sql('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ'); sql('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
+ identity=f"BINARY VERSION()=BINARY '{ver}' AND BINARY @@version_comment=BINARY '{vendor}' AND BINARY DATABASE()=BINARY '{db}' AND LOWER(@@server_uuid)=LOWER('{uuid}') AND @@port=3306 AND BINARY CURRENT_USER()=BINARY 'root@localhost' AND @@global.log_raw=0 AND @@global.mandatory_roles='' AND @@lower_case_table_names=0 AND @@session.sql_quote_show_create=1 AND FIND_IN_SET('ANSI_QUOTES',@@session.sql_mode)=0 AND (SELECT plugin FROM mysql.user WHERE User='root' AND Host='localhost')='{plugin}'"
+ guard(identity)
++guard(f"UTC_TIMESTAMP(3) >= '{cutoff}' + INTERVAL 90 DAY AND UTC_TIMESTAMP(3) < '{cutoff}' + INTERVAL 91 DAY")
+ if mode=='packet':
+     sql('SELECT @@session.max_allowed_packet'); sql('COMMIT'); sys.exit(0)
+ guard(f'@@session.max_allowed_packet>={pkt}')
+@@ -214,11 +230,15 @@
+     for name,key in [('PRIMARY','id')]+([(t+'_messageId_key','messageId')] if i in (1,2,5) else []):
+         guard(f"(SELECT COUNT(*)=1 AND SUM(SEQ_IN_INDEX=1 AND NON_UNIQUE=0 AND SUB_PART IS NULL AND BINARY COLUMN_NAME=BINARY '{key}')=1 FROM information_schema.statistics WHERE {schema} AND INDEX_NAME='{name}')")
+     sql(f'SET @n{i}=0, @w{i}=0')
++for i in (3,4):
++    guard(f"(SELECT COUNT(*) FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{T[i]}' AND COLUMN_NAME='notificationId' AND COLLATION_NAME=@msg_coll AND IS_NULLABLE='NO')=1")
++    guard(f"(SELECT COUNT(*)=1 AND SUM(SEQ_IN_INDEX=1 AND NON_UNIQUE=0 AND SUB_PART IS NULL AND BINARY COLUMN_NAME=BINARY 'notificationId')=1 FROM information_schema.statistics WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{T[i]}' AND INDEX_NAME='{T[i]}_notificationId_key')")
+ probe('COUNT(*)',b,siteeq,'@sites')
+ if mode!='plan': guard(f'@sites*{len(hs)}<=1000000')  # SHA2 é residual: limitar também a releitura do índice do site.
+ paths={}
+ for h in hs:
+     scope=base+f" AND BINARY SHA2(b.batchId,256)=BINARY '{h}'"
++    check_empty(b,siteeq+f" AND BINARY SHA2(b.batchId,256)=BINARY '{h}' AND BINARY b.siteId<>BINARY '{site}'")
+     paths[h]=[[(b,scope,'b')],[],[],[],[],[]]
+     for i in (1,2):
+         x=join(i,'x','x.newsletterBatchId','b.id'); exact='BINARY x.newsletterBatchId=BINARY b.id'
+@@ -229,11 +249,17 @@
+         check_empty(b+x+cross,pred)
+         # A igualdade pela collation do índice já é uma colisão, inclusive para E.
+         check_empty(b+x+join(5,'z','z.messageId','x.messageId'),pred)
+-        for j in ((3,4) if i==1 else ()):
++        # E has no SES descendants; no O by either key, even outside the site.
++        check_empty(b+x+join(4,'z','z.messageId','x.messageId'),pred)
++        if i==2: check_empty(b+x+join(3,'z','z.messageId','x.messageId'),pred)
++        for j in ((3,) if i==1 else ()):
+             y=join(j,'y','y.messageId','x.messageId'); same='BINARY y.messageId=BINARY x.messageId'
++            check_empty(b+x+y+join(4,'z','z.notificationId','y.notificationId',T[4]+'_notificationId_key'),pred)
+             check_empty(b+x+y,pred+' AND NOT ('+same+')'); paths[h][j].append((b+x+y,pred+' AND '+same,'y'))
+     for i,branches in enumerate(paths[h]):
+         for src,p,a in branches:
++            for ts in (('created','timestamp') if i==3 else ('created',)):
++                check_empty(src,p+f" AND ({a}.`{ts}` IS NULL OR {a}.`{ts}`>='{cutoff}')")
+             cols=[f'{a}.`{c}`' for c in F[i]]
+             weight='512+'+'+'.join(f'COALESCE(OCTET_LENGTH(CAST({c} AS BINARY)),0)+4' for c in cols)
+             probe(f'COUNT(*),COALESCE(SUM({weight}),0),COALESCE(MAX({weight}),0)',src,p,'@n,@w,@peak')
+@@ -241,6 +267,7 @@
+                 sql(f'SET @n{i}=@n{i}+@n, @w{i}=@w{i}+@w'); guard(f'2*@peak+1024<{pkt}')  # inclui hex, prefixos, nomes e framing
+                 if i==0: guard('@n>0')
+     if mode!='plan': guard('+'.join(f'@n{i}' for i in range(6))+'<=1000000')
++if mode!='plan': guard(' AND '.join(f'@n{i}={n}' for i,n in enumerate(v)))
+ total='+'.join(f'@w{i}' for i in range(6))
+ if mode=='estimate':
+     for i,t in enumerate(T): sql(f"SELECT '{t}',@n{i},@w{i}")
+@@ -253,7 +280,7 @@
+             tag=f"'{h}','{T[i]}'"; counts=[stmt('COUNT(*)',s,p) for s,p,_ in branches]
+             if mode=='plan':
+                 for q in counts: sql('EXPLAIN FORMAT=TRADITIONAL '+q)
+-            elif i==5: sql("SELECT 'C',"+tag+',0')  # sem consulta de conteúdo a SystemMails
++            elif i in (4,5): sql("SELECT 'C',"+tag+',0')  # sem consulta de conteúdo a SystemMails
+             else: sql(counts[0].replace('SELECT ',"SELECT 'C',"+tag+',',1))
+             for s,p,a in branches:
+                 vals=','.join(f"IFNULL(HEX(CAST({a}.`{c}` AS BINARY)),'-')" for c in F[i]); q=stmt("'R',"+tag+','+vals,s,p)
+@@ -343,7 +370,7 @@
+   set +e; set -o pipefail; local mode=$1 before=$CORTE budget=$PREP7_SEC cap=0 sql cmd; local -a rc
+   if [[ $mode == dump ]]; then before=${DUMP_BEFORE:?}; budget=$DUMP7_SEC; cap=${SCOPE_MAX:?}; fi
+   # Validar e finalizar a geração no Mac ANTES de invocar SSH; builtin printf, sem exec/ARG_MAX do SQL.
+-  sql=$(python3 -I -c "$SQL7" "$mode" "$RUN/manifesto.json" "$MANIFEST_SHA" "$NUCLEO_SITE_ID" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN" "$cap" "${PACKET7:?}" "${ROW_MAX:-0}" 2>/dev/null) || return 1
++  sql=$(python3 -I -c "$SQL7" "$mode" "$RUN/manifesto.json" "$MANIFEST_SHA" "$NUCLEO_SITE_ID" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN" "$cap" "${PACKET7:?}" "${ROW_MAX:-0}" "$CAMPAIGN_SHA" 2>/dev/null) || return 1
+   # argv remoto só com programa fixo e metadados não secretos; shlex.quote para o shell de login SSH.
+   cmd=$(python3 -I -c 'import shlex,sys; print("sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/bash --noprofile --norc -c "+" ".join(map(shlex.quote,sys.argv[1:])))' \
+     "$REMOTE" bash "$mode" "$before" "$budget" "$PACKET7" "$NODE" "$SID" "$SERVICE" "$TASK" "$IMAGE" "$IMAGE_ID" "$REPO_DIGEST" "$CID" "$W" "$CORTE" "$FILE_ID" "$MYSQL_BIN" "$SOCK" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN") || return 1
+@@ -436,7 +463,7 @@
+ COUNT_FILTER=''; IFS= read -r -d '' COUNT_FILTER <<'PY' || [[ $? == 1 && -n $COUNT_FILTER ]]
+ import hashlib,json,os,re,sys
+ from pathlib import Path
+-pkt=int(sys.argv[3]); T=[t.encode('ascii') for t in sys.argv[4:]]
++pkt=int(sys.argv[3]); campaign=sys.argv[4].encode('ascii'); T=[t.encode('ascii') for t in sys.argv[5:]]
+ F=[v.encode().split() for v in ('id siteId fromEmail contents batchId created','id messageId toEmail newsletterBatchId created formatedContents recipientData','id toEmail error created newsletterBatchId messageId formatedContents recipientData','id type notificationId messageId rawEvent timestamp created','id notificationId messageId type timestamp rawEvent reason created reconciledAt','id messageId fromEmail toEmail subject contents created updated status')]
+ def need(ok):
+     if not ok: raise ValueError()
+@@ -447,8 +474,9 @@
+ try:
+     raw=Path(sys.argv[1]).read_bytes(); need(hashlib.sha256(raw).hexdigest()==sys.argv[2]); m=json.loads(raw)
+     hs=[c['campaignSha256'].encode('ascii') for c in m['campaigns']]; site=m['siteId'].encode()
+-    need(3<=len(hs)<=100 and len(set(hs))==len(hs) and all(re.fullmatch(b'[0-9a-f]{64}',h) for h in hs))
++    need(hs==[campaign] and m['skips']==[] and all(re.fullmatch(b'[0-9a-f]{64}',h) for h in hs))
+     need(T==b'NewsletterBatch NewsletterMessages NewsletterErrors NewsletterNotifications NewsletterNotificationOrphan SystemMails'.split())
++    approved=[m['campaigns'][0]['counts'][k] for k in ('batches','messages','errors','notifications')]+[0,0]
+     header=line(64)
+     if header==b'7B/1 REFUSED' and sys.stdin.buffer.read(1)==b'': sys.exit(79)
+     need(header==b'7B/1 STREAM' and line(64)==b'BEGIN7B')
+@@ -465,7 +493,7 @@
+         v=[]; parents=set(); mids=set(); eids=set()
+         for k,(t,cols) in enumerate(zip(T,F)):
+             tag=[h,t]; c=line(512).split(b'\t'); need(c[:3]==[b'C',*tag] and len(c)==4 and re.fullmatch(b'0|[1-9][0-9]{0,6}',c[3]))
+-            n=int(c[3]); need((k!=0 or n>0) and (k!=5 or n==0) and sum(counts)+n<=1000000); counts[k]+=n; v.append(n)
++            n=int(c[3]); need(n==approved[k]); need((k!=0 or n>0) and (k!=5 or n==0) and sum(counts)+n<=1000000); counts[k]+=n; v.append(n)
+             prefix=b'INSERT INTO `'+t+b'` (`'+b'`,`'.join(cols)+b'`) VALUES ('
+             for _ in range(n):
+                 parts=line().split(b'\t'); need(parts[:3]==[b'R',*tag] and len(parts)==3+len(cols)); vals=parts[3:]; d=dict(zip(cols,vals))
+@@ -502,9 +530,9 @@
+ START=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+ set -C
+ # Ponto de decisão 2: nenhuma leitura de payload, criação de .partial ou pipeline antes deste OK.
+-DUMP_BEFORE=$(prazo7b dump) || { printf 'Sem dump: pedir fechamento DBA, confirmar limpeza e voltar a 8B.\n' >&2; exit 1; }
++DUMP_BEFORE=$(prazo7b dump) || { printf 'Sem dump: pedir fechamento DBA, confirmar limpeza e parar; não redescobrir.\n' >&2; exit 1; }
+ set +e
+-remote dump | python3 -I -c "$COUNT_FILTER" "$RUN/manifesto.json" "$MANIFEST_SHA" "$PACKET7" "${TABLES[@]}" 5>"$RUN/campanhas-dump.tsv" 3>"$RUN/snapshot-counts.tsv" 6>"$RUN/cobertura-seis.tsv" 2>/dev/null |
++remote dump | python3 -I -c "$COUNT_FILTER" "$RUN/manifesto.json" "$MANIFEST_SHA" "$PACKET7" "$CAMPAIGN_SHA" "${TABLES[@]}" 5>"$RUN/campanhas-dump.tsv" 3>"$RUN/snapshot-counts.tsv" 6>"$RUN/cobertura-seis.tsv" 2>/dev/null |
+   gzip -c 2>/dev/null | age -r "$RECIPIENT" 2>/dev/null | python3 -I -c "$CIPHER_SINK" "$PART" "$CIPHER_MAX" 2>/dev/null
+ rc=("${PIPESTATUS[@]}"); set -e  # primeira instrução: SSH/remoto, filtro, gzip, age, gravador
+ [[ ${#rc[@]} == 5 ]] || exit 1
+@@ -629,6 +657,9 @@
+ ifree=$(inodes_livres7) || exit 1
+ [[ ${VM_INODE_NEED:?pin de 7B.2} =~ ^[1-9][0-9]{0,14}$ && $ifree =~ ^(0|[1-9][0-9]{0,14})$ ]] || exit 1
+ (( ifree >= VM_INODE_NEED )) || { printf 'Inodes insuficientes; não importar.\n' >&2; exit 1; }
++[[ ${MANIFEST_SHA:?} =~ ^[0-9a-f]{64}$ && ${CAMPAIGN_SHA:?} =~ ^[0-9a-f]{64}$ ]]
++sum=$(sha256sum < "$LAB/manifesto.json"); [[ ${sum%% *} == "$MANIFEST_SHA" ]]
++jq -er --arg h "$CAMPAIGN_SHA" 'select(.skips==[] and [.campaigns[].campaignSha256]==[$h]) | .campaigns[0] | [.campaignSha256,.counts.batches,.counts.messages,.counts.errors,.counts.notifications,0,0] | @tsv' "$LAB/manifesto.json" | cmp -s - "$LAB/cobertura-seis.tsv"
+ query 'CREATE DATABASE `retention_7b_test`;'
+ # binary-mode, sem --force; nada do SQL ou de erros contendo valores vai ao console/log.
+ age -d -i "$IDENTITY" "$file" 2>/dev/null | gzip -dc 2>/dev/null |
+@@ -642,7 +673,7 @@
+   [[ $n =~ ^(0|[1-9][0-9]*)$ ]] || exit 1; printf '%s\t%s\n' "$t" "$n"
+ done)
+ printf '%s\n' "$restored" | cmp -s - "$LAB/snapshot-counts.tsv"
+-# Ainda na mesma VM, ANTES de desligar. MANIFEST_SHA vem do aceite 8B, não do compartilhamento.
++# Ainda na mesma VM, ANTES de desligar. MANIFEST_SHA vem do aceite independente deste piloto, não do compartilhamento.
+ [[ ${MANIFEST_SHA:?} =~ ^[0-9a-f]{64}$ ]]; sum=$(sha256sum < "$LAB/manifesto.json"); [[ ${sum%% *} == "$MANIFEST_SHA" ]]
+ site=$(jq -er '.siteId' "$LAB/manifesto.json"); [[ $site =~ ^[A-Za-z0-9._-]{1,191}$ ]]
+ ids=$(jq -er '.campaigns[].campaignSha256' "$LAB/manifesto.json"); [[ -n $ids ]]
+@@ -675,7 +706,7 @@
+ FROM a LEFT JOIN own7 ON own7.h=a.h WHERE NOT EXISTS (SELECT 1 FROM own7 WHERE donos<>1)
+   AND NOT EXISTS (SELECT 1 FROM NewsletterMessages m0 JOIN NewsletterErrors e0 ON e0.messageId=m0.messageId)
+ GROUP BY a.pos,a.h HAVING COUNT(CASE WHEN t=1 THEN 1 END)>0 ORDER BY a.pos;")
+-[[ -n $seis && $(printf '%s\n' "$seis" | cut -f1) == "$ids" ]]
++[[ $pos == 1 && $ids == "$CAMPAIGN_SHA" && -n $seis && $(printf '%s\n' "$seis" | cut -f1) == "$ids" ]]
+ printf '%s\n' "$seis" | cmp -s - "$LAB/cobertura-seis.tsv"
+ campanhas=$(printf '%s\n' "$seis" | cut -f1-5); printf '%s\n' "$campanhas" | cmp -s - "$LAB/campanhas-dump.tsv"
+ printf 'B/M/E/N/O/S por campanha (ordem do manifesto), somente no console privado:\n%s\n' "$seis"
+@@ -698,6 +729,9 @@
+ printf '%s\n' "$RESTORED_CAMPAIGNS" | cmp -s - "$RUN/campanhas-dump.tsv"
+ six=$(shasum -a 256 < "$RUN/cobertura-seis.tsv"); six=${six%% *}; [[ $six =~ ^[0-9a-f]{64}$ ]]
+ sum=$(shasum -a 256 < "$RUN/manifesto.json"); [[ ${sum%% *} == "$MANIFEST_SHA" ]]
++[[ ${MANIFEST_SHA:?} =~ ^[0-9a-f]{64}$ && ${CAMPAIGN_SHA:?} =~ ^[0-9a-f]{64}$ ]]
++sum=$(shasum -a 256 < "$RUN/manifesto.json"); [[ ${sum%% *} == "$MANIFEST_SHA" ]]
++jq -er --arg h "$CAMPAIGN_SHA" 'select(.skips==[] and [.campaigns[].campaignSha256]==[$h]) | .campaigns[0] | [.campaignSha256,.counts.batches,.counts.messages,.counts.errors,.counts.notifications,0,0] | @tsv' "$RUN/manifesto.json" | cmp -s - "$RUN/cobertura-seis.tsv"
+ # Recibo compacto privado: uma linha JSON + LF. Guardar junto do recibo detalhado e do cifrado no Mac.
+ (set -C; jq -cen --arg manifest "$MANIFEST_SHA" --arg cipher "$HASH" --arg utc "$RESTORE_UTC" \
+   --rawfile rows "$RUN/campanhas-dump.tsv" '{fase:"7B",restaurado:true,manifesto:$manifest,cifrado:$cipher,utc:$utc,
+@@ -711,5 +745,5 @@
+ printf 'manifesto_sha256=%s\ncifrado_sha256=%s\ncobertura_sha256=%s\nB/M/E/N por campanha:\n%s\n' \
+   "$MANIFEST_SHA" "$HASH" "$rec" "$RESTORED_CAMPAIGNS" >> "$RUN/recibo-privado.txt"
+-printf 'SHA-256 do TSV de seis contagens (aceite privado, não enviar à 8C): %s\n' "$six"
++printf 'SHA-256 do TSV de seis contagens (aceite privado; piloto sem 8C): %s\n' "$six"
+ printf 'SHA-256 do recibo compacto 7B: %s\n' "$rec"
+ ```

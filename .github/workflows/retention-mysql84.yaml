@@ -35,16 +35,23 @@ jobs:
           # code, node_modules, the workspace root, or Docker credentials.
           git ls-files -z -- package.json package-lock.json prisma.config.ts prisma/schema.prisma \
             'vendor/braces/**' 'prisma/migrations/**/migration.sql' prisma/migrations/migration_lock.toml \
-            service/newsletter-retention-campaign-claim.ts service/newsletter-retention-diagnostic.mjs \
-            'service/newsletter-retention-large-*' 'service/newsletter-retention-ghost-*' \
-            tests/integration/single-campaign-ci-grants.ts 'tests/integration/retention-large-*' 'tests/integration/large-*mysql84*.ts' 'tests/integration/mysql84/**' | \
+            service/newsletter-retention-campaign-claim.ts service/newsletter-retention-diagnostic.mjs service/newsletter-retention-pilot-report.mjs \
+            'service/newsletter-retention-large-*' 'service/newsletter-retention-ghost-*' service/newsletter-retention-campaign-budget.mjs \
+            service/newsletter-retention.ts service/newsletter-retention-applier.ts service/newsletter-retention-apply.ts \
+            'service/newsletter-retention-single-campaign*.ts' service/newsletter-retention-archive-stream-source.ts \
+            'service/newsletter-retention-escrow*.ts' 'service/newsletter-retention-historical-*.ts' service/newsletter-retention-operational-readback.ts \
+            tests/integration/large-pilot-small-lane.ts \
+            scripts/retention-routine.mjs scripts/retention-batch.mjs scripts/retention-discovery.mjs scripts/newsletter-retention-ghost-snapshot.mjs \
+            scripts/retention-pilot-resume.ts scripts/retention-pilot-manifest.ts scripts/retention-pilot-preseal.ts scripts/retention-pilot-seal.ts scripts/retention-large-pilot-worker.ts \
+            'scripts/retention-pilot-*.mjs' scripts/retention-ops.mjs scripts/retention-queue-refs.mjs \
+            tests/integration/single-campaign-ci-grants.ts tests/integration/single-campaign-ci-target.ts 'tests/integration/retention-large-*' 'tests/integration/large-*mysql84*.ts' 'tests/integration/mysql84/**' | \
             tar --null -T - -cf - | tar -xf - -C "$context"
           docker build --file "$context/tests/integration/mysql84/Dockerfile" \
             --iidfile "$context/image.id" "$context"
           image=$(<"$context/image.id")
           [[ $image =~ ^sha256:[a-f0-9]{64}$ ]]
           printf 'image=%s\n' "$image" >> "$GITHUB_OUTPUT"
-      - name: Require journal and executor suites for all three connection collations
+      - name: Require journal, executor and nightly pilot suites for all three connection collations
         shell: bash
         env:
           IMAGE_ID: ${{ steps.fixture.outputs.image }}
@@ -62,6 +69,11 @@ jobs:
               --tmpfs /var/lib/mysql:rw,nosuid,nodev,size=1m -w /fixture \
               --entrypoint /usr/local/bin/bun "$IMAGE_ID" --no-env-file \
               tests/integration/retention-large-journal-mysql84.integration.ts --disposable-mysql84 "$collation" | tee "$report"; then failed=1; fi
+            if [[ $(grep -Fxc "PASS native pilot gate: restricted #40 grants, resolved row wait, six SQS targets ($collation)" "$report") != 1 ]]; then failed=1; fi
+            if [[ $(grep -Fxc "PASS manual resume: generation, residual, independent prefix readback, PAUSE retained ($collation)" "$report") != 1 ]]; then failed=1; fi
+            for name in clean writer-drift before-cas-latch-loss after-cas-latch-loss post-commit-drift; do
+              if [[ $(grep -Fxc "PASS manual resume case: $name ($collation)" "$report") != 1 ]]; then failed=1; fi
+            done
             # Exactly one storage/gate marker for EACH shape, and both complete timing distributions.
             for shape in '13 49187 251837440' '1 49999 255994880'; do
               read -r parents notifications bytes <<< "$shape"
@@ -94,6 +106,15 @@ jobs:
               metadata-timeout duplicate concurrent-ingest current-membership parent-boundary eight-part-checkpoint resumed-eight-part-checkpoint \
               pre-close-arrival pre-commit-close-arrival final-ghost skew-close-resume sole-close-resume; do
               if [[ $(grep -Fxc "PASS executor case: $name ($collation)" "$report") != 1 ]]; then failed=1; fi
+            done
+            pilot_cases=(small-ingestion-red-blocks-handoff default-off-legacy queue-red-before-first-delete queue-between-parts missing-signal-no-retry
+              initial-residual-no-write initial-ghost-no-write initial-suspended-no-write expired-no-write
+              arrival-suspends red-before-dispatch-preserves-prior-prefix time-budget-safe-return delete-writer-over-2s-suspends serial-small-then-large-row-cap-partial
+              same-night-no-dispatch next-night-exact-close-over-2s)
+            if [[ $(grep -Fc 'PASS pilot case: ' "$report" || :) -ne ${#pilot_cases[@]} ||
+                  $(grep -Fxc "PILOT_SUITE_PASS $collation ${#pilot_cases[@]}/${#pilot_cases[@]}" "$report") != 1 ]]; then failed=1; fi
+            for name in "${pilot_cases[@]}"; do
+              if [[ $(grep -Fxc "PASS pilot case: $name ($collation)" "$report") != 1 ]]; then failed=1; fi
             done
           done
           exit "$failed"
@@ -215,6 +236,15 @@ jobs:
                     "a divergent affected-row count after real child DML rolls back the transaction"
                   ] | sort))))
           ' "$report" >/dev/null
+      - name: Check pilot worker, independent policy inputs and default-off controller contract
+        if: ${{ matrix.collation == 'utf8mb4_0900_ai_ci' }}
+        run: |
+          unset DATABASE_URL
+          npm run typecheck
+          python3 -B tests/scripts/test_retention_netns.py
+          python3 -B tests/scripts/test_stage_pilot_release.py
+          node --test tests/scripts/retention-{pilot-inputs,pilot-routing,routine,ops}.node.mjs
+          node node_modules/vitest/vitest.mjs run --retry=0 tests/scripts/retention-pilot-{worker,preseal,resume,7b}.test.ts
       - name: Historical executor — require committed claim and rollback after child DELETE
         if: ${{ !cancelled() && matrix.collation == 'utf8mb4_0900_ai_ci' && steps.restricted.outcome == 'success' }}
         env:
@@ -228,3 +258,27 @@ jobs:
           name: mysql84-retention-historical-db-report
           path: artifacts/retention-historical-db-report.json
           if-no-files-found: error
+      - name: Governed seal CLI on the disposable primary, exact reader and writer grants
+        if: ${{ !cancelled() && steps.restricted.outcome == 'success' }}
+        shell: bash
+        env:
+          RETENTION_SINGLE_CAMPAIGN_DB_CI: '1'
+          DATABASE_CONTAINER: ${{ job.services.database.id }}
+        run: |
+          set -euo pipefail
+          report=$(mktemp "$RUNNER_TEMP/seal-report.XXXXXXXX")
+          key=$(mktemp "$RUNNER_TEMP/seal-public.XXXXXXXX")
+          trap 'rm -f -- "$key" "$report"' EXIT
+          docker exec "$DATABASE_CONTAINER" cat /var/lib/mysql/public_key.pem > "$key"
+          pid=$(docker inspect -f '{{.State.Pid}}' "$DATABASE_CONTAINER")
+          [[ $pid =~ ^[1-9][0-9]*$ ]]
+          # Only enter the fixture's network namespace: no bind mount, service
+          # or host account. Drop privileges before executing repository code.
+          sudo --preserve-env=GITHUB_ACTIONS,GITHUB_JOB,RUNNER_ENVIRONMENT,DATABASE_URL,RETENTION_CI_COLLATION,RETENTION_SINGLE_CAMPAIGN_DB_CI \
+            /usr/bin/nsenter --target "$pid" --net -- /usr/bin/setpriv \
+            --reuid "$(id -u)" --regid "$(id -g)" --clear-groups --no-new-privs -- \
+            "$(command -v node)" --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
+            --experimental-transform-types --import ./scripts/retention-pilot-typescript.mjs tests/integration/mysql84/seal-policy-ci.mjs "$key" | tee "$report"
+          for name in inspect-no-journal mismatch-no-journal record-independent-readback least-privilege-no-delete; do
+            test "$(grep -Fxc "PASS seal CLI: $name ($RETENTION_CI_COLLATION)" "$report")" = 1
+          done

@@ -25,6 +25,17 @@ collation is selected at handshake on **every** pooled connection, not via a
 one-off `SET` on a random connection. The workflow supplies all three
 collations and checks every result; a green check requires all three.
 
+The companion **Restricted single campaign** matrix tests the manual seal CLI
+through TCP in the disposable service's network namespace. The unprivileged
+worker uses the two literal `@127.0.0.1` accounts, a separately obtained
+public key and the real policy parser, credentials reader, transaction guards,
+journal SQL and receipt publication. Only the authority filesystem/owner,
+service identity and Ghost transport are fixtures. The approved digest comes
+from the seed, never from a CLI receipt. Four required markers per collation
+cover read-only inspection, a governed but mismatched digest with no journal,
+publication plus independent readback, and exact grants with no DELETE.
+No database is contacted by the image build's `--offline-policy` smoke test.
+
 The harness invokes `exerciseLargeMigrations` on two exclusively owned empty
 schemas (clean deploy and manually preapplied journal, including drift refusal).
 Only the private fixture account receives schema-level DDL rights. It invokes

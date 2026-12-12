@@ -1,7 +1,7 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, rmdirSync } from 'node:fs'
-import { basename, dirname, resolve } from 'node:path'
+import { closeSync, constants, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, rmdirSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { campaignFailure } from '../service/newsletter-retention-diagnostic.mjs'
-import { campaignFits, childTimeoutMs, workerBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
+import { campaignFits, childTimeoutMs, pilotControllerTailMs, pilotReconcileMs, pilotUsefulMs, workerBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
 
 const tables = ['batches', 'messages', 'errors', 'notifications']
 const ghostFields = ['recipients', 'delivered', 'failed', 'opened']
@@ -49,10 +49,11 @@ const preflightReasons = new Map([
     ['preflight_failed: scope, count, age or correlation', 'scope_count_age_or_correlation'],
 ])
 const queueRoles = ['newsletter', 'newsletterNotifications', 'transactionalNotifications']
-const gateReasons = new Set([...preflightReasons.values(), 'queue_busy', 'queue_gate', 'recent_batches',
-    'database_unavailable', 'queue_config_invalid', 'newsletter_nonempty', 'newsletter_notifications_over_limit',
+const sharedGateReasons = new Set(['queue_busy', 'queue_gate', 'recent_batches',
+    'database_unavailable', 'lock_error', 'queue_config_invalid', 'newsletter_nonempty', 'newsletter_notifications_over_limit',
     ...queueRoles.flatMap(k => [`${k}_unavailable`, `${k}Dlq_unavailable`, `${k}Dlq_nonempty`]),
-    'operational_gate_failed', 'ghost_read_failed', 'ghost_unavailable', 'ghost_mismatch', 'count_drift', 'too_recent', 'ambiguous_scope', 'scope_mismatch'])
+    'operational_gate_failed'])
+const gateReasons = new Set([...preflightReasons.values(), ...sharedGateReasons, 'ghost_read_failed', 'ghost_unavailable', 'ghost_mismatch', 'count_drift', 'too_recent', 'ambiguous_scope', 'scope_mismatch'])
 const manifestReasons = new Set(['not_eligible', 'out_of_scope', 'ambiguous', 'orphan', 'unmatched', 'oversize',
     'too_recent', 'ambiguous_scope', 'ghost_unavailable', 'ghost_mismatch', 'deferred'])
 const message = error => error instanceof Error ? error.message : error
@@ -103,6 +104,101 @@ function receiptFrom(raw, campaign, mode) {
     return Object.freeze({ campaignSha256: campaign.campaignSha256, state, counts, ghostSnapshotSha256, ghostStateSha256 })
 }
 
+// Separate from the legacy executor: never infer a pilot from a manifest row.
+// A claim is an empty permanent 0600 inode. File + parent are synced BEFORE
+// dispatch. No PID/age takeover, no deletion on errors or on clean partials.
+export async function runPilotBatch({root, execute, report, retainRunning = () => {}, now = () => performance.now(), utcNow = Date.now, night, smallSkips = {}, smallPreflightLock = false, smallApplyInvoked = false, checkLifecycle = () => {}}) {
+    const summary = {mode:'pilot', limit:1, status:'halted', state:'unknown', reason:'control_path_failed', attempted:0, succeeded:0,
+        parts:0,rows:0,writeDispatched:false,partWriterMaxMs:null,partP95Ms:null,partMaxMs:null,closeMs:null,waits:null,backlogStart:null,backlogEnd:null,backlogNet:null,
+        pauseVerified:false,prefixReconciled:false,quarantineWriter:false}
+    const work = join(root,'RUNNING'), lock = join(work,'BATCH')
+    let lc, pc, claimFd, claimPath, batchFd, owns = false, retain = false
+    const matchesFd = (file,fd) => { const s = lstatSync(file), bound = fstatSync(fd); return s.dev === bound.dev && s.ino === bound.ino }
+    function ownedEmptyLock() {
+        return matchesFd(lc.target,batchFd) && readdirSync(`/proc/self/fd/${batchFd}`).length === 0 &&
+            readdirSync(`/proc/self/fd/${lc.fd}`).every(k => k === 'BATCH')
+    }
+    const pause = () => { try { latch(pc.target); fsyncSync(pc.fd) } catch { retain = true; throw new Error('control_path_failed') } }
+    function stop(status, reason) { summary.status = status; summary.reason = reason }
+    async function run() {
+        checkLifecycle()
+        lc = bindControl(lock); pc = bindControl(join(root,'PAUSE'))
+        try { mkdirSync(lc.target,{mode:0o700}); owns = true }
+        catch (e) { if (e.code !== 'EEXIST') throw e; return stop('locked','lock_exists') }
+        batchFd = openSync(lc.target,constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW)
+        if (paused(pc.target)) return stop('paused','pause_present')
+        if (smallPreflightLock || Object.keys(smallSkips).some(r => sharedGateReasons.has(r))) return stop('skipped','small_gate_blocked')
+        const at = now(), wall = utcNow(), day = new Date(wall).toISOString().slice(0,10)
+        if (night !== undefined && day !== night) return stop('halted','worker_budget_exceeded')
+        // Never spend a second day's quota under yesterday's fence. Leave tail
+        // for disconnect, protocol delivery, topic report and systemd teardown.
+        const tail = pilotReconcileMs + pilotControllerTailMs
+        const deadlineMs = Math.floor(Math.min(workerBudgetMs-tail, at+pilotUsefulMs, at+(Date.parse(day+'T00:00:00Z')+86_400_000-wall)-tail))
+        if (!Number.isFinite(at) || at < 0 || deadlineMs <= at) return stop('halted','worker_budget_exceeded')
+        claimPath = `/proc/self/fd/${pc.fd}/PILOT-NIGHT-${day}`
+        try { claimFd = openSync(claimPath,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600) }
+        catch (e) { if (e.code !== 'EEXIST') throw e; return stop('halted','pilot_night_claimed') }
+        fsyncSync(claimFd); fsyncSync(pc.fd)
+        const control = {isPaused:async () => paused(pc.target), pause:async () => pause()}
+        const {checkPilotReport,pilotNotLaunched} = await import('./retention-pilot-dispatch.mjs')
+        if (await control.isPaused()) return stop('paused','pause_present')
+        if (!(now() < deadlineMs) || new Date(utcNow()).toISOString().slice(0,10) !== day) return stop('halted','worker_budget_exceeded')
+        checkLifecycle()
+        summary.attempted = 1
+        summary.parts = summary.rows = summary.writeDispatched = null // cannot infer effects without the worker's canonical receipt
+        let pilot
+        try { pilot = await execute({control,nowMs:now,deadlineMs,day,claimFd,batchFd}) } catch (error) {
+            if (error !== pilotNotLaunched) throw error
+            summary.attempted = summary.parts = summary.rows = 0
+            summary.writeDispatched = false
+            return stop('skipped','worker_not_launched') // claim remains spent
+        }
+        // The fixed worker's receipt is a strict projection, including the
+        // service result on a verified stop. Never forward a raw exception.
+        const checked = checkPilotReport(pilot)
+        // A worker halt/unknown ACK is not a no-write attestation. Controller
+        // summaries may be halted later, but do not trust such a child receipt.
+        requireThat(checked.writeDispatched !== false || checked.status === 'skipped' || checked.status === 'completed' ||
+            (checked.status === 'partial' && checked.reason === 'time_budget'))
+        summary.pilot = checked // immutable worker evidence, even if a later cleanup or report fails
+        Object.assign(summary,summary.pilot)
+        checkLifecycle(); requireThat(matchesFd(claimPath,claimFd) && ownedEmptyLock())
+        // A canonical, verified no-write refusal is final even if its ACK arrives late.
+        if (summary.status === 'skipped') return
+        if (summary.status !== 'halted' && !(now() < deadlineMs && new Date(utcNow()).toISOString().slice(0,10) === day)) {
+            stop('halted','executor')
+            if (summary.state === 'partial_verified') summary.state = 'unknown'
+        }
+        if (summary.status === 'halted' && summary.writeDispatched !== false) pause()
+        if (paused(pc.target)) {
+            summary.pauseVerified = true
+            if (summary.status !== 'halted') stop('halted','paused')
+        }
+        if (summary.status === 'completed') summary.succeeded = 1
+    }
+    try {
+        try { await run() } catch {
+            stop('halted',summary.pilot?.status === 'halted' ? summary.pilot.reason : summary.attempted ? 'pilot_execution_failed' : 'control_path_failed')
+            summary.pauseVerified = false // a prior worker observation isn't verification of the controller's latch
+            if (summary.writeDispatched === false) retain = true // unsafe controls, but a known no-write cannot create PAUSE
+            else if (owns && !retain) try { pause(); summary.pauseVerified = paused(pc.target) } catch { /* retain BATCH */ }
+        }
+        try { await report(structuredClone(summary)) } catch {
+            // A lost topic acknowledgement is not evidence of a write. Fence
+            // a small apply or a possible pilot write (true or unknown).
+            if (owns && (smallApplyInvoked || summary.writeDispatched !== false)) try { pause() } catch { /* retain BATCH */ }
+            throw new Error('report_failed')
+        }
+        return summary
+    } finally {
+        try {
+            if (owns && (retain || batchFd === undefined || !ownedEmptyLock())) retainRunning()
+            else if (owns) rmdirSync(lc.target)
+        } catch { retainRunning(); throw new Error('unsafe_state') }
+        finally { for (const fd of [batchFd,claimFd,pc?.fd,lc?.fd]) if (fd !== undefined) closeSync(fd) }
+    }
+}
+
 /**
  * Sequential snapshot-file executor; gate must return true and execute must respect
  * its explicit mode (simulate = single-campaign command WITHOUT --apply). No retries.
@@ -123,7 +219,7 @@ function receiptFrom(raw, campaign, mode) {
  * that prepared resources must supply discardPrepared for refusal at dispatch.
  */
 export async function runBatch({ manifest, mode, limit = 10, pausePath, lockPath, execute, gate, postVerify, report,
-    deadlineMs = workerBudgetMs, now = () => performance.now(), discardPrepared = () => {} }) {
+    deadlineMs = workerBudgetMs, now = () => performance.now(), discardPrepared = () => {}, onPreflightLock = () => {} }) {
     const summary = { mode: ['simulate', 'apply'].includes(mode) ? mode : null, limit: count(limit) ? limit : null,
         status: 'halted', reason: 'invalid_input', eligible: 0, attempted: 0, succeeded: 0, skipped: 0,
         skips: {}, counts: Object.fromEntries(tables.map(k => [k, 0])), receipts: [], stoppedCampaignSha256: null }
@@ -192,7 +288,11 @@ export async function runBatch({ manifest, mode, limit = 10, pausePath, lockPath
                 raw = await execute(campaign, mode)
             } catch (error) {
                 const failure = campaignFailure(error, campaign.counts.batches, apply), m = failure?.state, reason = preflightReasons.get(m)
-                if (reason) { addSkip(summary, reason, 1); continue }
+                if (reason) {
+                    // Preserve the legacy skip; only the pilot handoff consumes this shared red.
+                    if (['1205','1213'].includes(failure.diagnostic?.code)) onPreflightLock()
+                    addSkip(summary, reason, 1); continue
+                }
                 // Single-campaign refusal, not a receipt: no deletes, post-read or
                 // successful counts. campaignFailure requires a mode-matched diagnostic.
                 if (m === 'campaign_reserved') {

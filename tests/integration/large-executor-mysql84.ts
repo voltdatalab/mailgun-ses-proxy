@@ -18,8 +18,9 @@ import { assertExactCiGrants } from './single-campaign-ci-grants.js'
 import { deadlockMessageDelete } from './large-message-deadlock-mysql84.js'
 import { dropCommitAck } from './mysql84/commit-ack.js'
 
-type Input = Fixture & Target & { observer: PrismaClient; ghostTarget: Target; makeClient: (path?: string) => PrismaClient; collation: string
+export type ExecutorFixture = Fixture & Target & { observer: PrismaClient; ghostTarget: Target; makeClient: (path?: string) => PrismaClient; collation: string
     restricted: { user: string; client: () => PrismaClient } }
+type Input = ExecutorFixture
 type Tx = Prisma.TransactionClient
 const sha = (s: string | Buffer) => createHash('sha256').update(s).digest('hex')
 const created = new Date('2020-03-20T12:00:00.321Z'), cutoffUtc = '2021-01-01T00:00:00.000Z'
@@ -31,18 +32,18 @@ async function insert<T>(rows: T[], write: (data: T[]) => PromiseLike<{ count: n
 }
 // true retains the original skew benchmark (also used by the DB-free oracle).
 type ScaleSeed = boolean | 'sole'
-export function executorSeedRows(batchId: string, full: ScaleSeed, longPrefix = false) {
+export function executorSeedRows(batchId: string, full: ScaleSeed, longPrefix = false, pilotEvents?: readonly number[]) {
     const B: LargePlanRows['B'][number][] = [], M: LargePlanRows['M'][number][] = [], E: typeof M = []
     const N: (LargePlanRows['N'][number] & { type: string })[] = []
-    const siteId = 'executor-site', address = (id: string) => id + '@example.invalid'
+    const siteId = pilotEvents ? `site-${batchId}` : 'executor-site', address = (id: string) => id + '@example.invalid'
     const recipients: { digest: string; deliveredAt: string | null; failedAt: string | null; openedAt: string | null }[] = []
-    const groups = full === 'sole' ? 1 : full ? 13 : 2
+    const groups = pilotEvents?.length ?? (full === 'sole' ? 1 : full ? 13 : 2)
     for (let p = 0; p < groups; p++) {
         const id = `${batchId}-p${String(p).padStart(2, '0')}`
         // Both full shapes contain messages, an error per parent and repeated
         // notifications linked to actual sends. Only the sole shape has all 60k under one FK.
         const sends = full === 'sole' ? 10000 : full ? (p === 0 ? 6000 : 400) : 2
-        const events = full === 'sole' ? 49999 : full ? (p === 0 ? 29999 : 1599) : longPrefix && p === 0 ? 4001 : 3
+        const events = pilotEvents?.[p] ?? (full === 'sole' ? 49999 : full ? (p === 0 ? 29999 : 1599) : longPrefix && p === 0 ? 4001 : 3)
         B.push({ id, siteId, batchId, created })
         const base = M.length
         for (let i = 0; i < sends; i++) {
@@ -74,8 +75,8 @@ export function scaleEvent(n: { messageId: string; notificationId: string; type:
     envelope.mail.headers[1].value = n.notificationId.repeat(Math.ceil(pad / n.notificationId.length)).slice(0,pad)
     return JSON.stringify(envelope)
 }
-async function seed(f: Input, ghostDb: PrismaClient, name: string, full: ScaleSeed = false, longPrefix = false) {
-    const batchId = `exec-${name}`, { B, M, E, N, recipients, siteId, address } = executorSeedRows(batchId, full, longPrefix)
+async function seed(f: Input, ghostDb: PrismaClient, name: string, full: ScaleSeed = false, longPrefix = false, pilotEvents?: readonly number[]) {
+    const batchId = `exec-${name}`, { B, M, E, N, recipients, siteId, address } = executorSeedRows(batchId, full, longPrefix, pilotEvents)
     const { db: writer, observer: reader } = f
     await insert(B, data => writer.newsletterBatch.createMany({ data: data.map(r => ({ ...r, fromEmail, contents })) }))
     await insert(M, data => writer.newsletterMessages.createMany({ data: data.map(r => ({ ...r, toEmail: address(r.id), formatedContents })) }))
@@ -104,7 +105,12 @@ async function seed(f: Input, ghostDb: PrismaClient, name: string, full: ScaleSe
     } else await insert(N, data => writer.newsletterNotifications.createMany({ data: data.map(r => ({ ...r, rawEvent })) }))
     await insert(recipients, async data => ({ count: await ghostDb.$executeRaw`INSERT INTO FixtureGhostRecipients
         (batchId,digest,deliveredAt,failedAt,openedAt) VALUES ${Prisma.join(data.map(r => Prisma.sql`(${batchId},${r.digest},${r.deliveredAt},${r.failedAt},${r.openedAt})`))}` }))
-    const campaignSha256 = sha(batchId), manifestSha256 = sha(batchId + '/approved manifest')
+    const campaignSha256 = sha(batchId)
+    const manifestFile = pilotEvents ? join(f.dir,`${name}-manifest.json`) : undefined
+    if (manifestFile) await writeFile(manifestFile,JSON.stringify({ version:1,siteId,databaseName:f.database,serverUuid:f.uuid,
+        createdAtUtc:new Date(Date.parse(cutoffUtc)+90*86400000).toISOString(),cutoffUtc,skips:[],
+        campaigns:[{campaignSha256,counts:{batches:B.length,messages:M.length,errors:E.length,notifications:N.length},ghost:totalsOf(recipients)}] })+'\n',{flag:'wx',mode:0o600})
+    const manifestSha256 = manifestFile ? sha(await readFile(manifestFile)) : sha(batchId + '/approved manifest')
     const pins = { campaignSha256, databaseName: f.ghostTarget.database, serverUuid: f.uuid, expected: totalsOf(recipients) }
     const files: string[] = []
     // Fixture Ghost has its own schema and physical session. Never replay a file, or
@@ -124,7 +130,7 @@ async function seed(f: Input, ghostDb: PrismaClient, name: string, full: ScaleSe
     } }
     const expected = { B: B.length, M: M.length, E: E.length, N: N.length }
     const scope = { databaseName: f.database, serverUuid: f.uuid, siteId, batchId, campaignSha256, manifestSha256, cutoffUtc,
-        ghostStateSha256: ghostStateSha256(pins, { recipients, totals: pins.expected }), expected, partSize: 500 as const }
+        ghostStateSha256: ghostStateSha256(pins, { recipients, totals: pins.expected }), expected, partSize: pilotEvents ? 100 as const : 500 as const }
     const withDigest = (r: LargePlanRows['M'][number]) => ({ ...r, digest: sha(address(r.id)) })
     const oracle = sealAttestedPlan(scope, { B, M: M.map(withDigest), E: E.map(withDigest), N })
     const plan = await loadLargeCampaignPlan({ proxy: reader, scope, ghost: { path: await ghost.collect(), pins }, priorPlanSha256: oracle.planSha256 })
@@ -137,7 +143,12 @@ async function seed(f: Input, ghostDb: PrismaClient, name: string, full: ScaleSe
         finally { if (!suppliedReader) await r.$disconnect() } // writer consumed; never lend the observer connection
     }
     const read = async () => { const s = await readLargeJournal(reader, plan.planSha256); assert(s); return s }
-    return { plan, expected, scope, run, read, control, ghost, files, batchId, B, M, E, N }
+    return { plan, expected, scope, run, read, control, ghost, files, batchId, B, M, E, N, manifestFile }
+}
+// Same real two-schema snapshot + independently derived v2 seal as the executor
+// suite. Only change the fixture cardinality and the sealed pilot part size.
+export function seedPilot(f: ExecutorFixture, name: string, events: readonly number[]) {
+    return seed(f, f.ghostTarget.db, `pilot-${name}`, false, false, events)
 }
 type Seed = Awaited<ReturnType<typeof seed>>
 // Scoped fixture IDs and their replacements use this prefix; outside sentinels do not.
@@ -164,7 +175,7 @@ function observedBudget(opts: TxOptions): ObservedBudget {
     return opts.timeout === closeBudgetMs ? 'close' : 'other'
 }
 type Hook = (tx: Tx, sql: string, issue: () => Promise<unknown>, budget: ObservedBudget) => Promise<unknown>
-function observe(db: PrismaClient, hook: Hook, beforeBegin?: (budget: ObservedBudget) => Promise<void>): PrismaClient {
+export function observe(db: PrismaClient, hook: Hook, beforeBegin?: (budget: ObservedBudget) => Promise<void>): PrismaClient {
     return new Proxy(db, { get(root, key) {
         if (key !== '$transaction') {
             const method = Reflect.get(root, key); return typeof method === 'function' ? method.bind(root) : method
