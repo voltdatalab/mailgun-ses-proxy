@@ -1,7 +1,7 @@
 /** Called only by the hosted MySQL 8.4.7 socket harness for EACH collation. */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rename, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { underResumeLease } from '../../scripts/retention-pilot-resume-lock.mjs'
 import { resumePausedPilot } from '../../scripts/retention-pilot-resume.js'
@@ -11,8 +11,8 @@ import { assertFixture } from './large-mysql84-fixture.js'
 import { observe, seedPilot, type ExecutorFixture } from './large-executor-mysql84.js'
 const hash = (s:string) => createHash('sha256').update(s).digest('hex')
 export async function exerciseManualResume(f:ExecutorFixture) {
-    for (const drift of [false,true]) {
-        const s = await seedPilot(f,drift ? 'resume-drift' : 'resume-clean',[3,3,3,3,3])
+    for (const scenario of ['clean','writer-drift','before-cas-latch-loss','after-cas-latch-loss','post-commit-drift'] as const) {
+        const s = await seedPilot(f,'resume-'+scenario,[3,3,3,3,3])
         const initial = await s.run(1,f.restricted.client()); assert.equal(initial.committedParts,1)
         const w=f.restricted.client(), r=f.restricted.client(), root=await mkdtemp(join(f.dir,'manual-resume-'))
         try {
@@ -33,21 +33,28 @@ export async function exerciseManualResume(f:ExecutorFixture) {
                 stateVersion:before.stateVersion,committedParts:1,receiptSha256:hash(JSON.stringify(before.receipts))}
             assert(s.manifestFile); const manifestBytes=await readFile(s.manifestFile)
             let updates=0, writers=0, readerProofs=0
+            const alterSource = async () => {
+                const changed = await f.db.newsletterErrors.updateMany({where:{id:s.E[0].id},data:{toEmail:'changed@example.invalid'}})
+                assert.equal(changed.count,1)
+            }
             const writer=observe(w,async (_tx,sql,issue)=>{
                 assert(!/^(?:DELETE|INSERT|REPLACE)\b/i.test(sql))
                 if (/^UPDATE\b/i.test(sql)) { assert.match(sql,/^UPDATE NewsletterRetentionLargeJournal SET status = \?, stateVersion = stateVersion \+ 1 /); updates++ }
-                return issue()
+                const result=await issue()
+                if (scenario==='after-cas-latch-loss' && /^UPDATE\b/i.test(sql)) {
+                    assert.equal(result,1); await rename(pause,pause+'.moved') // real uncommitted CAS must roll back
+                }
+                return result
             },async ()=>{
                 writers++
-                if (drift) { // after the initial RR reader AND Ghost, before writer BEGIN
-                    const changed = await f.db.newsletterErrors.updateMany({where:{id:s.E[0].id},data:{toEmail:'changed@example.invalid'}})
-                    assert.equal(changed.count,1)
-                }
+                // After the initial RR reader AND Ghost, before writer BEGIN.
+                if (scenario==='writer-drift') await alterSource()
+                if (scenario==='before-cas-latch-loss') await rename(pause,pause+'.moved')
             })
             const reader=observe(r,async (_tx,sql,issue)=>{
                 assert(!/^(?:UPDATE|DELETE|INSERT|REPLACE)\b/i.test(sql)); if (/^SELECT \* FROM NewsletterRetentionLargeJournal /.test(sql)) readerProofs++
                 return issue()
-            })
+            },async ()=>{ if (scenario==='post-commit-drift' && updates===1) await alterSource() })
             const attempt=(a:typeof approval,label:string)=>underResumeLease(root,hash(label),async (guard:()=>void)=>
                 resumePausedPilot({writer,reader,approval:a,ghost,guard,manifestBytes}))
             for (const [i,bad] of [{stateVersion:3},{committedParts:0},{receiptSha256:hash('wrong')},{manifestSha256:hash('wrong')},
@@ -56,7 +63,17 @@ export async function exerciseManualResume(f:ExecutorFixture) {
             }
             assert.equal(writers,0); assert.equal(updates,0); assert.deepEqual(await source(),original)
             readerProofs=0
-            if (drift) {
+            if (scenario.endsWith('latch-loss')) {
+                await assert.rejects(attempt(approval,scenario)); assert.equal(writers,1); assert.equal(readerProofs,1)
+                assert.equal(updates,Number(scenario==='after-cas-latch-loss')); assert.deepEqual(await s.read(),before)
+                assert.deepEqual(await source(),original); await assert.rejects(stat(pause),{code:'ENOENT'})
+                assert.equal((await stat(pause+'.moved')).ino,latch.ino)
+                assert((await stat(join(root,'RUNNING','BATCH'))).isDirectory()) // unsafe lease stays fenced
+            } else if (scenario==='post-commit-drift') {
+                await assert.rejects(attempt(approval,scenario)); assert.equal(writers,1); assert.equal(updates,1); assert.equal(readerProofs,2)
+                assert.deepEqual(await s.read(),{...before,state:'open',stateVersion:2,nextOrdinal:2})
+                assert.equal((await source())[2].find(e=>e.id===s.E[0].id)?.toEmail,'changed@example.invalid')
+            } else if (scenario==='writer-drift') {
                 await assert.rejects(attempt(approval,'drift')); assert.equal(updates,0); assert.equal(writers,1)
                 assert.equal(readerProofs,1); assert.deepEqual(await s.read(),before)
                 assert.equal((await source())[2].find(e=>e.id===s.E[0].id)?.toEmail,'changed@example.invalid')
@@ -71,8 +88,9 @@ export async function exerciseManualResume(f:ExecutorFixture) {
                     {root,report:async()=>{},pilotWorker:()=>assert.fail('automatic dispatch')}]); assert.equal(stopped.status,'paused')
                 assert.deepEqual(await s.read(),after); assert.deepEqual(await source(),original)
             }
-            assert.equal((await stat(pause)).ino,latch.ino); assert.equal(await readFile(pause,'utf8'),'')
+            if (!scenario.endsWith('latch-loss')) { assert.equal((await stat(pause)).ino,latch.ino); assert.equal(await readFile(pause,'utf8'),'') }
         } finally { await Promise.all([w.$disconnect(),r.$disconnect()]) }
+        console.log(`PASS manual resume case: ${scenario} (${f.collation})`)
     }
     console.log(`PASS manual resume: generation, residual, independent prefix readback, PAUSE retained (${f.collation})`)
 }

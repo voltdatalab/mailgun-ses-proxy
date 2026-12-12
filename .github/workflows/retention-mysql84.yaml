@@ -69,7 +69,11 @@ jobs:
               --tmpfs /var/lib/mysql:rw,nosuid,nodev,size=1m -w /fixture \
               --entrypoint /usr/local/bin/bun "$IMAGE_ID" --no-env-file \
               tests/integration/retention-large-journal-mysql84.integration.ts --disposable-mysql84 "$collation" | tee "$report"; then failed=1; fi
+            if [[ $(grep -Fxc "PASS native pilot gate: restricted #40 grants, resolved row wait, six SQS targets ($collation)" "$report") != 1 ]]; then failed=1; fi
             if [[ $(grep -Fxc "PASS manual resume: generation, residual, independent prefix readback, PAUSE retained ($collation)" "$report") != 1 ]]; then failed=1; fi
+            for name in clean writer-drift before-cas-latch-loss after-cas-latch-loss post-commit-drift; do
+              if [[ $(grep -Fxc "PASS manual resume case: $name ($collation)" "$report") != 1 ]]; then failed=1; fi
+            done
             # Exactly one storage/gate marker for EACH shape, and both complete timing distributions.
             for shape in '13 49187 251837440' '1 49999 255994880'; do
               read -r parents notifications bytes <<< "$shape"
@@ -103,8 +107,9 @@ jobs:
               pre-close-arrival pre-commit-close-arrival final-ghost skew-close-resume sole-close-resume; do
               if [[ $(grep -Fxc "PASS executor case: $name ($collation)" "$report") != 1 ]]; then failed=1; fi
             done
-            pilot_cases=(default-off-legacy latency-before-first queue-between-parts missing-signal-no-retry
-              arrival-suspends time-budget-safe-return row-cap-overflow-partial same-night-no-dispatch next-night-exact-close)
+            pilot_cases=(small-ingestion-red-blocks-handoff default-off-legacy queue-red-before-first-delete queue-between-parts missing-signal-no-retry
+              arrival-suspends red-before-dispatch-preserves-prior-prefix time-budget-safe-return delete-writer-over-2s-suspends serial-small-then-large-row-cap-partial
+              same-night-no-dispatch next-night-exact-close-over-2s)
             if [[ $(grep -Fc 'PASS pilot case: ' "$report" || :) -ne ${#pilot_cases[@]} ||
                   $(grep -Fxc "PILOT_SUITE_PASS $collation ${#pilot_cases[@]}/${#pilot_cases[@]}" "$report") != 1 ]]; then failed=1; fi
             for name in "${pilot_cases[@]}"; do
@@ -236,7 +241,7 @@ jobs:
           unset DATABASE_URL
           npm run typecheck
           node --test tests/scripts/retention-{pilot-inputs,pilot-routing,routine,ops}.node.mjs
-          node node_modules/vitest/vitest.mjs run --retry=0 tests/scripts/retention-pilot-worker.test.ts tests/scripts/retention-pilot-preseal.test.ts
+          node node_modules/vitest/vitest.mjs run --retry=0 tests/scripts/retention-pilot-{worker,preseal,resume,7b}.test.ts
       - name: Historical executor — require committed claim and rollback after child DELETE
         if: ${{ !cancelled() && matrix.collation == 'utf8mb4_0900_ai_ci' && steps.restricted.outcome == 'success' }}
         env:

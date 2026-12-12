@@ -114,7 +114,7 @@ function fixtureGhost(root:string, s:Seed, pins:Seed['ghost']['pins']) {
 type Input = Parameters<typeof runLargePilotNight>[0]
 type Context = { root:string; env:NodeJS.ProcessEnv; config:{ proxy:Input['proxyPins']; ghost:{ databaseName:string; serverUuid:string } };
     control:Input['control']; nowMs:() => number; deadlineMs:number; day:string; batchFd:number; claimFd:number }
-type Scenario = 'before' | 'slow' | 'queue' | 'missing' | 'arrival' | 'budget' | 'clock'
+type Scenario = 'before' | 'slow' | 'queue' | 'missing' | 'arrival' | 'budget' | 'clock' | 'small-red'
 
 async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openPool: () => Pool) {
     const root = await mkdtemp(join(f.dir,'routine-')), creds = join(root,'creds'), reports: unknown[] = []
@@ -128,17 +128,22 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
     // restricted socket factory can provide an actual connection in this suite.
     await writeFile(join(creds,'proxy-password'),'not-an-account\n',{mode:0o400,flag:'wx'})
     const handoff = { planSha256:s.plan.planSha256, manifestSha256:s.scope.manifestSha256, campaignSha256:s.scope.campaignSha256,
-        proxy:{ siteId:s.scope.siteId,databaseName:f.database,serverUuid:f.uuid }, counts:s.expected, ghost:s.ghost.pins }
+        proxy:{ siteId:s.scope.siteId,databaseName:f.database,serverUuid:f.uuid }, counts:s.expected,
+        ghost:{ databaseName:s.ghost.pins.databaseName, serverUuid:s.ghost.pins.serverUuid }, ghostTotals:s.ghost.pins.expected }
     const handoffFile = join(root,'fixture-approval.json'), bytes = JSON.stringify(handoff)+'\n'
     await writeFile(handoffFile,bytes,{mode:0o600,flag:'wx'})
     let wall = Date.UTC(2025,0,1,1), started = performance.now(), clockOffset = 0, calls = 0, arrivals = 0, blocked = 0
     const trace:Trace = { active:0,peak:0,deleteAttempts:0,deletes:[],admissions:[],closed:0 }
     const arrivalId = s.batchId+'-late-arrival', outsideId = 'untargeted-'+s.batchId
     const initialSmall = 'small-'+s.batchId
-    if (scenario === 'budget') {
+    if (scenario === 'budget' || scenario === 'small-red') {
         const toEmail = 'first-small@example.invalid'
         await f.ghostTarget.db.$executeRaw`INSERT INTO FixtureGhostRecipients (batchId,digest) VALUES (${initialSmall},${sha(toEmail)})`
         await f.db.$transaction(async tx => {
+            if (scenario === 'small-red') {
+                const recent = 'recent-'+s.batchId
+                await tx.newsletterBatch.create({data:{id:recent,batchId:recent,siteId:s.scope.siteId,fromEmail:toEmail,contents:'{}'}}) // DB default CURRENT_TIMESTAMP
+            }
             await tx.newsletterBatch.create({data:{...s.B[0],id:initialSmall,batchId:initialSmall,fromEmail:toEmail,contents:'{}'}})
             await tx.newsletterErrors.create({data:{...s.E[0],id:initialSmall+'-err',newsletterBatchId:initialSmall,messageId:initialSmall+'-ses',toEmail,formatedContents:'{}',error:'{}'}})
         })
@@ -183,7 +188,7 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
             const input:typeof handoff = JSON.parse(received.toString())
             assert(s.manifestFile); assert.equal((await stat(s.manifestFile)).mode & 0o777,0o600)
             assert.equal(sha(await readFile(s.manifestFile)),input.manifestSha256)
-            const w = f.restricted.client(), r = f.restricted.client(), gatePool = openPool(), ghost = fixtureGhost(root,s,input.ghost)
+            const w = f.restricted.client(), r = f.restricted.client(), gatePool = openPool(), ghost = fixtureGhost(root,s,{...input.ghost,campaignSha256:input.campaignSha256,expected:input.ghostTotals})
             const sqs = {send:async (cmd:{input:{QueueUrl:string}}) => {
                 const name = cmd.input.QueueUrl.split('/').at(-1); assert(name)
                 if (scenario === 'missing' && name === 'a') throw Error('fixture SQS unavailable')
@@ -233,7 +238,7 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
                 return await runLargePilotNight({writer:tracedWriter(w,trace,scenario),reader:r,proxyPins:ctx.config.proxy,
                     planSha256:input.planSha256,manifestSha256:input.manifestSha256,campaignSha256:input.campaignSha256,
                     expectedCounts:input.counts,ghost,control:ctx.control,gate,nowMs:ctx.nowMs,deadlineMs:ctx.deadlineMs})
-            } finally { try { observer.close(); ghost.cleanup() } finally { await Promise.all([ownWriter && w.$disconnect(),r.$disconnect(),gatePool.end()]) } }
+            } finally { try { await observer.close(); ghost.cleanup() } finally { await Promise.all([ownWriter && w.$disconnect(),r.$disconnect(),gatePool.end()]) } }
         },
     }
     return { trace,arrivalId,outsideId,env,root,reports, calls:() => calls,discovery:() => discovery,blocked:() => blocked,
@@ -241,9 +246,14 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
             started=performance.now(); clockOffset=0; const prior=reports.length
             // JS infers the CLI-only Telegram receipt type for report(); this sink writes only to the fixture root.
             const result = await Reflect.apply(runRoutine,undefined,[['nightly'],env,deps]) as {status:string;reason:string|null;mode:string;attempted:number;
-                succeeded:number;skips?:Record<string,number>;small?:{succeeded:number}} & Partial<Omit<PilotReport,'mode'|'status'|'reason'>>
+                succeeded:number;skips?:Record<string,number>;small?:{attempted:number;succeeded:number;skips:Record<string,number>}} & Partial<Omit<PilotReport,'mode'|'status'|'reason'>>
+            // Retain only sanitized aggregates in CI; the small receipt contains a campaign digest.
+            const {status,reason,state,parts,rows,partWriterMaxMs,closeMs,waits,writeDispatched}=result
+            console.log(`PILOT_OBSERVATION ${f.collation} ${scenario} ${JSON.stringify({status,reason,state,parts,rows,partWriterMaxMs,closeMs,waits,writeDispatched,
+                small:result.small && {attempted:result.small.attempted,succeeded:result.small.succeeded,skips:result.small.skips}})}`)
             if (result.small) {
                 const {small,...pilot}=result
+                if (['closed','partial_verified'].includes(state ?? '')) console.log(`PILOT_NIGHT_REPORT ${f.collation} ${JSON.stringify(pilot)}`)
                 assert.equal(reports.length,prior+2); assert.deepEqual(small,reports[prior]); assert.deepEqual(pilot,reports[prior+1])
             } else {assert.equal(reports.length,prior+1); assert.deepEqual(result,reports[prior])}
             assert(!existsSync(join(root,'RUNNING')))
@@ -258,9 +268,20 @@ export async function exerciseLargePilot(f: ExecutorFixture, openPool: () => Poo
         completed.add(name); console.log(`PASS pilot case: ${name} (${f.collation})`)
     }
     await assertFixture(f,{db:f.observer,database:f.database})
-    // Keep the CI case ID 'latency-before-first'; the actual red signal is now a fresh busy queue.
+    await run('small-ingestion-red-blocks-handoff',async () => {
+        const s = await seedPilot(f,'small-red',[3,3,3,3,3]), c = await controller(f,s,'small-red',openPool)
+        const original = await readPrefix(f,s,0), res = await c.run()
+        assert.equal(res.small?.attempted,1); assert.equal(res.small?.succeeded,0); assert.equal(res.small?.skips.recent_batches,1)
+        assert.equal(res.status,'skipped'); assert.equal(res.reason,'small_gate_blocked'); assert.equal(res.attempted,0)
+        assert.equal(c.calls(),0); assert.equal(c.trace.deleteAttempts,0); assert.equal(c.trace.admissions.length,0)
+        assert(!existsSync(join(c.root,'PILOT-NIGHT-2025-01-01')) && !existsSync(join(c.root,'PAUSE')))
+        const smallId = 'small-'+s.batchId
+        assert.equal(await f.observer.newsletterBatch.count({where:{id:smallId}}),1)
+        assert.equal(await f.observer.newsletterErrors.count({where:{newsletterBatchId:smallId}}),1)
+        assert.deepEqual(await readPrefix(f,s,0),original)
+    })
     // Five parents is outside the whole-campaign policy even with just 35 rows.
-    for (const [scenario,name] of [['before','latency-before-first'],['queue','queue-between-parts'],
+    for (const [scenario,name] of [['before','queue-red-before-first-delete'],['queue','queue-between-parts'],
         ['missing','missing-signal-no-retry'],['arrival','arrival-suspends']] as const) {
         const s = await seedPilot(f,scenario,[3,3,3,3,3]), c = await controller(f,s,scenario,openPool)
         if (scenario === 'before') await run('default-off-legacy',async () => {
@@ -279,6 +300,7 @@ export async function exerciseLargePilot(f: ExecutorFixture, openPool: () => Poo
             assert.equal(p.state,n ? 'suspended':'not_started'); assert.equal(p.pauseVerified,n !== 0)
             assert.equal(p.reason,({before:'queue',queue:'queue',missing:'gate_unavailable',arrival:'executor'})[scenario])
             assert.equal(p.parts,n); assert.equal(p.rows,n ? s.plan.parts[0].rowCount : 0)
+            if (scenario === 'before') assert.deepEqual(c.trace.admissions,[0,0]) // red AFTER the initial green and fresh Ghost
             assert.equal(p.closeMs,null); assert.equal(c.trace.closed,0); assert.equal(c.calls(),1)
             assert.deepEqual(c.trace.deletes,s.plan.parts.slice(0,n).map(p => p.rowCount))
             assert.equal(c.trace.deleteAttempts,n)
@@ -297,6 +319,16 @@ export async function exerciseLargePilot(f: ExecutorFixture, openPool: () => Poo
             assert.deepEqual(await s.read(),before)
         })
     }
+    await run('red-before-dispatch-preserves-prior-prefix',async () => {
+        const s = await seedPilot(f,'previous-prefix',[3,3,3,3,3])
+        assert.equal((await s.run(1,f.restricted.client())).committedParts,1)
+        const prior = await readPrefix(f,s,1), c = await controller(f,s,'before',openPool)
+        const res = await c.run()
+        assert.equal(res.state,'not_started'); assert.equal(res.reason,'queue'); assert.equal(res.status,'skipped')
+        assert.deepEqual([res.parts,res.rows,res.writeDispatched,res.pauseVerified],[0,0,false,false])
+        assert.deepEqual(c.trace.admissions,[0,0]); assert.equal(c.blocked(),1); assert.equal(c.trace.peak,0)
+        assert.equal(prior.state,'open'); assert.deepEqual(await readPrefix(f,s,1),prior); assert(!existsSync(join(c.root,'PAUSE')))
+    })
     await run('time-budget-safe-return',async () => {
         const s = await seedPilot(f,'clock',[3,3,3,3,3]), c = await controller(f,s,'clock',openPool)
         const res = await c.run()
@@ -304,6 +336,8 @@ export async function exerciseLargePilot(f: ExecutorFixture, openPool: () => Poo
         assert.deepEqual([res.parts,res.rows,c.trace.deleteAttempts,c.calls()],[1,3,1,1])
         const journal = await readPrefix(f,s,1); assert.equal(journal.state,'open'); assert.equal(journal.nextOrdinal,2)
         assert.equal(journal.finalEvidence,null); assert(!existsSync(join(c.root,'PAUSE')))
+    })
+    await run('delete-writer-over-2s-suspends',async () => {
         const slow = await seedPilot(f,'slow',[3,3,3,3,3]), other = await controller(f,slow,'slow',openPool)
         const stopped = await other.run()
         assert.equal(stopped.reason,'delete_slow'); assert.equal(stopped.status,'halted'); assert.equal(stopped.state,'suspended')
@@ -321,7 +355,7 @@ export async function exerciseLargePilot(f: ExecutorFixture, openPool: () => Poo
     assert.equal(first.reduce((a,p) => a+p.rowCount,0),9907); assert.equal(rest[0].rowCount,100)
     assert.equal(rest.reduce((a,p) => a+p.rowCount,0),10000)
     let prefix:Awaited<ReturnType<Seed['read']>>
-    await run('row-cap-overflow-partial',async () => {
+    await run('serial-small-then-large-row-cap-partial',async () => {
         const p = await c.run()
         assert.equal(p.mode,'pilot'); assert.equal(p.status,'partial'); assert.equal(p.succeeded,0); assert.equal(p.attempted,1)
         assert.equal(p.state,'partial_verified'); assert.equal(p.reason,'row_budget'); assert.equal(p.parts,n); assert.equal(p.rows,9907)
@@ -329,7 +363,7 @@ export async function exerciseLargePilot(f: ExecutorFixture, openPool: () => Poo
         assert.equal(p.waits,0); assert.equal(p.closeMs,null); assert(p.partP95Ms! > 0 && p.partMaxMs! >= p.partP95Ms!)
         assert.equal(c.trace.active,0); assert.equal(c.trace.peak,1); assert.equal(c.trace.closed,0)
         assert.deepEqual(c.trace.deletes,first.map(x => x.rowCount)); assert.equal(c.calls(),1); assert.equal(c.discovery(),1)
-        assert.equal(c.trace.deleteAttempts,n); console.log(`PILOT_NIGHT_REPORT ${f.collation} ${JSON.stringify(p)}`)
+        assert.equal(c.trace.deleteAttempts,n)
         prefix = await readPrefix(f,s,n); assert.equal(prefix.state,'open'); assert.equal(prefix.nextOrdinal,n+1); assert.equal(prefix.finalEvidence,null)
         assert(!existsSync(join(c.root,'PAUSE'))); assert(s.files.length >= 3)
     })
@@ -339,7 +373,7 @@ export async function exerciseLargePilot(f: ExecutorFixture, openPool: () => Poo
         assert.equal(c.calls(),1); assert.equal(c.trace.admissions.length,prior); assert.equal(s.files.length,files)
         assert.deepEqual(await s.read(),prefix); assert.deepEqual(c.trace.deletes,first.map(x => x.rowCount))
     })
-    await run('next-night-exact-close',async () => {
+    await run('next-night-exact-close-over-2s',async () => {
         c.nextNight(); const p = await c.run()
         assert.equal(p.mode,'pilot'); assert.equal(p.status,'completed'); assert.equal(p.succeeded,1); assert.equal(p.attempted,1)
         assert.equal(p.state,'closed'); assert.equal(p.reason,'ok'); assert.equal(p.rows,10000); assert.equal(p.parts,rest.length)
@@ -351,8 +385,8 @@ export async function exerciseLargePilot(f: ExecutorFixture, openPool: () => Poo
         assert.deepEqual([...new Set(c.trace.admissions)],Array.from({length:s.plan.parts.length+1},(_,i) => i))
         const closed = await readPrefix(f,s,s.plan.parts.length); assert.deepEqual(closed.receipts.slice(0,n),prefix.receipts)
         await checkGhostClose(s); assert(!existsSync(join(c.root,'PAUSE')))
-        assert.equal(c.trace.deleteAttempts,s.plan.parts.length); console.log(`PILOT_NIGHT_REPORT ${f.collation} ${JSON.stringify(p)}`)
+        assert.equal(c.trace.deleteAttempts,s.plan.parts.length)
         assert.equal(await f.observer.newsletterBatch.count({where:{id:c.outsideId}}),0)
     })
-    assert.equal(completed.size,9); console.log(`PILOT_SUITE_PASS ${f.collation} ${completed.size}/9`)
+    assert.equal(completed.size,12); console.log(`PILOT_SUITE_PASS ${f.collation} ${completed.size}/12`)
 }
