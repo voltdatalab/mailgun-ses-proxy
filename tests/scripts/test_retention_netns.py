@@ -139,6 +139,25 @@ class Netns(unittest.TestCase):
             self.assertIn(required, unit)
         self.assertNotIn('retention-routine.mjs', unit)
 
+    def test_manual_seal_routes_share_the_pinned_lease_not_writer_credentials(self):
+        for mode in ('inspect', 'record'):
+            with self.subTest(mode=mode):
+                self.actions.clear()
+                self.expected_worker = f'nucleo-retention-pilot-{mode}@{A}-seal-{mode}.service'
+                for verb in ('prepare', 'run', 'clean'):
+                    self.call(verb, mode=f'seal-{mode}')
+                self.assertEqual(self.actions, ['bind', 'start', 'stop', 'unbind'])
+                unit = (OPS / f'nucleo-retention-pilot-{mode}@.service').read_text()
+                accounts = ['seal-reader-password'] + (['seal-writer-password'] if mode == 'record' else [])
+                self.assertEqual([x for x in unit.splitlines() if x.startswith('LoadCredential=')],
+                                 [f'LoadCredential={k}:/etc/nucleo-retention/secrets/{k}' for k in accounts])
+                for line in ['User=nuclia', 'NetworkNamespacePath=/run/netns/nucleo-retention-proxy',
+                             'AssertPathExists=/run/netns/.nucleo-retention-state/%i/ready',
+                             'StandardOutput=null', 'NoNewPrivileges=yes', 'CapabilityBoundingSet=', 'Restart=no']:
+                    self.assertIn(line, unit.splitlines())
+                self.assertIn('ExecStart=/usr/bin/env -i ', unit)
+                self.assertIn('/opt/nucleo-retention/release/scripts/retention-pilot-seal.ts '+mode+'\n', unit)
+
     def test_discovery_rejections(self):
         for ps in ['', CID[:12] + '\n', PS + PS, PS + '\n', CID.upper() + '\n', CID + 'x\n']:
             with self.subTest(ps=ps), self.assertRaises(n.Refused):

@@ -4,7 +4,7 @@ import { executeLargePlan, LargeExecutorStopped, type LargeExecutorOptions, type
 import { closeBudgetMs, partBudgetMs } from './newsletter-retention-large-journal.js'
 import { admitLargeCounts, ATTESTED_HEADER, type LargePlanScope } from './newsletter-retention-large-plan.js'
 
-export type PilotGateReason = 'ok' | 'queue' | 'ingestion' | 'lock_wait' | 'lock_error' | 'gate_unavailable' | 'paused'
+export type PilotGateReason = 'ok' | 'queue' | 'ingestion' | 'lock_wait' | 'lock_error' | 'gate_unavailable' | 'paused' | 'approval_invalid'
 export type PilotGate = { ok: boolean; reason: PilotGateReason; waits: number | null }
 export type PilotOptions = Omit<LargeExecutorOptions, 'maxParts' | 'pilot'> & {
     campaignSha256: string; proxyPins: Pick<LargePlanScope, 'siteId' | 'databaseName' | 'serverUuid'>
@@ -16,7 +16,7 @@ export type PilotOptions = Omit<LargeExecutorOptions, 'maxParts' | 'pilot'> & {
 }
 export type MeasuredPilotReport = {
     mode: 'pilot'; status: 'completed' | 'halted' | 'partial' | 'skipped'; state: 'not_started' | 'partial_verified' | 'closed' | 'suspended' | 'unknown'
-    reason: PilotGateReason | 'delete_slow' | 'row_budget' | 'time_budget' | 'scope' | 'executor' | 'commit_unknown'
+    reason: PilotGateReason | 'delete_slow' | 'row_budget' | 'time_budget' | 'scope' | 'plan_suspended' | 'ghost_mismatch' | 'sealed_residual_drift' | 'executor' | 'commit_unknown'
     writeDispatched: boolean; partWriterMaxMs: number | null; parts: number | null; rows: number | null; partP95Ms: number | null; partMaxMs: number | null; closeMs: number | null
     waits: number | null; backlogStart: null; backlogEnd: null; backlogNet: null
     pauseVerified: boolean; prefixReconciled: boolean; quarantineWriter: boolean
@@ -26,7 +26,7 @@ export type PilotReport = MeasuredPilotReport | {
     partP95Ms:null; partMaxMs:null; closeMs:null; waits:null; backlogStart:null; backlogEnd:null; backlogNet:null
     pauseVerified:boolean; prefixReconciled:false; quarantineWriter:false
 }
-const gates = new Set<PilotGateReason>(['ok','queue','ingestion','lock_wait','lock_error','gate_unavailable','paused'])
+const gates = new Set<PilotGateReason>(['ok','queue','ingestion','lock_wait','lock_error','gate_unavailable','paused','approval_invalid'])
 const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
 const rowBudget = 10_000, gateMs = 10_000, ghostMs = 30_000, disposeMs = 5_000
 // Budget the independent part/close readback, a full final proof, partial Ghost
@@ -80,7 +80,8 @@ export async function runLargePilotNight(options: PilotOptions): Promise<Measure
     function useful() {
         if (failure) fail(failure)
         const remaining = deadline - clock()
-        if (!(remaining > 0) || (options.authorized && options.authorized() !== true)) fail('executor')
+        if (options.authorized && options.authorized() !== true) fail('approval_invalid')
+        if (!(remaining > 0)) fail('executor')
         return remaining
     }
     let recoveryEnd: number | undefined
@@ -91,7 +92,7 @@ export async function runLargePilotNight(options: PilotOptions): Promise<Measure
         return recoveryEnd - at
     }
     const hooks: PilotHooks = {
-        useful, recovery,
+        useful, recovery, refuse:fail,
         scope(s, domain) {
             try { admitLargeCounts(s.expected) } catch { fail('scope') }
             if (!(domain === ATTESTED_HEADER && s.partSize === 100 && s.campaignSha256 === campaignSha256 && s.manifestSha256 === manifestSha256
@@ -125,7 +126,7 @@ export async function runLargePilotNight(options: PilotOptions): Promise<Measure
         start() { started = clock() },
         partWriterStarted() { writerStarted = clock() },
         dispatched() {
-            if (options.recheckBeforeWrite?.() !== true) fail('gate_unavailable')
+            if (options.recheckBeforeWrite?.() !== true) fail('approval_invalid')
             useful() // the local approval read must not extend the window
             report.writeDispatched = true
             // No pre-write observation describes the end of this part/close.

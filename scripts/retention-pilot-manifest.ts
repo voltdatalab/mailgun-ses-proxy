@@ -4,7 +4,7 @@ import type { FinalGhostSource } from '../service/newsletter-retention-large-jou
 function check(ok: unknown): asserts ok { if (!ok) throw new Error('pilot_preseal_refused') }
 // Only the separate setup principal can supply this buffer and its independently
 // authorized pins. Do not fetch a path or a digest from nightly's state tree.
-export function bindPilotManifest({manifestBytes,scope,ghost}: {manifestBytes:Uint8Array; scope:LargePlanScope; ghost:{pins:FinalGhostSource['pins']}}) {
+export function bindPilotManifest<T extends Omit<LargePlanScope,'ghostStateSha256'>>({manifestBytes,scope,ghost}: {manifestBytes:Uint8Array; scope:T; ghost:{pins:FinalGhostSource['pins']}}) {
     try {
         check(manifestBytes instanceof Uint8Array && manifestBytes.length > 0 && manifestBytes.length <= 16384)
         const bytes = Buffer.from(manifestBytes)

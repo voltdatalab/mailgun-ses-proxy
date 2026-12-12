@@ -32,14 +32,14 @@ export function ghostSource(root, pins, spawn = spawnSync) {
         try {
             const snap = JSON.parse(bytes), at = Date.parse(snap.readAtUtc)
             check(snap.version === 1 && snap.campaignSha256 === pins.campaignSha256 && snap.serverUuid === pins.serverUuid &&
-                snap.databaseName === pins.databaseName && at >= start-60_000 && at <= Date.now() &&
-                Object.keys(pins.expected).every(k => snap.totals[k] === pins.expected[k]))
+                snap.databaseName === pins.databaseName && at >= start-60_000 && at <= Date.now()) // strict reader compares approved totals after validating all rows
             const receipt = {state:'snapshot_written',totals:snap.totals,ghostStateSha256:ghostStateSha256(pins,snap)}
             check(out.stdout === JSON.stringify(receipt)+'\n')
             return file // executor opens and strictly validates the file again, including its scope digest
-        } catch { cleanup(); throw new Error('ghost_mismatch') }
+        } catch { cleanup(); throw new Error('pilot_worker_failed') }
     }}
 }
+export class PilotApprovalInvalid extends Error { constructor() { super('pilot_approval_invalid') } }
 // Pin the tighter wall-clock boundary ONCE onto the parent's monotonic
 // timeline. Re-read wall time locally on use: a forward step may revoke work
 // sooner; a backward step must never extend the original useful deadline.
@@ -49,6 +49,7 @@ export function pilotWindow({day,expiresMs,deadlineMs,nowMs,utcNow = Date.now}) 
         Number.isSafeInteger(wall) && new Date(wall).toISOString().slice(0,10) === day)
     const end = Math.min(midnight, expiresMs)
     const until = Math.min(deadlineMs, at + (end-wall))
+    if (wall >= end) throw new PilotApprovalInvalid()
     check(at < until)
     return {deadlineMs:until, authorized() {
         const current = utcNow()
@@ -98,10 +99,10 @@ export function freshPilotGate({root,approval,control,recheck,observe}) {
     return async () => {
         const stop = reason => ({ok:false,reason,waits:null})
         if (await control.isPaused()) return stop('paused')
-        if (recheck({root,approval}) !== true) return stop('gate_unavailable')
+        if (recheck({root,approval}) !== true) return stop('approval_invalid')
         const measured = await observe()
         if (measured.ok !== true) return measured
         if (await control.isPaused()) return stop('paused')
-        return recheck({root,approval}) === true ? measured : stop('gate_unavailable')
+        return recheck({root,approval}) === true ? measured : stop('approval_invalid')
     }
 }

@@ -39,7 +39,7 @@ globalThis.fixtureFS = {...fs,
     realpathSync(p) { return p === '/proc/self/exe' ? fixture.exe : '/'+relative(fixture.temp,fs.realpathSync(ns(p))) },
     readSync(...args) { const result = fs.readSync(...args); fixture.afterRead?.(fs.readlinkSync('/proc/self/fd/'+args[0])); return result },
 }
-const {loadPilotApproval,recheckPilotApproval,loadResumePolicy} = await import(input), {reportParts} = await import(ops)
+const {loadPilotApproval,recheckPilotApproval,loadResumePolicy,loadSealPolicy} = await import(input), {reportParts} = await import(ops)
 hook.deregister()
 function setup(t) {
     const temp = fs.mkdtempSync(join(tmpdir(),'retention-evidence-test-'))
@@ -114,6 +114,31 @@ test('file owner/type/link count/mode, named inode, ancestor traversal and live 
         const f=setup(t), a=f.load(); mutate(f); assert.equal(f.read(a),false,String(mutate))
         f.owners={}; f.now=start+1000; f.publish(); assert.equal(f.read(a),false)
     }
+})
+
+test('manual inspection precedes 7B; recording binds explicit approved digest, exact manifest, restored scope and release',t => {
+    const f=setup(t), {a}=f, common={version:1,releaseCommit:commit,buildSha256:a.buildSha256,startMs:a.startMs,expiresMs:a.expiresMs,
+        batchId:'campaign',cutoffUtc:'2026-10-17T00:00:00.000Z'}
+    const load=mode=>loadSealPolicy({root,mode,env:f.env,proxy:f.proxy,ghost:f.ghost})
+    fs.unlinkSync(ns(etc+'/approval.json')); fs.unlinkSync(ns(etc+'/restore.json'))
+    const {planSha256,...withoutPlan}=a.scope, inspect={...common,scope:withoutPlan,decision:'inspect-v2-seal'}
+    const publish=(mode,doc)=>f.put(etc+'/seal-'+mode+'.json',wire(doc))
+    f.put(etc+'/manifest.json','manifest'); publish('inspect',inspect)
+    load('inspect').guard(); assert.throws(()=>load('record'))
+    publish('inspect',{...inspect,scope:a.scope}); assert.throws(()=>load('inspect'))
+    const record={...common,decision:'record-restored-v2-seal',scope:a.scope,backupSha256:a.backupSha256,restoreSha256:a.restoreSha256}
+    publish('record',record); assert.throws(()=>load('record')); f.put(etc+'/restore.json',wire(f.r))
+    for (const bad of [undefined,'',planSha256.toUpperCase(),planSha256+'\n',H('changed')]) {
+        publish('record',{...record,scope:{...record.scope,planSha256:bad}}); assert.throws(()=>load('record'))
+    }
+    for (const bad of [{batchId:'other'},{buildSha256:H('other build')},{startMs:f.now+1},{expiresMs:f.now},
+        {backupSha256:H('other cipher')},{restoreSha256:H('other bytes')}]) {
+        publish('record',{...record,...bad}); assert.throws(()=>load('record'))
+    }
+    publish('record',record); const p=load('record'); assert.equal(p.a.scope.planSha256,planSha256); p.guard()
+    f.put(etc+'/manifest.json','changed'); assert.throws(p.guard); assert.throws(()=>load('record'))
+    f.put(etc+'/manifest.json','manifest'); f.r.restoredCounts.N--; f.put(etc+'/restore.json',wire(f.r))
+    publish('record',{...record,restoreSha256:H(wire(f.r))}); assert.throws(()=>load('record'))
 })
 
 test('manual consent is distinct, generation/prefix-specific, revocable and bound to the exact approved bytes', t => {

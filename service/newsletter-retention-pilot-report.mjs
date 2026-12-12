@@ -2,7 +2,8 @@
 const counts = ['parts','rows'], optional = ['partP95Ms','partMaxMs','partWriterMaxMs','closeMs','waits','backlogStart','backlogEnd']
 const bools = ['pauseVerified','prefixReconciled','quarantineWriter']
 const keys = ['mode','status','state','reason',...counts,...optional,'backlogNet','writeDispatched',...bools]
-const reasons = ['ok','queue','ingestion','lock_wait','lock_error','gate_unavailable','delete_slow','paused','row_budget','time_budget','scope','executor','commit_unknown']
+const proofReasons = ['approval_invalid','plan_suspended','ghost_mismatch','sealed_residual_drift']
+const reasons = [...proofReasons,'ok','queue','ingestion','lock_wait','lock_error','gate_unavailable','delete_slow','paused','row_budget','time_budget','scope','executor','commit_unknown']
 function check(ok) { if (!ok) throw new Error('pilot_worker_failed') }
 export function checkPilotReport(r) {
     const count = n => Number.isSafeInteger(n) && n >= 0
@@ -18,7 +19,7 @@ export function checkPilotReport(r) {
         ['backlogStart','backlogEnd','backlogNet'].every(k => r[k] === null) &&
         typeof r.writeDispatched === 'boolean' && bools.every(k => typeof r[k] === 'boolean'))
     const skipped = r.status === 'skipped' && r.state === 'not_started' && !r.writeDispatched &&
-        ['queue','ingestion','lock_wait','lock_error','gate_unavailable','paused','scope','executor'].includes(r.reason) &&
+        [...proofReasons,'queue','ingestion','lock_wait','lock_error','gate_unavailable','paused','scope','executor'].includes(r.reason) &&
         !r.pauseVerified && !r.prefixReconciled
     check(skipped || (r.status === 'completed' && r.state === 'closed' && r.reason === 'ok') ||
         (r.status === 'partial' && r.state === 'partial_verified' && ['row_budget','time_budget'].includes(r.reason)) ||

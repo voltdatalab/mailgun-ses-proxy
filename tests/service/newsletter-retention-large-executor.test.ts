@@ -11,6 +11,7 @@ import { pilotUsefulMs } from '../../service/newsletter-retention-campaign-budge
 import { runLargePilotNight, type PilotGate, type PilotOptions } from '../../service/newsletter-retention-large-pilot.js'
 import { partStateHash, sealAttestedPlan } from '../../service/newsletter-retention-large-plan.js'
 import { JournalCommitUnknown, applyLargeJournalPart, persistLargePlan, readLargeJournal, resumeLargeJournal, suspendLargeJournal } from '../../service/newsletter-retention-large-journal.js'
+import { SealedResidualDrift } from '../../service/newsletter-retention-large-proof.js'
 import { assertLargeResidual, prepareLargeParts } from '../../service/newsletter-retention-large-residual.js'
 import { batchId, created, fixture, hash, mark, Model, type FakeTx, type Options } from './newsletter-retention-large-journal-model.js'
 
@@ -444,7 +445,7 @@ describe('large pilot policy over the single-lane executor', () => {
         f.hooks.beforeWrite = () => { if (++writes === count+1) revoked = true }
         f.options.recheckBeforeWrite = () => !revoked
         const out = await f.pilot()
-        expect(out).toMatchObject({status:count?'halted':'skipped',state:count?'suspended':'not_started',reason:'gate_unavailable',
+        expect(out).toMatchObject({status:count?'halted':'skipped',state:count?'suspended':'not_started',reason:'approval_invalid',
             parts:count,rows:count,pauseVerified:Boolean(count),writeDispatched:Boolean(count)})
         expect(f.w.transactions.flatMap(t=>t.sql).some(q=>q.includes("SET status = 'closed'"))).toBe(false)
         if (!count) expect(f.w.state).toEqual(before)
@@ -462,6 +463,28 @@ describe('large pilot policy over the single-lane executor', () => {
         expect(await f.pilot()).toMatchObject({status:'skipped',state:'not_started',reason:'scope',parts:0,rows:0,pauseVerified:false})
         expect(f.w.transactions).toHaveLength(0); expect(f.ghost.collect).not.toHaveBeenCalled()
     })
+    it.each(['suspended','sealed drift','SQL unavailable','Ghost unavailable','stale Ghost'] as const)('reports %s before the first write without changing a prior prefix', async which => {
+        const f = await pilotFixture()
+        await f.run(1)
+        if (which === 'suspended') await suspendLargeJournal(f.w,f.plan,0)
+        if (which === 'sealed drift') vi.mocked(assertLargeResidual).mockRejectedValueOnce(new SealedResidualDrift())
+        if (which === 'SQL unavailable') vi.mocked(assertLargeResidual).mockRejectedValueOnce(Error('sealed_residual_drift private SQL'))
+        if (which === 'Ghost unavailable') f.ghost.collect.mockRejectedValueOnce(Error('ghost_mismatch private path'))
+        if (which === 'stale Ghost') { f.flags.stale = true; f.flags.drift = true }
+        const state = structuredClone(f.w.state); f.w.transactions.length = 0
+        const reason = which === 'suspended' ? 'plan_suspended' : which === 'sealed drift' ? 'sealed_residual_drift' : 'executor'
+        const out = await f.pilot()
+        expect(out).toMatchObject({status:'skipped',state:'not_started',reason,writeDispatched:false,parts:0,rows:0,pauseVerified:false})
+        expect(JSON.stringify(out)).not.toContain('private'); expect(f.w.state).toEqual(state)
+        expect(f.w.transactions).toHaveLength(0); expect(f.control.pause).not.toHaveBeenCalled()
+    })
+    it('reports the verified close Ghost mismatch after the prefix; never retries or attempts the close UPDATE', async () => {
+        const f = await pilotFixture(), collect = f.ghost.collect.getMockImplementation()!
+        f.ghost.collect.mockImplementationOnce(collect).mockImplementationOnce(async () => { f.flags.drift = true; return collect() })
+        expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',reason:'ghost_mismatch',writeDispatched:true,parts:10,pauseVerified:true})
+        expect(f.ghost.collect).toHaveBeenCalledTimes(2)
+        expect(f.w.transactions.flatMap(t => t.sql).some(q => q.includes("SET status = 'closed'"))).toBe(false)
+    })
     it.each(['campaign','Ghost schema','Ghost UUID','expected totals','original state'] as const)('refuses mismatched %s in fresh Ghost evidence', async which => {
         const f = await pilotFixture()
         const pins = structuredClone(f.ghost.pins)
@@ -471,7 +494,8 @@ describe('large pilot policy over the single-lane executor', () => {
         if (which === 'expected totals') pins.expected.opened++
         if (which === 'original state') f.flags.drift = true
         f.options.ghost = { pins, collect:f.ghost.collect }
-        expect(await f.pilot()).toMatchObject({status:'skipped',state:'not_started',writeDispatched:false,parts:0,rows:0,pauseVerified:false})
+        const reason = which === 'original state' || which === 'expected totals' ? 'ghost_mismatch' : 'executor'
+        expect(await f.pilot()).toMatchObject({status:'skipped',state:'not_started',reason,writeDispatched:false,parts:0,rows:0,pauseVerified:false})
         expect(deleteLargePart).not.toHaveBeenCalled()
     })
     it.each(['queue','ingestion','lock_error','gate_unavailable','paused'] as const)('fresh %s failure after initial Ghost cannot dispatch the first part', async reason => {
@@ -609,7 +633,7 @@ describe('large pilot policy over the single-lane executor', () => {
             f.w.absentResidual = () => { wall = expiresMs; return false } // during writer-side retained-key proof
         }
         expect(await f.pilot()).toMatchObject({status:kind === 'part' ? 'skipped':'halted',state:kind === 'part' ? 'not_started':'suspended',
-            reason:'executor',writeDispatched:kind === 'close',pauseVerified:kind === 'close',parts:kind === 'part' ? 0 : 10})
+            reason:'approval_invalid',writeDispatched:kind === 'close',pauseVerified:kind === 'close',parts:kind === 'part' ? 0 : 10})
         expect(wall).toBe(expiresMs); expect(f.time.ms).toBe(0)
         expect(f.w.transactions.flatMap(t => t.sql).some(q => q.includes("SET status = 'closed'"))).toBe(false)
         if (kind === 'part') expect(f.w.state.present.has('M:b:m0')).toBe(true)

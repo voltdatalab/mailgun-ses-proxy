@@ -135,6 +135,14 @@ function verifyHeader(row: Row, plan: Pick<SealedPlan, 'planSha256' | 'headerJso
         : row.committedAtUtc === null && row.finalEvidenceJson === null, 'invalid state evidence')
     return state
 }
+// The caller may distinguish a verified suspension before journal sanitization.
+export class JournalPlanSuspended extends Error {}
+function requireOpen(state: HeaderState, reason: string) {
+    if (state === 'suspended') {
+        const error = new JournalPlanSuspended(); safeReasons.set(error,reason); throw error
+    }
+    check(state === 'open',reason)
+}
 function receiptOf(row: Row, sha: string, part: Part): PartReceipt | null {
     check(row.planSha256 === sha && row.ordinal === part.ordinal && row.entrySha256 === part.partSha256
         && row.bodyJson === part.bodyJson && row.rowCount === part.rowCount && row.siteId === null && row.batchId === null
@@ -330,7 +338,7 @@ Promise<{ outcome: 'committed' | 'alreadyCommitted'; receipt: PartReceipt }> {
     return writeOnce(db, sha, ordinal, partBudget, async tx => {
         await verifyInstance(tx, plan)
         const header = await lockRow(tx, sha, 0)
-        check(verifyHeader(header, plan) === 'open', 'plan is not open')
+        requireOpen(verifyHeader(header, plan), 'plan is not open')
         check(!expected || expected.stateVersion === header.stateVersion, 'state changed before mutation')
         const committed = await committedPrefix(tx, plan, expected)
         check(!expected || ordinal === committed + 1, 'duplicate part refused')
@@ -415,7 +423,7 @@ async function absenceView(reader: JournalDatabase, plan: SealedPlan, inspect: (
  * The executor's dedicated writer lane sets and verifies 1s row/metadata
  * lock waits before opening any table, independent of the Prisma timeout. */
 export async function closeLargeJournal(writer: JournalDatabase, reader: JournalDatabase, input: SealedPlan, ghost: FinalGhostSource, prior?: ExpectedProgress,
-    admission?: { beforeDispatch(): Promise<void>; beforeDml(): void | Promise<void>; stop: Error }) {
+    admission?: { beforeDispatch(): Promise<void>; beforeDml(): void | Promise<void>; onGhostMismatch?: () => void; stop: Error }) {
     const plan = pin(input), sha = plan.planSha256
     const expected = prior && { stateVersion: prior.stateVersion, receipts: structuredClone(prior.receipts) }
     const { scope } = JSON.parse(plan.headerJson)
@@ -425,15 +433,17 @@ export async function closeLargeJournal(writer: JournalDatabase, reader: Journal
         check(writer !== reader && typeof collect === 'function' && pins.campaignSha256 === scope.campaignSha256, 'independent final sources required')
     } catch (error) { throw sanitized(error, 'final observation failed') }
     const proxy = await absenceView(reader, plan, journal => {
-        check(journal.state === 'open' && journal.receipts.length === plan.parts.length, 'incomplete or inactive plan')
+        requireOpen(journal.state, 'incomplete or inactive plan')
+        check(journal.receipts.length === plan.parts.length, 'incomplete or inactive plan')
         check(!expected || (journal.stateVersion === expected.stateVersion && receiptHash(journal.receipts) === receiptHash(expected.receipts)),
             'progress changed before final proof')
     })
     let evidence: FinalEvidence
     try {
-        const file = await readGhostSnapshotFile(await collect(), pins)
+        const file = await readGhostSnapshotFile(await collect(), pins, undefined, {after:proxy.now,onTotalsMismatch:admission?.onGhostMismatch})
         const state = ghostStateSha256(pins, file.snapshot)
-        check(state === scope.ghostStateSha256 && utcMs(file.readAtUtc) > proxy.now.getTime(), 'stale or divergent final Ghost snapshot')
+        check(utcMs(file.readAtUtc) > proxy.now.getTime(), 'stale or divergent final Ghost snapshot')
+        if (state !== scope.ghostStateSha256) { admission?.onGhostMismatch?.(); throw refusal('stale or divergent final Ghost snapshot') }
         check(proxy.receipts.every(r => utcMs(r.committedAtUtc) <= proxy.now.getTime()), 'invalid final observation')
         evidence = { receiptSha256: receiptHash(proxy.receipts), proxyReadAtUtc: proxy.now.toISOString(), ghostReadAtUtc: file.readAtUtc,
             ghostFileSha256: file.sha256, ghostStateSha256: state }
@@ -443,7 +453,8 @@ export async function closeLargeJournal(writer: JournalDatabase, reader: Journal
     const writerId = await writeOnce(writer, sha, 0, closeBudget, async tx => {
         await verifyInstance(tx, plan)
         const row = await lockRow(tx, sha, 0)
-        check(verifyHeader(row, plan) === 'open' && row.stateVersion === version, 'state changed before close')
+        requireOpen(verifyHeader(row, plan), 'state changed before close')
+        check(row.stateVersion === version, 'state changed before close')
         // Preserve the full seal/receipt recheck after Ghost and current journal
         // locks through COMMIT. Only the close writer scans retained source keys;
         // its nonlocking proof never reuses a reader view from before BEGIN.

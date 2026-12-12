@@ -27,5 +27,7 @@ USER mysql
 # Check native runtime/loader dependencies on Oracle Linux while building; no DB.
 RUN /usr/local/bin/node --version && /usr/local/bin/bun --version \
     && /fixture/node_modules/@prisma/engines/schema-engine-rhel-openssl-3.0.x --version \
-    && /usr/local/bin/bun --no-env-file -e "import { exerciseLargeExecutor } from './tests/integration/large-executor-mysql84.ts'; import { exerciseLargePilot } from './tests/integration/large-pilot-mysql84.ts'; if ([exerciseLargeExecutor,exerciseLargePilot].some(fn => typeof fn !== 'function')) throw Error('fixture import failed')"
+    && /usr/local/bin/node --disable-warning=ExperimentalWarning --disable-warning=MODULE_TYPELESS_PACKAGE_JSON \
+       --experimental-transform-types --import ./scripts/retention-pilot-typescript.mjs tests/integration/mysql84/seal-policy-ci.mjs --offline-policy \
+    && /usr/local/bin/bun --no-env-file -e "import { exerciseLargeExecutor } from './tests/integration/large-executor-mysql84.ts'; import { exerciseLargePilot } from './tests/integration/large-pilot-mysql84.ts'; import { runSealCLI } from './scripts/retention-pilot-seal.ts'; import { runClaimedPilot } from './scripts/retention-large-pilot-worker.ts'; if ([exerciseLargeExecutor,exerciseLargePilot,runSealCLI,runClaimedPilot].some(fn => typeof fn !== 'function')) throw Error('fixture import failed')"
 ENTRYPOINT ["/usr/local/bin/bun"]

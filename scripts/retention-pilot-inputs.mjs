@@ -58,9 +58,9 @@ function document(bytes) {
     check(bytes.equals(Buffer.from(JSON.stringify(o)+'\n'))); return o
 }
 function readDoc(file, opts) { const bytes = secureBytes(file,opts); return { data:document(bytes), sha:hash(bytes) } }
-function binding(a,env,proxy,ghost) {
+function binding(a,env,proxy,ghost,inspect = false) {
     const s = a.scope
-    keys(s,'proxy ghost planSha256 manifestSha256 campaignSha256 counts ghostTotals')
+    keys(s,inspect ? 'proxy ghost manifestSha256 campaignSha256 counts ghostTotals' : 'proxy ghost planSha256 manifestSha256 campaignSha256 counts ghostTotals')
     keys(s.proxy,'siteId databaseName serverUuid'); keys(s.ghost,'databaseName serverUuid')
     for (const [obj,pin,name,k] of [[s.proxy,proxy,'NUCLEO_SITE_ID','siteId'],[s.proxy,proxy,'NUCLEO_PROXY_DATABASE_NAME','databaseName'],
         [s.proxy,proxy,'NUCLEO_PROXY_SERVER_UUID','serverUuid'],[s.ghost,ghost,'NUCLEO_GHOST_DATABASE_NAME','databaseName'],[s.ghost,ghost,'NUCLEO_GHOST_SERVER_UUID','serverUuid']]) {
@@ -70,7 +70,7 @@ function binding(a,env,proxy,ghost) {
     const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
     check(/^[A-Za-z0-9._-]{1,191}$/.test(s.proxy.siteId) && [s.proxy,s.ghost].every(p => /^[A-Za-z0-9_-]{1,64}$/.test(p.databaseName)) &&
         (uuid.test(s.proxy.serverUuid) || /^mariadb:\d{1,10}:[A-Za-z0-9._-]{1,253}$/.test(s.proxy.serverUuid)) && uuid.test(s.ghost.serverUuid))
-    check([s.planSha256,s.manifestSha256,s.campaignSha256].every(digest))
+    check((inspect || digest(s.planSha256)) && digest(s.manifestSha256) && digest(s.campaignSha256))
     keys(s.counts,'B M E N'); keys(s.ghostTotals,'recipients delivered failed opened')
     const {B,M,E,N} = s.counts, g = s.ghostTotals
     check(tables.every(k => count(s.counts[k])) && B > 0 && B <= 256 && M+E+N <= 60_000 && M+E > 0)
@@ -86,6 +86,9 @@ function policy(a,r,env,proxy,ghost,day,now,worker) {
         new Date(a.startMs).toISOString().slice(0,10) === day && new Date(a.expiresMs-1).toISOString().slice(0,10) === day &&
         validHex(a.releaseCommit,40) && [a.buildSha256,a.restoreSha256,a.backupSha256].every(digest) && positive(worker))
     const scopeSha256 = binding(a,env,proxy,ghost)
+    restored(a,r,scopeSha256)
+}
+function restored(a,r,scopeSha256) {
     keys(r,'version state coverage scopeSha256 backupSha256 completedMs restoredMs restoredCounts')
     check(r.version === 1 && r.state === 'encrypted-backup-restored-and-verified' && r.coverage === 'only-approved-campaign-all-four-tables' &&
         r.scopeSha256 === scopeSha256 && r.backupSha256 === a.backupSha256 && positive(r.completedMs) && positive(r.restoredMs) &&
@@ -139,7 +142,37 @@ export function recheckPilotApproval({root,approval}) {
     } catch { handles.delete(approval); return false }
 }
 
-// Only the manual command opens these two fixed files. Re-open the trust chain
+// A preparation authorization is not a NIGHT. Inspect needs no prior plan or
+// backup. Record must carry the independently approved plan IN its scope, and
+// trust precisely the same restored-backup binding later used by the nightly.
+export function loadSealPolicy({root,mode,env,proxy,ghost}) {
+    check(root === ROOT && (mode === 'inspect' || mode === 'record') && positive(process.geteuid()) && validHex(env.INVOCATION_ID,32))
+    const inspect = mode === 'inspect'
+    const current = () => {
+        const {sha,data:a} = readDoc(`${ETC}/seal-${mode}.json`), now = Date.now()
+        const fields = 'version decision releaseCommit buildSha256 startMs expiresMs batchId cutoffUtc scope'
+        keys(a,inspect ? fields : fields+' restoreSha256 backupSha256')
+        check(a.version === 1 && a.decision === (inspect ? 'inspect-v2-seal' : 'record-restored-v2-seal') &&
+            positive(a.startMs) && positive(a.expiresMs) && a.startMs <= now && now < a.expiresMs && a.expiresMs-a.startMs <= 3600000 &&
+            validHex(a.releaseCommit,40) && digest(a.buildSha256) && typeof a.batchId === 'string' && a.batchId.length > 0 &&
+            Buffer.byteLength(a.batchId) <= 768 && !/[\p{Cs}\p{Cc}]/u.test(a.batchId) && hash(a.batchId) === a.scope.campaignSha256 &&
+            typeof a.cutoffUtc === 'string' && new Date(a.cutoffUtc).toISOString() === a.cutoffUtc)
+        const scopeSha256 = binding(a,env,proxy,ghost,inspect)
+        const manifestBytes = secureBytes(`${ETC}/manifest.json`); check(hash(manifestBytes) === a.scope.manifestSha256)
+        release(a)
+        if (!inspect) {
+            const r = readDoc(`${ETC}/restore.json`)
+            check(digest(a.backupSha256) && r.sha === a.restoreSha256); restored(a,r.data,scopeSha256)
+        }
+        return {sha,a:freeze(a),manifestBytes}
+    }
+    const initial = current(), wall = Date.now(), mono = performance.now()
+    return {...initial, guard() {
+        check(current().sha === initial.sha && Date.now() >= wall && performance.now()-mono < initial.a.expiresMs-wall)
+    }}
+}
+
+// Only the manual resume command opens the extra resume consent. Re-open the trust chain
 // before and after the CAS; the consent digest also names its single-use claim.
 export function loadResumePolicy({root,env,proxy,ghost}) {
     const current = () => {

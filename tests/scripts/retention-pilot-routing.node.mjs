@@ -30,11 +30,9 @@ function fixture(t) {
     return {root,env,reports,deps,work:join(root,'RUNNING'),batch:join(root,'RUNNING','BATCH'),pause:join(root,'PAUSE'),
         run:() => runRoutine(['nightly'],env,deps),nextNight:() => {wall+=86400000},now:v => {mono=v},wall:v => {wall=v}}
 }
-test('pilot must be exactly opt-in + nightly + explicit apply, else rejected before files/credentials',async t => {
+test('flagged manual apply and invalid limits remain rejected before files/credentials',async t => {
     const f = fixture(t)
-    for (const [args,opts] of [[['apply','saved.json'],{}],[['discover','saved.json'],{}],[['simulate','saved.json'],{}],
-        ...['01','101'].map(limit => [['nightly'],{RETENTION_LIMIT:limit}]),
-        ...[undefined,'simulate'].map(mode => [['nightly'],{RETENTION_MODE:mode}])]) {
+    for (const [args,opts] of [[['apply','saved.json'],{}], ...['01','101'].map(limit => [['nightly'],{RETENTION_LIMIT:limit}])]) {
         await assert.rejects(runRoutine(args,{...f.env,...opts},f.deps),/invalid_configuration/)
         assert.deepEqual(readdirSync(f.root),['credentials']); assert.deepEqual(f.reports,[])
     }
@@ -209,6 +207,13 @@ test('fixed live protocol: constrained env/fds/clock; no stdout+stderr ambiguity
         good({...partial,parts:1}),good({...partial,private:'forbidden'}),{...good(partial),stdout:JSON.stringify(partial)}]) {
         assert.throws(()=>dispatchPilot(ctx,()=>result))
     }
+    for (const reason of ['approval_invalid','plan_suspended','ghost_mismatch','sealed_residual_drift']) {
+        const refusal={...partial,status:'skipped',state:'not_started',reason,parts:0,rows:0,writeDispatched:false,partWriterMaxMs:null,partP95Ms:null,partMaxMs:null}
+        const receipt=dispatchPilot(ctx,()=>good(refusal))
+        assert.match(reportParts(pilotTopicSummary(receipt))[0],new RegExp(`reason=${reason} parts=0 rows=0 `))
+        for (const extra of [{rows:1},{writeDispatched:true},{reason:'SQL private'},{rawError:'private'}])
+            assert.throws(()=>dispatchPilot(ctx,()=>good({...refusal,...extra})))
+    }
     assert.throws(()=>checkPilotReport({...closed,closeMs:-1}))
     assert.throws(()=>checkPilotReport({...partial,state:'suspended',status:'halted'}))
     const duplicate = {mode:'pilot',status:'halted',reason:'pilot_night_claimed',attempted:0,succeeded:0}
@@ -222,6 +227,31 @@ test('real Node TypeScript worker rejects a bare invocation without touching any
         '--experimental-transform-types','--import',loader,entry],{cwd:'/',env:{PATH:'/usr/bin:/bin'},encoding:'utf8'})
     assert.equal(out.status,1);assert.equal(out.stdout,'');assert.equal(out.stderr,'{"state":"pilot_worker_failed"}\n')
 })
+test('real child exit, inherited claim and canonical invalid-approval receipt reach the routine report',async t=>{
+    const f=fixture(t)
+    // Only the test loader can relocate the hardcoded worker state root. The
+    // real evidence reader refuses that root before opening any protected files.
+    const entry=new URL('../../scripts/retention-large-pilot-worker.ts',import.meta.url).href
+    const preload='data:text/javascript,'+encodeURIComponent(`import {registerHooks} from 'node:module';
+        globalThis.Date=class extends Date { constructor(...args){ super(...(args.length?args:[Date.UTC(2025,0,1,1)])) } static now(){return Date.UTC(2025,0,1,1)} };
+        registerHooks({resolve(s,c,next){if (s==='mariadb'||s==='@prisma/adapter-mariadb') throw Error('offline only');return next(s,c)},
+            load(url,ctx,next){const out=next(url,ctx);if(url!==${JSON.stringify(entry)}) return out;
+                const key="const ROOT = '/var/lib/nucleo-retention'";const source=String(out.source);
+                if(!source.includes(key)) throw Error('fixture root binding failed');
+                return {...out,source:source.replace(key,${JSON.stringify('const ROOT = '+JSON.stringify(f.root))})}}})`)
+    let launches=0
+    f.deps.pilotWorker=ctx=>dispatchPilot({...ctx,env:{...ctx.env,CREDENTIALS_DIRECTORY:'/run/credentials/nucleo-retention-worker@'+'a'.repeat(32)+'-nightly.service'}},(_exe,args,opts)=>{
+        launches++; return spawnSync(process.execPath,['--import',preload,...args],opts)
+    })
+    const result=await f.run()
+    assert.equal(result.status,'skipped'); assert.equal(result.reason,'approval_invalid'); assert.equal(result.attempted,1)
+    assert.deepEqual([result.parts,result.rows,result.writeDispatched,result.pauseVerified],[0,0,false,false]); assert(!existsSync(f.pause))
+    assert.deepEqual(f.reports.at(-1),Object.fromEntries(Object.entries(result).filter(([k])=>k!=='small')))
+    assert.match(reportParts(pilotTopicSummary(result))[0],/reason=approval_invalid parts=0 rows=0 /)
+    const claim=join(f.root,'PILOT-NIGHT-2025-01-01')
+    assert.equal(lstatSync(claim).ino,lstatSync(claim+'.started').ino)
+    assert.equal((await f.run()).reason,'pilot_night_claimed'); assert.equal(launches,1)
+})
 test('foreign cleanup artifact halts before report, latches PAUSE, preserves the receipt and both locks',async t=>{
     const f=fixture(t),foreign=join(f.batch,'foreign'); f.deps.pilotWorker=()=>{writeFileSync(foreign,'do-not-delete',{mode:0o600});return partial}
     const s=await f.run();assert.equal(s.status,'halted');assert.equal(s.succeeded,0);assert.deepEqual(s.pilot,partial);assert.equal(s.reason,'pilot_execution_failed')
@@ -234,11 +264,11 @@ test('live gate binds private approval before and after fresh observation; no SQ
     const gate=freshPilotGate({approval,root,control:{isPaused:async()=>paused},
         observe:async()=>{calls.push('measure');return {ok:true,reason:'ok',waits:0}},
         recheck:({root:r,approval:a})=>{assert.equal(r,root);assert.equal(a,approval);calls.push('approval');return valid}})
-    assert.deepEqual(await gate(),{ok:true,reason:'ok',waits:0});valid=false;assert.equal((await gate()).reason,'gate_unavailable')
+    assert.deepEqual(await gate(),{ok:true,reason:'ok',waits:0});valid=false;assert.equal((await gate()).reason,'approval_invalid')
     paused=true;assert.equal((await gate()).reason,'paused');assert.deepEqual(calls,['approval','measure','approval','approval'])
     let n=0
     const expired=freshPilotGate({approval,root,control:{isPaused:async()=>false},recheck:()=>++n===1,observe:async()=>({ok:true,reason:'ok',waits:0})})
-    assert.deepEqual(await expired(),{ok:false,reason:'gate_unavailable',waits:null})
+    assert.deepEqual(await expired(),{ok:false,reason:'approval_invalid',waits:null})
 })
 test('fresh Ghost files have pinned identity and are removed between collections and on failure; foreign replacements never removed',async t=>{
     const f=fixture(t);mkdirSync(f.work,{mode:0o700});mkdirSync(f.batch,{mode:0o700});let bad=false

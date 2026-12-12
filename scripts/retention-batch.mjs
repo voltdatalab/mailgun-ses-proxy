@@ -107,7 +107,7 @@ function receiptFrom(raw, campaign, mode) {
 // Separate from the legacy executor: never infer a pilot from a manifest row.
 // A claim is an empty permanent 0600 inode. File + parent are synced BEFORE
 // dispatch. No PID/age takeover, no deletion on errors or on clean partials.
-export async function runPilotBatch({root, execute, report, retainRunning = () => {}, now = () => performance.now(), utcNow = Date.now, night, smallSkips = {}, smallPreflightLock = false, checkLifecycle = () => {}}) {
+export async function runPilotBatch({root, execute, report, retainRunning = () => {}, now = () => performance.now(), utcNow = Date.now, night, smallSkips = {}, smallPreflightLock = false, smallApplyInvoked = false, checkLifecycle = () => {}}) {
     const summary = {mode:'pilot', limit:1, status:'halted', state:'unknown', reason:'control_path_failed', attempted:0, succeeded:0,
         parts:0,rows:0,writeDispatched:false,partWriterMaxMs:null,partP95Ms:null,partMaxMs:null,closeMs:null,waits:null,backlogStart:null,backlogEnd:null,backlogNet:null,
         pauseVerified:false,prefixReconciled:false,quarantineWriter:false}
@@ -184,7 +184,9 @@ export async function runPilotBatch({root, execute, report, retainRunning = () =
             else if (owns && !retain) try { pause(); summary.pauseVerified = paused(pc.target) } catch { /* retain BATCH */ }
         }
         try { await report(structuredClone(summary)) } catch {
-            if (owns) try { pause() } catch { /* retain BATCH */ }
+            // A lost topic acknowledgement is not evidence of a write. Fence
+            // a small apply or a possible pilot write (true or unknown).
+            if (owns && (smallApplyInvoked || summary.writeDispatched !== false)) try { pause() } catch { /* retain BATCH */ }
             throw new Error('report_failed')
         }
         return summary

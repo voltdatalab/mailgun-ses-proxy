@@ -1,3 +1,4 @@
+import { sealedMatch } from './newsletter-retention-large-proof.js'
 import { createHash } from 'node:crypto'
 import { Prisma } from '../lib/generated/index.js'
 import { ATTESTED_HEADER, partStateHash, type LargePlanScope, type SealedPlan } from './newsletter-retention-large-plan.js'
@@ -49,8 +50,14 @@ const projection = (t: Kind, cutoff: string) => sql`HEX(t.id) AS idHex, HEX(t.${
 function expectBytes(t: Kind, parent: string, row: string[], scope: LargePlanScope) {
     return t === 'B' ? [hex(scope.siteId), hex(scope.batchId)] : t === 'N' ? [hex(row[1]), hex(row[2])] : [hex(parent), hex(row[1])]
 }
+function projected(t: Kind, r: Wire) {
+    check(r && typeof r.idHex === 'string' && typeof r.ownerHex === 'string' && typeof r.linkHex === 'string' &&
+        (r.oldEnough === 0 || r.oldEnough === 1 || r.oldEnough === BigInt(0) || r.oldEnough === BigInt(1)))
+    if (t === 'M' || t === 'E') check(typeof r.digest === 'string' && r.digest.length === 64)
+    if (t === 'N') check(typeof r.typeHex === 'string' && typeof r.eventTime === 'string')
+}
 function verifyRow(r: Wire, expected: string[] | undefined) {
-    check(expected && r.ownerHex === expected[0] && r.linkHex === expected[1] && (r.oldEnough === 1 || r.oldEnough === BigInt(1)))
+    sealedMatch(expected && r.ownerHex === expected[0] && r.linkHex === expected[1] && (r.oldEnough === 1 || r.oldEnough === BigInt(1)))
 }
 
 function stateOf(t: Kind, r: Wire, owners: Map<string,string>) {
@@ -114,7 +121,8 @@ async function absentCommitted(tx: Tx, t: Kind, rows: string[][]) {
         const values = Prisma.join(rows.slice(i, i + 1024).map(r => sql`ROW(${Prisma.join(slots.map(j => sql`CONVERT(${hex(r[j])} USING ascii)`))})`))
         const matches = probes.map(p => sql`EXISTS (SELECT 1 FROM retained AS k STRAIGHT_JOIN ${table(p.t, 'x', p.index)}
             ON x.${ident(p.col)} = ${fromHex(sql`k.${ident('k' + p.slot)}`)})`)
-        check(!(await tx.$queryRaw<unknown[]>(sql`WITH retained (${columns}) AS (VALUES ${values}) SELECT 1 AS drift WHERE ${Prisma.join(matches, ' OR ')}`)).length)
+        const found = await tx.$queryRaw<unknown[]>(sql`WITH retained (${columns}) AS (VALUES ${values}) SELECT 1 AS drift WHERE ${Prisma.join(matches, ' OR ')}`)
+        check(Array.isArray(found)); sealedMatch(!found.length)
     }
 }
 
@@ -142,20 +150,22 @@ export async function assertLargeResidual(tx: Tx, plan: SealedPlan, committedPar
     function accept(t: Kind, r: Wire) {
         // Live collision probes used the actual row's keys. They are evidence about the
         // original recovery keys only after this byte-exact comparison succeeds.
-        const slot = pending[t].get(r.idHex); check(slot); verifyRow(r, slot.links)
-        check((r.collision === 0 || r.collision === BigInt(0)) && pending[t].delete(r.idHex))
+        projected(t,r)
+        check(r.collision === 0 || r.collision === 1 || r.collision === BigInt(0) || r.collision === BigInt(1))
+        const slot = pending[t].get(r.idHex); sealedMatch(slot); verifyRow(r, slot.links)
+        sealedMatch((r.collision === 0 || r.collision === BigInt(0)) && pending[t].delete(r.idHex))
         if (t === 'M') owners.set(r.linkHex, r.digest)
         const proof = slot.proof
         if (t !== 'B') proof.states[slot.i] = stateOf(t, r, owners)
         // DB pages and PK-ordered parts need not align. Once all slots of this
         // part were matched exactly once, verify it and release its transient state.
-        if (--proof.remaining === 0) check(partStateHash(t, proof.parentId, proof.ordinal, proof.states) === proof.expected)
+        if (--proof.remaining === 0) sealedMatch(partStateHash(t, proof.parentId, proof.ordinal, proof.states) === proof.expected)
     }
     const site = await sourceIndex(tx), batch = table('B', 't', site)
     check(!(await tx.$queryRaw<unknown[]>(sql`SELECT 1 FROM ${batch} WHERE t.siteId = ${bind(scope.siteId)} LIMIT 1 OFFSET 100000`)).length)
     for (const r of await tx.$queryRaw<Wire[]>(sql`SELECT ${projection('B', cutoff)}, 0 AS collision FROM ${batch}
         WHERE t.siteId = ${bind(scope.siteId)} AND t.batchId = ${bind(scope.batchId)} LIMIT ${pending.B.size + 1}`)) accept('B', r)
-    check(!pending.B.size)
+    sealedMatch(!pending.B.size)
     for (const { parentId } of parents) {
         // Scan every retained parent, even when B is gone. InnoDB appends the PK to each FK
         // index: one equality range, no global PK walk or OFFSET pagination.
@@ -168,10 +178,10 @@ export async function assertLargeResidual(tx: Tx, plan: SealedPlan, committedPar
                 const after: Prisma.Sql = cursor === undefined ? Prisma.empty : sql`AND t.id > ${fromHex(sql`${cursor}`)}`
                 const page: Wire[] = await tx.$queryRaw(sql`SELECT ${projection(t, cutoff)}, (${collisionSql(t)}) AS collision
                     FROM ${table(t, 't', ix[t].newsletterBatchId)} WHERE t.newsletterBatchId = ${bind(parentId)} ${after} ORDER BY t.id LIMIT ${limit}`)
-                check(page.length <= remaining)
+                sealedMatch(page.length <= remaining)
                 for (const r of page) { accept(t, r); if (t === 'M') messages.push(r) }
                 remaining -= page.length
-                if (page.length < limit) { check(!remaining); break }
+                if (page.length < limit) { sealedMatch(!remaining); break }
                 cursor = page[page.length - 1].idHex
             }
         }
@@ -194,15 +204,15 @@ export async function assertLargeResidual(tx: Tx, plan: SealedPlan, committedPar
                         WHERE m.newsletterBatchId = ${bind(parentId)} ${low} ${high}`
                 const limit = hot ? Math.min(sliceSize, expected + 1) : expected + 1
                 const page: Wire[] = await tx.$queryRaw(sql`SELECT ${projection('N', cutoff)}, (${collisionSql('N')}) AS collision ${access} LIMIT ${limit}`)
-                check(page.length <= expected)
+                sealedMatch(page.length <= expected)
                 for (const r of page) accept('N', r)
                 expected -= page.length
-                if (page.length < limit) { check(!expected); break }
+                if (page.length < limit) { sealedMatch(!expected); break }
                 cursor = page[page.length - 1].idHex
             }
         }
     }
-    for (const t of ['B','M','E','N'] as const) check(!pending[t].size)
+    for (const t of ['B','M','E','N'] as const) sealedMatch(!pending[t].size)
     for (const t of ['B','M','E','N'] as const) await absentCommitted(tx, t, removed[t])
 }
 
@@ -211,8 +221,8 @@ async function lockRows(tx: Tx, t: Kind, scope: LargePlanScope, parent: string, 
     const column = byMessage ? 'messageId' : 'id', index = byMessage ? ix.M.messageId : 'PRIMARY'
     const result = await tx.$queryRaw<Wire[]>(sql`SELECT ${projection(t, cutoffSql(scope))} FROM ${table(t,'t',index)}
         WHERE t.${ident(column)} IN (${keys(rows.map(r => r[byMessage ? 1 : 0]))}) ${shared ? Prisma.raw('FOR SHARE') : Prisma.raw('FOR UPDATE')}`)
-    check(result.length === rows.length)
-    for (const r of result) { verifyRow(r, items.get(r.idHex)); check(items.delete(r.idHex)) }
+    check(Array.isArray(result)); sealedMatch(result.length === rows.length)
+    for (const r of result) { projected(t,r); verifyRow(r, items.get(r.idHex)); check(items.delete(r.idHex)) }
     check(!items.size)
     return result
 }
@@ -222,7 +232,7 @@ async function lockAbsent(tx: Tx, p: Probe, values: string[]) {
     // predicates ranges over a tenant. FOR SHARE needs only SELECT on orphan/SystemMails.
     const found = await tx.$queryRaw<unknown[]>(sql`SELECT 1 AS drift FROM ${table(p.t, 'x', p.index)}
         WHERE x.${ident(p.col)} IN (${keys([...new Set(values)])}) LIMIT 1 FOR SHARE`)
-    check(!found.length)
+    check(Array.isArray(found)); sealedMatch(!found.length)
 }
 
 type Fingerprint = { count: number; hash: string | null }
@@ -242,11 +252,19 @@ async function parentMembership(tx: Tx, parent: string, expected: Membership) {
         const access = t === 'N' ? sql`FROM ${table('M','m',ix.M.newsletterBatchId)} STRAIGHT_JOIN ${table('N','t',ix.N.messageId)}
             ON t.messageId = m.messageId ${coll} WHERE m.newsletterBatchId = ${bind(parent)}` :
             sql`FROM ${table(t,'t',ix[t].newsletterBatchId)} WHERE t.newsletterBatchId = ${bind(parent)}`
-        const result = await tx.$queryRaw<{ n: number | bigint; keysSha: string | null }[]>(sql`
-            SELECT /*+ SET_VAR(group_concat_max_len=2000000) */ COUNT(*) AS n,
+        const result = await tx.$queryRaw<{ n: number | bigint; cap: number | bigint; keysSha: string | null }[]>(sql`
+            SELECT /*+ SET_VAR(group_concat_max_len=2000000) */ COUNT(*) AS n, @@session.group_concat_max_len AS cap,
                 SHA2(GROUP_CONCAT(UNHEX(SHA2(CONCAT(HEX(k.id), ':', HEX(k.ownerKey)), 256)) ORDER BY BINARY k.id DESC SEPARATOR ''), 256) AS keysSha
             FROM (SELECT t.id, t.${ident(links[t][0])} AS ownerKey ${access} LIMIT ${want.count + 1}) AS k`)
-        check(result.length === 1 && (result[0].n === want.count || result[0].n === BigInt(want.count)) && result[0].keysSha === want.hash)
+        check(result.length === 1)
+        const {n,keysSha,cap} = result[0]
+        check(typeof n === 'bigint' || Number.isSafeInteger(n))
+        sealedMatch(n === want.count || n === BigInt(want.count))
+        if (keysSha !== want.hash) {
+            // A missing/truncated aggregate is not an observed membership change.
+            check(want.count > 0 && typeof keysSha === 'string' && /^[a-f0-9]{64}$/.test(keysSha) && Number(cap) >= want.count * 32)
+            sealedMatch(false)
+        }
     }
 }
 
@@ -308,7 +326,7 @@ async function deleteLocked(tx: Tx, scope: LargePlanScope, { table: t, parentId,
     }
     const locked = t === 'B' ? [] : await lockRows(tx, t, scope, parentId, rows)
     const states = new Map(locked.map(r => [r.idHex, stateOf(t, r, recipients)]))
-    check(partStateHash(t, parentId, ordinal, t === 'B' ? [] : rows.map(([id]) => states.get(hex(id))!)) === stateSha256)
+    sealedMatch(partStateHash(t, parentId, ordinal, t === 'B' ? [] : rows.map(([id]) => states.get(hex(id))!)) === stateSha256)
     for (const c of collisions(t)) await lockAbsent(tx, c, rows.map(r => r[c.slot]))
     // Never rely on affectedRows to report a cascade. Hold the parent lock first, then check
     // child FK ranges with a CURRENT read even if the deployed FK action is RESTRICT.

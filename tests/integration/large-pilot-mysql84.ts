@@ -6,10 +6,11 @@ import type { Pool } from 'mariadb'
 import { smallFixture } from './large-pilot-small-lane.js'
 import { runRoutine } from '../../scripts/retention-routine.mjs'
 import { discover } from '../../scripts/retention-discovery.mjs'
-import { freshPilotGate, ghostSource } from '../../scripts/retention-pilot-live.mjs'
+import { freshPilotGate, ghostSource, pilotWindow } from '../../scripts/retention-pilot-live.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { createPilotObserver, reportParts } from '../../scripts/retention-ops.mjs'
 import { pilotTopicSummary } from '../../scripts/retention-pilot-dispatch.mjs'
+import { suspendLargeJournal } from '../../service/newsletter-retention-large-journal.js'
 import { runLargePilotNight, type PilotReport } from '../../service/newsletter-retention-large-pilot.js'
 import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -114,7 +115,7 @@ function fixtureGhost(root:string, s:Seed, pins:Seed['ghost']['pins']) {
 type Input = Parameters<typeof runLargePilotNight>[0]
 type Context = { root:string; env:NodeJS.ProcessEnv; config:{ proxy:Input['proxyPins']; ghost:{ databaseName:string; serverUuid:string } };
     control:Input['control']; nowMs:() => number; deadlineMs:number; day:string; batchFd:number; claimFd:number }
-type Scenario = 'before' | 'slow' | 'queue' | 'missing' | 'arrival' | 'budget' | 'clock' | 'small-red'
+type Scenario = 'before' | 'slow' | 'queue' | 'missing' | 'arrival' | 'budget' | 'clock' | 'small-red' | 'initial-ghost' | 'initial-residual' | 'initial-suspended' | 'expired'
 
 async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openPool: () => Pool) {
     const root = await mkdtemp(join(f.dir,'routine-')), creds = join(root,'creds'), reports: unknown[] = []
@@ -127,12 +128,13 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
     // proxyOptions still validates the legacy credential file; only the confined
     // restricted socket factory can provide an actual connection in this suite.
     await writeFile(join(creds,'proxy-password'),'not-an-account\n',{mode:0o400,flag:'wx'})
-    const handoff = { planSha256:s.plan.planSha256, manifestSha256:s.scope.manifestSha256, campaignSha256:s.scope.campaignSha256,
+    const initialWall = Date.UTC(2025,0,1,1)
+    const handoff = { expiresMs:initialWall+600_000, planSha256:s.plan.planSha256, manifestSha256:s.scope.manifestSha256, campaignSha256:s.scope.campaignSha256,
         proxy:{ siteId:s.scope.siteId,databaseName:f.database,serverUuid:f.uuid }, counts:s.expected,
         ghost:{ databaseName:s.ghost.pins.databaseName, serverUuid:s.ghost.pins.serverUuid }, ghostTotals:s.ghost.pins.expected }
     const handoffFile = join(root,'fixture-approval.json'), bytes = JSON.stringify(handoff)+'\n'
     await writeFile(handoffFile,bytes,{mode:0o600,flag:'wx'})
-    let wall = Date.UTC(2025,0,1,1), started = performance.now(), clockOffset = 0, calls = 0, arrivals = 0, blocked = 0
+    let wall = initialWall, started = performance.now(), clockOffset = 0, calls = 0, arrivals = 0, blocked = 0
     const trace:Trace = { active:0,peak:0,deleteAttempts:0,deletes:[],admissions:[],closed:0 }
     const arrivalId = s.batchId+'-late-arrival', outsideId = 'untargeted-'+s.batchId
     const initialSmall = 'small-'+s.batchId
@@ -152,7 +154,7 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
     const deps = { root, utcNow:() => wall, now:() => clockOffset + performance.now()-started,
         discover, openPool: async () => { discovery++; return openPool() },
         ...smallFixture(f,root,s.scope.siteId,env,[initialSmall,outsideId]),
-        report:async (summary: {mode:string;reason:string|null}) => {
+        report:async (summary: {mode:string;reason:string|null;status:string}) => {
             assert(existsSync(join(root,'RUNNING')))
             const wire = JSON.stringify(summary)+'\n', file = join(root,`report-${reports.length}.json`)
             await writeFile(file,wire,{mode:0o600,flag:'wx'})
@@ -162,6 +164,10 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
                 const [text] = reportParts(pilotTopicSummary(summary))
                 assert(text.startsWith('Núcleo retention\nmode=pilot '))
                 assert(!text.includes(s.batchId) && !text.includes(s.scope.campaignSha256) && !text.includes('@example.invalid'))
+                if (['approval_invalid','ghost_mismatch','plan_suspended','sealed_residual_drift'].includes(summary.reason ?? '')) {
+                    assert(text.includes(`reason=${summary.reason} `))
+                    if (summary.status === 'skipped') assert(text.includes('parts=0 rows=0 ') && text.includes('writeDispatched=false'))
+                }
                 if (summary.reason === 'pilot_night_claimed') assert.equal(text,
                     'Núcleo retention\nmode=pilot status=halted reason=pilot_night_claimed attempted=0 succeeded=0')
             }
@@ -234,10 +240,17 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
                     if (!observation.ok) blocked++
                     return observation
                 }})
+                // The approval was valid at handoff; the independent wall clock is at its
+                // exclusive end before the executor opens its first view. Use the same
+                // authorization predicate as the live worker, not a prebuilt skip receipt.
+                let approvalWall = wall
+                const window = scenario === 'expired' ? pilotWindow({day:ctx.day,expiresMs:input.expiresMs,
+                    nowMs:ctx.nowMs,deadlineMs:ctx.deadlineMs,utcNow:() => approvalWall}) : undefined
+                if (window) { assert(window.authorized()); approvalWall = input.expiresMs; assert(!window.authorized()) }
                 ownWriter = false // the executor consumes this lane; never retry its disconnect
                 return await runLargePilotNight({writer:tracedWriter(w,trace,scenario),reader:r,proxyPins:ctx.config.proxy,
                     planSha256:input.planSha256,manifestSha256:input.manifestSha256,campaignSha256:input.campaignSha256,
-                    expectedCounts:input.counts,ghost,control:ctx.control,gate,recheckBeforeWrite,nowMs:ctx.nowMs,deadlineMs:ctx.deadlineMs})
+                    expectedCounts:input.counts,ghost,control:ctx.control,gate,recheckBeforeWrite,nowMs:ctx.nowMs,deadlineMs:ctx.deadlineMs,...window})
             } finally { try { await observer.close(); ghost.cleanup() } finally { await Promise.all([ownWriter && w.$disconnect(),r.$disconnect(),gatePool.end()]) } }
         },
     }
@@ -298,7 +311,7 @@ export async function exerciseLargePilot(f: ExecutorFixture, openPool: () => Poo
             const p = await c.run(), n = scenario === 'queue' || scenario === 'arrival' ? 1 : 0
             assert.equal(p.mode,'pilot'); assert.equal(p.status,n ? 'halted':'skipped'); assert.equal(p.succeeded,0); assert.equal(p.writeDispatched,n !== 0)
             assert.equal(p.state,n ? 'suspended':'not_started'); assert.equal(p.pauseVerified,n !== 0)
-            assert.equal(p.reason,({before:'queue',queue:'queue',missing:'gate_unavailable',arrival:'executor'})[scenario])
+            assert.equal(p.reason,({before:'queue',queue:'queue',missing:'gate_unavailable',arrival:'sealed_residual_drift'})[scenario])
             assert.equal(p.parts,n); assert.equal(p.rows,n ? s.plan.parts[0].rowCount : 0)
             if (scenario === 'before') assert.deepEqual(c.trace.admissions,[0,0]) // red AFTER the initial green and fresh Ghost
             assert.equal(p.closeMs,null); assert.equal(c.trace.closed,0); assert.equal(c.calls(),1)
@@ -317,6 +330,33 @@ export async function exerciseLargePilot(f: ExecutorFixture, openPool: () => Poo
             }
             assert.equal(c.calls(),1)
             assert.deepEqual(await s.read(),before)
+        })
+    }
+    for (const [scenario,reason] of [['initial-residual','sealed_residual_drift'],['initial-ghost','ghost_mismatch'],
+        ['initial-suspended','plan_suspended'],['expired','approval_invalid']] as const) {
+        await run(`${scenario}-no-write`,async () => {
+            const s = await seedPilot(f,scenario,[3,3,3,3,3]), c = await controller(f,s,scenario,openPool)
+            const prefix = scenario === 'initial-suspended' ? 1 : 0
+            if (prefix) {
+                assert.equal((await s.run(1,f.restricted.client())).committedParts,1)
+                const prior = await s.read(); await suspendLargeJournal(f.db,s.plan,prior.stateVersion)
+            }
+            const extra = scenario === 'initial-residual' ? c.arrivalId : undefined
+            if (extra) await f.db.newsletterNotifications.create({data:{...s.N[0],id:extra,notificationId:extra,rawEvent:'{}'}})
+            if (scenario === 'initial-ghost') {
+                // Same totals, changed recipient identity in the independently pinned Ghost schema.
+                const original = sha(s.M[0].id+'@example.invalid'), other = sha('changed-'+s.batchId)
+                assert.equal(await f.ghostTarget.db.$executeRaw`UPDATE FixtureGhostRecipients SET digest=${other}
+                    WHERE batchId=${s.batchId} AND digest=${original}`,1)
+            }
+            const prior = await readPrefix(f,s,prefix,extra), res = await c.run()
+            assert.equal(prior.state,prefix ? 'suspended' : 'open')
+            assert.deepEqual([res.mode,res.status,res.state,res.reason,res.attempted,res.succeeded],['pilot','skipped','not_started',reason,1,0])
+            assert.deepEqual([res.writeDispatched,res.parts,res.rows,res.closeMs,res.pauseVerified],[false,0,0,null,false])
+            assert.equal(c.trace.peak,0,'no executor writer transaction, including journal-only updates')
+            assert.equal(c.trace.deleteAttempts,0); assert.equal(c.trace.closed,0); assert(!existsSync(join(c.root,'PAUSE')))
+            assert.equal((await c.run()).reason,'pilot_night_claimed'); assert.equal(c.calls(),1)
+            assert.deepEqual(await readPrefix(f,s,prefix,extra),prior)
         })
     }
     await run('red-before-dispatch-preserves-prior-prefix',async () => {
@@ -388,5 +428,5 @@ export async function exerciseLargePilot(f: ExecutorFixture, openPool: () => Poo
         assert.equal(c.trace.deleteAttempts,s.plan.parts.length)
         assert.equal(await f.observer.newsletterBatch.count({where:{id:c.outsideId}}),0)
     })
-    assert.equal(completed.size,12); console.log(`PILOT_SUITE_PASS ${f.collation} ${completed.size}/12`)
+    assert.equal(completed.size,16); console.log(`PILOT_SUITE_PASS ${f.collation} ${completed.size}/16`)
 }

@@ -1,3 +1,4 @@
+import { sealedMatch } from './newsletter-retention-large-proof.js'
 import { Prisma } from '../lib/generated/index.js'
 import type { JournalTx } from './newsletter-retention-large-journal.js'
 import type { SealedPlan } from './newsletter-retention-large-plan.js'
@@ -37,7 +38,8 @@ export async function proveLargeCampaignAbsent(tx: AbsenceTx, plan: SealedPlan) 
     const bind = (key: string) => Prisma.sql`CONVERT(UNHEX(${Buffer.from(key, 'utf8').toString('hex')}) USING utf8mb4) COLLATE ${ident(coll)}`
     async function absent(table: keyof typeof required, predicate: Prisma.Sql) {
         const rows = await tx.$queryRaw<unknown[]>`SELECT id FROM ${ident(table)} WHERE ${predicate} LIMIT 1`
-        if (!Array.isArray(rows) || rows.length !== 0) throw new Error('campaign residual')
+        if (!Array.isArray(rows)) throw new Error('invalid absence observation')
+        sealedMatch(rows.length === 0)
     }
     await absent('NewsletterBatch', Prisma.sql`siteId = ${bind(siteId)} AND batchId = ${bind(batchId)}`)
     const keys: Record<'N' | 'E' | 'M' | 'B', string[]> = { N: [], E: [], M: [], B: [] }

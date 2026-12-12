@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { decodePinnedTotals } from '../../scripts/newsletter-retention-ghost-snapshot.mjs'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
 import { reportParts } from '../../scripts/retention-ops.mjs'
-import { proxyOptions, runRoutine } from '../../scripts/retention-routine.mjs'
+import { proxyOptions, runRoutine, runRoutineCli } from '../../scripts/retention-routine.mjs'
 
 const cli = fileURLToPath(new URL('../../scripts/retention-routine.mjs',import.meta.url))
 const campaign = 'a'.repeat(64), ghost = {recipients:1,delivered:1,failed:0,opened:0}, counts = {batches:1,messages:1,errors:0,notifications:2}
@@ -25,7 +25,7 @@ const fixture = (t, campaignCounts = counts, campaigns = [campaign]) => {
         NODE_OPTIONS:'--import /untrusted',PATH:'/untrusted',BUN:'/untrusted',AWS_SECRET_ACCESS_KEY:'not-for-children'}
     const calls = [], snapshots = [], reports = [], sql = [], reads = [], pool = {end:async () => {}}
     const deps = {
-        root, openPool:async options => { sql.push(options); return pool },
+        root, utcNow:() => Date.UTC(2025,0,1,1), openPool:async options => { sql.push(options); return pool },
         report:async s => { reports.push(s) }, observe:async () => ({ok:true,reasons:[]}),
         ghostTotals:(digest,pins) => { reads.push({digest,pins}); return ghost },
         discover:async input => {
@@ -81,6 +81,26 @@ test('absent and exact zero produce identical discovery, simulation/apply and ni
     } finally {hook.deregister()}
 })
 
+test('flag=1 runs discovery and simulations at the small limit, warns in JSON and topic and opens no pilot inputs',async t=>{
+    const f=fixture(t); Object.assign(f.env,{RETENTION_LARGE_PILOT:'1',RETENTION_LIMIT:'2'})
+    const forbidden=()=>assert.fail('non-apply accessed pilot inputs')
+    for (const key of ['pilotWorker','utcNow']) Object.defineProperty(f.deps,key,{get:forbidden})
+    const {registerHooks}=await import('node:module')
+    const hook=registerHooks({resolve(s,ctx,next){if (/retention-(?:large-)?pilot/.test(s)) forbidden(); return next(s,ctx)}})
+    try {
+        const results=[await f.run('discover','saved.json'),await f.run('simulate','saved.json'),await f.run('nightly')]
+        f.env.RETENTION_MODE='simulate'; results.push(await f.run('nightly'))
+        assert.deepEqual(f.reports,results); assert.deepEqual(results.map(s=>s.status),Array(4).fill('completed'))
+        assert.equal(results[0].eligible,1)
+        for(const s of results) {
+            assert.deepEqual(s.warnings,{large_pilot_requires_apply:1}); assert.match(reportParts(s).join('\n'),/^warnings: large_pilot_requires_apply=1$/m)
+        }
+        for(const s of results.slice(1)) assert.deepEqual([s.mode,s.limit,s.succeeded,s.receipts[0].state],['simulate',2,1,'preflight_ok'])
+        assert.equal(f.calls.filter(c=>c.exe!==process.execPath).length,3); assert(!f.calls.some(c=>c.args.includes('--apply')))
+        assert.deepEqual(readdirSync(f.root).sort(),['creds','manifests'])
+        f.env.RETENTION_MODE='typo'; await assert.rejects(f.run('nightly'),/invalid_arguments/)
+    } finally {hook.deregister()}
+})
 test('invalid pilot flag including empty is OFF, with one allowlisted warning in JSON and topic', async t => {
     for (const flag of ['', 'false', '01', 'private-value\n']) {
         const f=fixture(t); Object.assign(f.env,{RETENTION_LARGE_PILOT:flag,RETENTION_MODE:'apply'})
@@ -145,6 +165,55 @@ test('failed pilot delivery still latches and retains the verified small receipt
     })
     assert(existsSync(f.pause));assert.equal(f.reports.length,2)
 })
+test('discovery and report both fail: preserve the original reason without a PAUSE or pilot claim',async t=>{
+    const f=fixture(t); Object.assign(f.env,{RETENTION_LARGE_PILOT:'1',RETENTION_MODE:'apply'})
+    f.deps.discover=()=>{throw Error('retention_discovery_failed')}
+    f.deps.report=s=>{f.reports.push(s);throw Error('offline delivery failure')}
+    await assert.rejects(f.run('nightly'),e=>{
+        assert.equal(e.message,'report_failed');assert.deepEqual(e.summary,{status:'halted',reason:'retention_discovery_failed',mode:'apply'});return true
+    })
+    assert.equal(f.reports.length,1);assert.deepEqual(readdirSync(f.root).sort(),['creds','manifests'])
+})
+for(const kind of ['small_report','shared_gate','apply_refusal','worker_skip','worker_unknown']) {
+    test(`failed topic delivery: ${kind} retains the stop evidence and exits nonzero`,async t=>{
+        const {dispatchPilot,pilotTopicSummary}=await import('../../scripts/retention-pilot-dispatch.mjs')
+        const noWrite={...pilotReceipt,status:'skipped',state:'not_started',reason:'queue',parts:0,rows:0,writeDispatched:false,
+            partWriterMaxMs:null,partP95Ms:null,partMaxMs:null}
+        const shared=['small_report','shared_gate','apply_refusal'].includes(kind), invoked=kind==='apply_refusal', unknown=kind==='worker_unknown'
+        const f=fixture(t,counts,shared?[campaign]:[]); Object.assign(f.env,{RETENTION_LARGE_PILOT:'1',RETENTION_MODE:'apply'})
+        let workers=0, applies=0
+        if(shared && !invoked) f.deps.observe=()=>({ok:false,reasons:['recent_batches']})
+        const spawn=f.deps.spawn
+        f.deps.spawn=(exe,args,opts)=>{
+            if(args.includes('--apply')) {
+                applies++
+                if(invoked) return {status:1,stdout:'',stderr:json({state:'preflight_failed: scope, count, age or correlation',
+                    diagnostic:{phase:'preflight',parent:0,elapsedMs:1,code:'1205'}})}
+            }
+            return spawn(exe,args,opts)
+        }
+        f.deps.pilotWorker=ctx=>dispatchPilot(ctx,()=>{workers++;return unknown?{status:null,signal:'SIGKILL'}:ok(noWrite)})
+        const topic=[]
+        f.deps.report=s=>{
+            f.reports.push(s); topic.push(reportParts(s.mode==='pilot'?pilotTopicSummary(s):s).join('\n'))
+            if(kind==='small_report'||s.mode==='pilot')throw Error('offline delivery failure')
+        }
+        const stderr=t.mock.method(console,'error',()=>{})
+        assert.equal(await runRoutineCli(['nightly'],f.env,f.deps),1); assert.equal(stderr.mock.callCount(),1)
+        const {status,reason,summary}=JSON.parse(stderr.mock.calls[0].arguments[0]); assert.equal(status,'halted'); assert.equal(reason,'report_failed')
+        const small=kind==='small_report'?summary:summary.small
+        assert.deepEqual(small,f.reports[0]); assert.equal(small.attempted,shared?1:0); assert.equal(small.succeeded,0)
+        assert.deepEqual(small.skips,shared?{[invoked?'scope_count_age_or_correlation':'recent_batches']:1}:{})
+        if(kind!=='small_report') {
+            assert.deepEqual(summary,{...f.reports[1],small});assert.equal(summary.reason,shared?'small_gate_blocked':unknown?'pilot_execution_failed':'queue')
+            assert.equal(summary.writeDispatched,unknown?null:false);assert.equal(summary.rows,unknown?null:0)
+            assert.deepEqual(summary.pilot,kind==='worker_skip'?noWrite:undefined)
+            assert.match(topic[1],shared?/reason=small_gate_blocked/:unknown?/reason=receipt_unknown parts=unknown rows=unknown/:/reason=queue/)
+        }
+        assert.equal(f.reports.length,kind==='small_report'?1:2);assert.equal(applies,invoked?1:0);assert.equal(workers,shared?0:1)
+        assert.equal(existsSync(f.pause),invoked||unknown);assert(!existsSync(f.work));assert.equal(existsSync(path.join(f.root,'PILOT-NIGHT-2025-01-01')),!shared)
+    })
+}
 test('uncertain small child, failed small report, PAUSE or foreign leftover at handoff never opens pilot',async t=>{
     for (const stop of ['uncertain','report','pause','foreign','batch']) {
         const f=fixture(t);Object.assign(f.env,{RETENTION_LARGE_PILOT:'1',RETENTION_MODE:'apply'})
@@ -330,9 +399,9 @@ test('independent post-check rejects identity, total and recipient-state drift; 
         assert.equal(s.receipts[0].state,'committed_proxy_verified_ghost_pending'); assert.equal(s.receipts[0].ghostVerified,false); assert.ok(existsSync(f.pause))
     }
 })
-test('failed report latches even after simulation; no resend; foreign file never unlinked',async t => {
+test('failed simulation report keeps the receipt without latching or resending; foreign file never unlinked',async t => {
     const f = fixture(t); let n = 0; f.deps.report = () => { ++n; throw new Error('sensitive network details') }
-    await assert.rejects(f.run('nightly'),e => e.message === 'report_failed' && e.summary.receipts[0].state === 'preflight_ok'); assert.equal(n,1); assert.ok(existsSync(f.pause)); assert.ok(!existsSync(f.work))
+    await assert.rejects(f.run('nightly'),e => e.message === 'report_failed' && e.summary.receipts[0].state === 'preflight_ok'); assert.equal(n,1); assert.ok(!existsSync(f.pause)); assert.ok(!existsSync(f.work))
     const g = fixture(t); let foreign
     g.deps.spawn = (_exe,args) => { foreign = args[2]; writeFileSync(foreign,'unknown owner'); return {status:1,stdout:'',stderr:'unsafe_destination'} }
     await assert.rejects(g.run('nightly')); assert.equal(readFileSync(foreign,'utf8'),'unknown owner'); assert.ok(existsSync(g.work))

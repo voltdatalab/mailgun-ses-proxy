@@ -174,6 +174,268 @@ cmp -- "$O/$worker" "$U/$worker"; cmp -- "$F" <(dns_dropin)
 
 **Conferência:** o `systemctl cat` deve mostrar os bytes do worker da release seguidos de exatamente `dns.conf`, sem outro drop-in. Em divergência ou aviso do `verify` relativo às unidades da retenção, não seguir para §3. **Se o bloco parar no meio:** não repetir nem completar por tentativa; usar a recuperação parcial do §4, com o recibo das criações **desta** janela. **Desfazer:** §4.
 
+<a id="unidades-manuais-do-piloto"></a>
+
+### §2b · Promoção opcional dos workers manuais (também em instalação existente)
+
+**É uma janela só de arquivos.** Não repetir §§1–2a, iniciar controlador/worker, sondar a rede, alterar `pins.env`, credenciais, grants, `PAUSE`, claims ou timer. O fluxo padrão continua sem estes templates. `resume` prepara apenas a retomada; `seal` prepara **o par** inspeção/registro; `full` prepara os três. Um template isolado com o helper antigo **não funciona**. O aceite do novo helper deve cobrir seus seis modos fixos e o roteamento pelo ID da invocação, mesmo quando só um subconjunto dos templates for publicado. Na revisão do commit exato, executar `python3 -B tests/scripts/test_retention_netns.py` **na VM descartável sem privilégios**: os testes de roteamento `resume` e `seal-{inspect,record}` usam substitutos de Docker/mount/systemctl, não executar hooks para testar no N02. Para executar, há decisões distintas em [resume](../../scripts/retention-pilot-resume.md) e [selo](pilot-seal.md).
+
+**Antes da janela.** Concluir §§2 e 2a e reconciliar a instalação anterior pelos recibos privados. Registrar o commit físico que forneceu os bytes **instalados** (`OLD`, não deduzir do apontador atual), o perfil efetivamente autorizado (`BEFORE=base|resume|seal|full`), caminhos, donos, modos, identidades disponíveis e SHA-256 de cada arquivo antigo. Sem prova de que uma unidade existente é **nossa**, parar mesmo que tenha o nome ou conteúdo esperado. Não adotar objetos avulsos. Instalação com atributos imutáveis do filesystem, layouts mistos, alteração das três unidades de base, onda 8 ainda instalada ou outra gestão de configuração concorrente exige outra mudança; não usar `chattr`, `--force` ou overrides para passar. Manter as duas árvores físicas. A nova (`NEW`, pode ser igual a `OLD` numa ampliação) já passou pela [rota piloto da release](install-release.md), inclusive o hash independente `BUILD` dos bytes finais de `PILOT_BUILD.json`. Do registro de aprovação vêm também `PKG`, `ACCEPT` e os hashes dos blobs novos; não usar o próprio N02 como origem de pins. Rever a cadeia privilegiada do §3 de install-release, inclusive Python do sistema e seus imports.
+
+**Preparação comum.** Bash de root limpa no N02 em janela exclusiva (nenhum outro operador, start, reload, rotação de release ou runner fora do manager; piloto OFF). Preencher `OLD NEW BUILD PKG ACCEPT BEFORE AFTER` do registro; `AFTER=resume|seal|full` inclui tudo de `BEFORE`. Em **nova sessão de rollback**, repetir este bloco com os mesmos pins, ainda na release `NEW`. A trava é a mesma de publicação da release. `PAUSE_ID` vem da reconciliação desta janela (`absent` ou `dev:ino` do latch íntegro); conferir só metadados. O latch permanece sob custódia, sem criação, remoção nem substituição. Na reversão, usar a observação reconciliada dessa nova janela, não supor que o estado do latch continua igual ao da instalação.
+
+```bash
+set +x; set -euo pipefail; umask 077; export LC_ALL=C SYSTEMD_COLORS=0 PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[[ $EUID == 0 && $(hostname -s) == nucleotech-02 ]]
+B=/opt/nucleo-retention; U=/etc/systemd/system; C=nucleo-retention@.service
+W=nucleo-retention-worker@.service; T=nucleo-retention.timer; D=$U/$W.d/dns.conf
+O=$B/releases/${NEW:?}/ops/retention
+[[ ${OLD:?} =~ ^[0-9a-f]{40}$ && $NEW =~ ^[0-9a-f]{40}$ ]]
+for h in "${BUILD:?}" "${PKG:?}" "${ACCEPT:?}"; do [[ $h =~ ^[0-9a-f]{64}$ ]]; done
+exec 9<"$B"; flock -nx 9
+present() { [[ -e $1 || -L $1 ]]; }
+has() { [[ $1 == full || $1 == "$2" || ( $1 == seal && $2 != resume ) ]]; }
+[[ ${BEFORE:?} =~ ^(base|resume|seal|full)$ && ${AFTER:?} =~ ^(resume|seal|full)$ ]]
+for m in resume inspect record; do if has "$BEFORE" "$m"; then has "$AFTER" "$m"; fi; done
+prop() { systemctl --no-pager show -p "$2" --value -- "$1"; }
+quiet() {
+  local x j units marker=/var/lib/nucleo-retention/PAUSE pins=/etc/nucleo-retention/pins.env uid
+  if present "$marker"; then
+    uid=$(id -u nuclia); [[ -f $marker && ! -L $marker && $(stat -c '%u:%a:%h:%s' "$marker") == "$uid:600:1:0" ]]
+    [[ ${PAUSE_ID:?} == "$(stat -c %d:%i "$marker")" ]]
+  else [[ ${PAUSE_ID:?} == absent ]]; fi
+  [[ -f $pins && ! -L $pins && $(stat -c '%u:%g:%a:%h' "$pins") == 0:0:600:1 ]]
+  awk -F= '$0 !~ /^[A-Z][A-Z0-9_]*=[A-Za-z0-9:\/._-]+$/ || seen[$1]++ {bad=1}
+    $1=="RETENTION_LARGE_PILOT" && $2!="0" {bad=1} END{exit bad+0}' "$pins"
+  [[ $(prop "$T" ActiveState) == inactive && $(prop "$T" UnitFileState) == disabled ]]
+  j=$(systemctl list-jobs --full --no-legend --no-pager && printf '.'); [[ $j == . ]]
+  units=$(systemctl list-units --all --plain --full --no-legend --no-pager)
+  awk '$1~/^nucleo-retention/ && $3!="inactive" {bad=1} END{exit bad+0}' <<< "$units"
+  for x in /var/lib/nucleo-retention/{RUNNING,BATCH} /run/nucleo-retention-wave /run/netns/nucleo-retention-proxy; do if present "$x"; then exit 1; fi; done
+  x=/run/netns/.nucleo-retention-state
+  if present "$x"; then [[ -d $x && ! -L $x && $(stat -c %u:%g:%a "$x") == 0:0:700 ]]; (shopt -s dotglob nullglob; a=("$x"/*); (( ${#a[@]} == 0 ))); fi
+}
+# UnitPath inteiro, inclusive precedências inferiores, máscaras, aliases, árvores por ID e links de boot.
+scan() {
+  local paths; paths=$(systemctl show -p UnitPath --value)
+  /usr/bin/python3 -I - "$paths" "$U" "$1" "$C" "$W" "$T" <<'PY'
+import os,re,sys
+from pathlib import Path
+paths,u,profile,c,w,t=sys.argv[1:]; u=Path(u); d=u/(w+'.d')
+allowed={u/c,u/w,u/t,d}
+for m in ('resume','inspect','record'):
+    if profile=='full' or profile==m or (profile=='seal' and m!='resume'): allowed.add(u/f'nucleo-retention-pilot-{m}@.service')
+dirs=paths.split(' ')
+if str(u) not in dirs or not all(re.fullmatch('/[a-zA-Z0-9._/@+-]+',p) for p in dirs): sys.exit('UnitPath inválido')
+def ours(p): return p.name.startswith('nucleo-retention')
+def alias(p): return p.is_symlink() and (ours(Path(os.readlink(p))) or ours(p.resolve()))
+for base in map(Path,dirs):
+    if not os.path.lexists(base): continue
+    for p in base.iterdir():
+        if (ours(p) or alias(p)) and p not in allowed: sys.exit('fragmento/alias/drop-in: '+str(p))
+        if p.name.endswith(('.wants','.requires','.upholds')):
+            if any(ours(e) or alias(e) for e in p.iterdir()): sys.exit('dependência em '+str(p))
+if set(d.iterdir())!={d/'dns.conf'}: sys.exit('drop-in DNS divergente')
+PY
+}
+# Sem start. Conferir instâncias, não só o cat do template (systemd 249).
+loaded() {
+  local unit=$1 frag=$2 drop=${3-} headers expected actual
+  headers=$(systemctl --no-pager cat "$unit" | grep '^# /'); expected="# $frag"
+  if [[ -n $drop ]]; then expected+=$'\n'"# $drop"; fi
+  [[ $headers == "$expected" && $(prop "$unit" LoadState) == loaded && $(prop "$unit" FragmentPath) == "$frag" ]]
+  actual=$(prop "$unit" DropInPaths); [[ $actual == "$drop" && $(prop "$unit" NeedDaemonReload) == no && $(prop "$unit" ActiveState) == inactive ]]
+}
+manager() {
+  local profile=$1 m mode f inst id=11111111111111111111111111111111 s rc cmd out
+  local -a verify=("$U/$C" "$U/$W" "$U/$T")
+  local files n state
+  files=$(systemctl list-unit-files --full --no-legend --no-pager)
+  while read -r n state _; do
+    [[ $n == nucleo-retention* ]] || continue
+    if [[ $n == "$T" ]]; then [[ $state == disabled ]]; continue; fi
+    if [[ $n == "$C" || $n == "$W" ]]; then [[ $state == static ]]; continue; fi
+    [[ $n =~ ^nucleo-retention-pilot-(resume|inspect|record)@\.service$ ]]; has "$profile" "${BASH_REMATCH[1]}"; [[ $state == static ]]
+  done <<< "$files"
+  scan "$profile"; loaded "$T" "$U/$T"; loaded "${W/@./@${id}-nightly.}" "$U/$W" "$D"
+  for m in resume inspect record; do
+    mode=$m; if [[ $m != resume ]]; then mode=seal-$m; fi
+    loaded "${C/@./@$mode.}" "$U/$C"
+    f=nucleo-retention-pilot-$m@.service; inst=${f/@./@${id}-$mode.}
+    if has "$profile" "$m"; then
+      loaded "$inst" "$U/$f"; verify+=("$U/$f")
+      [[ $(prop "$inst" User) == nuclia && $(prop "$inst" NetworkNamespacePath) == /run/netns/nucleo-retention-proxy ]]
+      [[ $(prop "$inst" UnitFileState) == static && $(prop "$inst" NoNewPrivileges) == yes ]]
+      cmd=$(prop "$inst" ExecStart); s=seal; if [[ $m == resume ]]; then s=resume; fi
+      [[ $cmd == *"/opt/nucleo-retention/release/scripts/retention-pilot-$s.ts $m ;"* ]]
+    else
+      rc=0; out=$(prop "$inst" LoadState) || rc=$?; [[ ( $rc == 0 || $rc == 4 ) && $out == not-found ]]
+    fi
+  done
+  # Qualquer diagnóstico bloqueia; nunca recarregar para ocultar divergência inicial.
+  out=$(systemd-analyze verify "${verify[@]}" 2>&1) || { printf '%s\n' "$out" >&2; exit 1; }; [[ -z $out ]]
+}
+```
+
+**Inventário e troca.** Na mesma Bash, definir a operação abaixo. Os únicos destinos mutáveis são três templates fixos e o helper; nem controlador, worker ordinário, timer ou DNS são substituídos. O perfil anterior é uma declaração do recibo, não uma descoberta. As folhas antigas precisam corresponder à release física anterior, as comuns às duas releases. O plano guarda SHA-256 e `dev:ino` antes e depois; os slots privados no filesystem de cada destino preservam o inode original para rollback. Arquivos idênticos já nossos não são regravados.
+
+```bash
+units_tx() {
+  /usr/bin/python3 -I - "$1" "$A" "$OLD" "$NEW" "$BUILD" "$PKG" "$ACCEPT" "$BEFORE" "$AFTER" "${PLAN_SHA-}" "${PLAN_ID-}" <<'PY'
+import ctypes, hashlib, json, os, re, stat, sys
+from pathlib import Path
+act,a,old,new,build,pkg,accept,before,after,pin,pid=sys.argv[1:]; a=Path(a)
+b=Path('/opt/nucleo-retention'); u=Path('/etc/systemd/system'); h=Path('/usr/local/libexec/nucleo-retention-netns.py')
+c,w,t='nucleo-retention@.service','nucleo-retention-worker@.service','nucleo-retention.timer'
+d=u/(w+'.d')/'dns.conf'; resolv=Path('/etc/nucleo-retention/resolv.conf'); plan=a/'plan.json'
+def need(ok,why):
+    if not ok: sys.exit('PARAR: '+str(why))
+def sha(data): return hashlib.sha256(data).hexdigest()
+def syncdir(p):
+    fd=os.open(p,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+def trust(p):
+    st=p.lstat(); need(st.st_uid==st.st_gid==0 and not st.st_mode & 0o7022,p)
+    need(not {'system.posix_acl_default','system.posix_acl_access','security.capability'}.intersection(os.listxattr(p,follow_symlinks=False)),p); return st
+def directory(p):
+    for q in (*reversed(p.parents),p): need(stat.S_ISDIR(trust(q).st_mode),q)
+def file(p,mode):
+    directory(p.parent); st=trust(p)
+    need(stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode)==mode and st.st_nlink==1,p)
+    digest=hashlib.sha256()
+    with p.open('rb') as f:
+        for chunk in iter(lambda:f.read(1024*1024),b''): digest.update(chunk)
+    return [st.st_dev,st.st_ino,digest.hexdigest()]
+def observed(p,mode):
+    try: p.lstat()
+    except FileNotFoundError: return None
+    return file(p,mode)
+def save(p,data,mode):
+    with p.open('xb') as f:
+        f.write(data); f.flush(); os.fchmod(f.fileno(),mode); os.fsync(f.fileno())
+    syncdir(p.parent)
+def move(src,dst):  # Linux/glibc: no-replace MESMO para link pendente; sem fallback destrutivo
+    fn=ctypes.CDLL(None,use_errno=True).renameat2
+    if fn(-100,os.fsencode(src),-100,os.fsencode(dst),1): raise OSError(ctypes.get_errno(),'renameat2',str(dst))
+    syncdir(src.parent); syncdir(dst.parent)
+def paths(profile):
+    return {u/f'nucleo-retention-pilot-{m}@.service' for m in ('resume','inspect','record') if
+            profile=='full' or profile==m or (profile=='seal' and m!='resume')}
+need(re.fullmatch(r'/root/retention-units\.[A-Za-z0-9]{8}',str(a)) and act in ('prepare','publish','new','rollback','old'),a)
+directory(a); need(stat.S_IMODE(a.stat().st_mode)==0o700,a)
+oldtree=b/'releases'/old; tree=b/'releases'/new
+for root in (oldtree,tree):
+    p=root/'SOURCE_COMMIT'; file(p,0o444); need(p.read_bytes()==(root.name+'\n').encode(),p)
+for name,target in [('release','releases/'+new),('bin','release/runtime')]:
+    p=b/name; st=p.lstat(); need(stat.S_ISLNK(st.st_mode) and st.st_uid==st.st_gid==0 and st.st_nlink==1 and os.readlink(p)==target,p)
+receipt=tree/'PILOT_BUILD.json'; need(file(receipt,0o444)[2]==build,receipt); v=json.loads(receipt.read_bytes())
+need((v['version'],v['acceptance'],v['sourceCommit'],v['artifactSha256'],v['acceptanceSha256'],v['nodeVersion'])==
+     (1,'reviewed-and-accepted',new,pkg,accept,'v22.23.2'),receipt)
+# Arquivos ordinários já aceitos, inclusive o drop-in DNS que NÃO se aplica aos manuais.
+base={}
+node=tree/'runtime/node'; base[str(node)]=file(node,0o555)
+need((b/'bin/node').resolve(strict=True)==node and base[str(node)][2]=='3517c2df0b2f8cd7f422b4b8450ef81c6889f08eb03e281d6de9079b15e6a327',node)
+for name in ['typescript.mjs','inputs.mjs','live.mjs','manifest.ts','resume-lock.mjs']+(
+        ['resume.ts'] if after in ('full','resume') else [])+(['seal.ts','preseal.ts'] if after in ('full','seal') else []):
+    p=tree/'scripts'/('retention-pilot-'+name); base[str(p)]=file(p,0o444)
+for n in (c,w,t):
+    p=u/n; base[str(p)]=file(p,0o644)
+    for root in (oldtree,tree): need(file(root/'ops/retention'/n,0o444)[2]==base[str(p)][2],p)
+for p,raw in [(resolv,b'nameserver 127.0.0.11\n'),(d,b'[Unit]\nAssertFileNotEmpty=/etc/resolv.conf\n\n[Service]\nBindReadOnlyPaths=/etc/nucleo-retention/resolv.conf:/etc/resolv.conf\n')]:
+    base[str(p)]=file(p,0o644); need(base[str(p)][2]==sha(raw),p)
+prev=paths(before)|{h}; wanted=paths(after)|{h}; need(prev<=wanted,'perfil')
+fixed=sorted(paths('full'))+[h]  # publicar o helper por último, revertê-lo primeiro
+mode=lambda p: 0o555 if p==h else 0o644
+slots=lambda p: p.parent/('.'+a.name)
+def slot(p,key): return slots(p)/(p.name+'.'+key)
+def source(root,p): return root/'ops/retention'/p.name
+def sourcehash(root,p): return file(source(root,p),0o444)[2]
+for p in paths(after):
+    m=p.name.split('-')[-1].split('@')[0]; file(source(tree,p),0o444)
+    lines=source(tree,p).read_text().splitlines(); creds={'resume':['proxy-password'],'inspect':['seal-reader-password'],
+        'record':['seal-reader-password','seal-writer-password']}[m]
+    need('[Install]' not in lines and [l for l in lines if l.startswith('LoadCredential=')]==
+         ['LoadCredential='+k+':/etc/nucleo-retention/secrets/'+k for k in creds],p)
+context=[str(a),old,new,build,pkg,accept,before,after]
+if act=='prepare':
+    need(not any(a.iterdir()),a); rows={}
+    for p in fixed:
+        x=observed(p,mode(p)); need((x is not None)==(p in prev),p)
+        if x: need(x[2]==sourcehash(oldtree,p),p)
+        rows[str(p)]=[x,x]
+    for parent in sorted({slots(p) for p in wanted}):
+        directory(parent.parent); parent.mkdir(mode=0o700); syncdir(parent.parent)
+    for p in fixed:
+        if p not in wanted: continue
+        oldid=rows[str(p)][0]; digest=sourcehash(tree,p)
+        if oldid and oldid[2]==digest: continue
+        q=slot(p,'new'); save(q,source(tree,p).read_bytes(),mode(p)); rows[str(p)][1]=file(q,mode(p)); need(rows[str(p)][1][2]==digest,q)
+    save(plan,(json.dumps([context,base,rows],sort_keys=True,indent=2)+'\n').encode(),0o600)
+    print('PLAN_SHA e PLAN_ID:',file(plan,0o600)[2],f'{plan.stat().st_dev}:{plan.stat().st_ino}'); sys.exit(0)
+identity=file(plan,0o600); need(identity[2]==pin and f'{identity[0]}:{identity[1]}'==pid,plan)
+ctx,common,rows=json.loads(plan.read_bytes()); need(ctx==context and common==base and set(rows)==set(map(str,fixed)),plan)
+for p in wanted: directory(slots(p)); need(stat.S_IMODE(slots(p).stat().st_mode)==0o700,slots(p))
+def check(p,i):
+    x,y=rows[str(p)]; need(observed(p,mode(p))==(x,y)[i],p)
+    need(observed(slot(p,'new'),mode(p))==(y if i==0 and x!=y else None),p)
+    need(observed(slot(p,'old'),mode(p))==(x if i==1 and x!=y else None),p)
+i=int(act in ('new','rollback'))
+for p in fixed:
+    x,y=rows[str(p)]; need((x is not None)==(p in prev) and (y is not None)==(p in wanted),p)
+    if x: need(sourcehash(oldtree,p)==x[2],p)
+    if y: need(sourcehash(tree,p)==y[2],p)
+    check(p,i)  # conferir TODOS antes da primeira alteração
+journal=['publish.intent','published','rollback.intent','rolled-back']
+length={'publish':0,'new':2,'rollback':2,'old':4}[act]
+for j,k in enumerate(journal):
+    row=observed(a/k,0o600)
+    need((row is not None)==(j<length) and (not row or row[2]==sha((pin+'\n').encode())),a/k)
+if act in ('new','old'): sys.exit(0)
+save(a/(act+'.intent'),(pin+'\n').encode(),0o600)  # tentativa única, durável antes de qualquer rename
+for p in (reversed(fixed) if i else fixed):
+    x,y=rows[str(p)]; check(p,i)
+    if x==y: continue
+    if i: move(p,slot(p,'new'))
+    elif x: move(p,slot(p,'old'))
+    if i and x: move(slot(p,'old'),p)
+    if not i: move(slot(p,'new'),p)
+    check(p,1-i)
+for p in fixed: check(p,1-i)
+save(a/('rolled-back' if i else 'published'),(pin+'\n').encode(),0o600)
+PY
+}
+```
+
+**Publicar (novo sim).** Usar o plano **exato** desta tentativa. Conferir em privado `plan.json`: identidades e hashes antigos versus o recibo/inventário anterior; hashes novos (inclusive loader e entradas TS) versus os blobs do commit aprovado pelo revisor, Node versus o pin da distribuição; `null` só para ausência aprovada. Arquivar plano e pins independentemente **antes** do sim de escrita. Não substituir um pin aprovado pelo hash que a máquina acaba de imprimir. Se não fechar, parar sem publicar.
+
+```bash
+quiet; manager "$BEFORE"
+A=$(mktemp -d /root/retention-units.XXXXXXXX); sync -f /root
+units_tx prepare; printf 'Registro privado: %s\n' "$A"; cat -- "$A/plan.json"
+read -r -p 'PLAN_SHA do plano aceito: ' PLAN_SHA; read -r -p 'PLAN_ID dev:ino aceito: ' PLAN_ID
+quiet; manager "$BEFORE"
+# Verificar também os candidatos antes de tocar nos nomes instalados. Não executar seus payloads.
+candidates=("$O/$C" "$O/$W" "$O/$T")
+for m in resume inspect record; do if has "$AFTER" "$m"; then candidates+=("$O/nucleo-retention-pilot-$m@.service"); fi; done
+diag=$(systemd-analyze verify "${candidates[@]}" 2>&1) || { printf '%s\n' "$diag" >&2; exit 1; }; [[ -z $diag ]]
+units_tx publish
+systemctl daemon-reload; quiet; manager "$AFTER"; units_tx new
+flock -u 9; exec 9<&-
+```
+
+**Aceite:** arquivar recibo, perfis, pins, cópia privada do plano, estado do timer e resultado da verificação no manager. `published` prova a troca de arquivos, **não** o reload ou uma execução. O `cat` da instância deve ser somente o fragmento pinado (DNS só no worker ordinário); conferir `ExecStart`, `User=nuclia`, netns, `LoadCredential` e ausência de `[Install]`/drop-ins contra as cópias aprovadas. `resume`: só `proxy-password`, `retention-pilot-resume.ts resume`; `inspect`: só `seal-reader-password`; `record`: leitor + `seal-writer-password`, ambos `retention-pilot-seal.ts` com argumento literal correspondente. Os três usam Node fixado, loader `retention-pilot-typescript.mjs`, as cinco variáveis de pins e identidade/credenciais da invocação, sem shell, AWS nem Telegram. Os controladores `@resume`, `@seal-inspect` e `@seal-record` não recebem credenciais. O único drop-in DNS da fase 5 é do template ordinário; os workers manuais usam o SSH com destino numérico e o MySQL em loopback, não copiar o drop-in nem reutilizar o teste de acesso como prova de grants do selo. A instalação **não** publica `manifest.json`, `restore.json`, `approval.json`, `resume.json`, `seal-inspect.json` ou `seal-record.json` nem abre seus conteúdos. Parar aqui sem `start`/`enable`.
+
+**Rollback só com autorização dos objetos desta tentativa.** Guardar `A`, seus slots e ambas as releases. Para reverter uma promoção **concluída**, voltar à preparação comum e à definição de `units_tx`, com `A`, `PLAN_ID`, `PLAN_SHA` literais do recibo, sem criar outro `A`. Executar sob a mesma exclusividade com timer desligado:
+
+```bash
+quiet; manager "$AFTER"; units_tx new; units_tx rollback
+systemctl daemon-reload; quiet; manager "$BEFORE"; units_tx old
+flock -u 9; exec 9<&-
+```
+
+Isso restaura os **mesmos inodes e bytes** antigos e retira apenas os templates criados, sem mexer nos de terceiros. Numa cadeia de ampliações, desfazer a mais recente primeiro; cada recibo exige sua release `NEW` ainda selecionada. Se outra publicação interveio, reconciliar a cadeia inteira antes de qualquer troca. O rollback do **apontador de código**, se necessário, é outro aceite em [install-release → Desfazer](install-release.md#desfazer--administrador-mesma-janela-sem-execuções), **depois** da reversão dos arquivos e ainda sem ativação. Guardar os estágios privados fora de uso para auditoria; não os apagar com glob. Se qualquer passo falhar (incluindo reload, reboot, queda entre renames ou recibo incompleto), não iniciar nada, não repetir publish/rollback, não adivinhar o alvo anterior. Preservar plano, intents, slots e manager; reconciliar para cada nome destino/`.old`/`.new` por dev:ino, bytes, modos e recibo. Se a troca física terminou e só falta conferência, fazer apenas a conferência faltante sob novo aceite; em estado misto, exigir plano de recuperação específico dos objetos positivamente identificados. Não rodar §4 (primeira instalação) nem a fase 9 legada com perfil manual presente.
+
 <a id="teste-de-acesso"></a>
 
 3. **Agente após autorização para a checagem de rede, Felippe autoriza as leituras AWS — teste de acesso.** Na fase 5, somente depois dos blocos de pins (§1), unidades (§2) e DNS do worker (§2a) conferidos, com timer desligado e host key já conferida:
@@ -263,6 +525,11 @@ Do namespace real exige SSH autenticado ao N01 com host key já conhecida, seis 
    awk '$1 ~ /^nucleo-retention/ {print $1,$2,$3,$4; if ($3!="inactive") bad=1} END {exit bad+0}' <<< "$units" || exit 1
    [[ $(systemctl is-active nucleo-retention.timer || :) == inactive && $(systemctl is-enabled nucleo-retention.timer || :) == disabled ]]
    if [[ -e /run/netns/nucleo-retention-proxy || -L /run/netns/nucleo-retention-proxy ]]; then exit 1; fi
+   # §4 é só a instalação de base. Não retirar controlador/helper usados por workers opcionais.
+   paths=$(systemctl show -p UnitPath --value); [[ -n $paths && $paths != *$'\n'* ]]; read -ra dirs <<< "$paths"
+   shopt -s nullglob
+   for dir in "${dirs[@]}"; do [[ $dir =~ ^/[a-zA-Z0-9._/@+-]+$ ]]; rest=("$dir"/nucleo-retention-pilot-*); (( ${#rest[@]} == 0 )); done
+   shopt -u nullglob
    for n in nucleo-retention@.service nucleo-retention-worker@.service nucleo-retention.timer; do cmp -- "$O/$n" "$U/$n"; done
    cmp -- "$O/nucleo-retention-netns.py" /usr/local/libexec/nucleo-retention-netns.py
    cmp -- /etc/tmpfiles.d/nucleo-retention-netns.conf <(printf '%s\n' 'd /run/netns 0755 root root -')

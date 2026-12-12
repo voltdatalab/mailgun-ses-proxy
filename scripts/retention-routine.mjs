@@ -18,7 +18,7 @@ const usage = `Usage: node scripts/retention-routine.mjs discover MANIFEST | sim
 MANIFEST: a .json filename under ${ROOT}/manifests, or its absolute path.
 nightly discovers a new manifest; RETENTION_MODE defaults to simulate. Only explicit apply enables deletion.
 RETENTION_LIMIT: 1..100 campaigns (default 10). No automatic retries; RUNNING and PAUSE require operator reconciliation after an uncertain run.
-Exact RETENTION_LARGE_PILOT=1 is nightly-only and requires explicit apply. Small campaigns keep RETENTION_LIMIT; then at most one separately approved existing large plan may run.`
+Exact RETENTION_LARGE_PILOT=1 enables the pilot only in nightly apply; non-apply modes run the ordinary small path with a warning. Small campaigns keep RETENTION_LIMIT; then at most one separately approved existing large plan may run.`
 const tables = ['batches','messages','errors','notifications'], totals = ['recipients','delivered','failed','opened']
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
@@ -43,9 +43,10 @@ function command(argv, env, root) {
     check(matches(base,/^[A-Za-z0-9][A-Za-z0-9._-]{0,155}\.json$/) && (nightly || file === base || file === manifest), 'invalid_arguments')
     const limit = env.RETENTION_LIMIT ?? '10'; check(matches(limit,/^(?:[1-9]\d?|100)$/), 'invalid_configuration')
     const flag = env.RETENTION_LARGE_PILOT
-    const pilot = flag === '1', invalidFlag = invalidPilotFlag(flag)
-    check(!pilot || (nightly && mode === 'apply'))
-    return { action, mode, manifest, limit:Number(limit), pilot, invalidFlag }
+    const pilot = flag === '1' && mode === 'apply'
+    check(!pilot || nightly) // a manual apply is not a pilot entrypoint
+    const warning = invalidPilotFlag(flag) ? 'invalid_large_pilot_flag' : flag === '1' && !pilot ? 'large_pilot_requires_apply' : null
+    return { action, mode, manifest, limit:Number(limit), pilot, warning }
 }
 
 // A real, non-replaceable path. A root-owned sticky temp root is safe for
@@ -74,17 +75,21 @@ export function privateBytes(file, max, credential = false) {
         return { bytes:buf.subarray(0,n), fd, dev:s.dev, ino:s.ino }
     } finally { if (!keep) closeSync(fd) }
 }
-export function proxyOptions(env) {
+export function proxyOptions(env) { return fixedProxyOptions(env,'newsletter_retention','proxy-password') }
+export function sealProxyOptions(env, writing) {
+    return writing ? fixedProxyOptions(env,'newsletter_seal_writer','seal-writer-password') : fixedProxyOptions(env,'newsletter_seal_reader','seal-reader-password')
+}
+function fixedProxyOptions(env,user,credential) {
     const database = env.NUCLEO_PROXY_DATABASE_NAME
     check(matches(database,/^[a-zA-Z0-9_-]{1,64}$/))
     let password
     try {
         const dir = env.CREDENTIALS_DIRECTORY; privateDir(dir,true)
-        const {bytes} = privateBytes(path.join(dir,'proxy-password'),4096,true)
+        const {bytes} = privateBytes(path.join(dir,credential),4096,true)
         try { password = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes).replace(/\r?\n$/,'') } finally { bytes.fill(0) }
         check(password.length > 0 && !/[\x00-\x1f\x7f]/.test(password))
     } catch { throw new Error('credential_failed') }
-    return { host:'127.0.0.1', port:3306, user:'newsletter_retention', database, password, connectionLimit:1, cachingRsaPublicKey:'/etc/nucleo-retention/proxy-rsa-public.pem',
+    return { host:'127.0.0.1', port:3306, user, database, password, connectionLimit:1, cachingRsaPublicKey:'/etc/nucleo-retention/proxy-rsa-public.pem',
         minimumIdle:0, connectTimeout:5000, acquireTimeout:5000, socketTimeout:socketTimeoutMs, multipleStatements:false, timezone:'Z' }
 }
 export function pins(env) {
@@ -104,7 +109,7 @@ function line(wire) {
     try { const obj = JSON.parse(wire); return JSON.stringify(obj)+'\n' === wire ? obj : null } catch { return null }
 }
 function success(result) { return !result.error && !result.signal && result.status === 0 }
-function campaignCallbacks({env, config, sql, pool, work, spawn, observe}) {
+function campaignCallbacks({env, config, sql, pool, work, spawn, observe, onApply}) {
     const childEnv = { PATH:'/usr/bin:/bin', LANG:'C', NODE_ENV:'production',
         NUCLEO_SITE_ID:config.proxy.siteId, NUCLEO_PROXY_DATABASE_NAME:config.proxy.databaseName, NUCLEO_PROXY_SERVER_UUID:config.proxy.serverUuid,
         NUCLEO_GHOST_DATABASE_NAME:config.ghost.databaseName, NUCLEO_GHOST_SERVER_UUID:config.ghost.serverUuid,
@@ -154,7 +159,7 @@ function campaignCallbacks({env, config, sql, pool, work, spawn, observe}) {
             try {
                 check(evidence?.campaign === c.campaignSha256 && ['simulate','apply'].includes(mode))
                 const args = ['--no-env-file',singleScript,c.campaignSha256,tables.map(k => c.counts[k]).join(','),totals.map(k => c.ghost[k]).join(','),'--ghost-snapshot',evidence.file]
-                if (mode === 'apply') args.push('--apply')
+                if (mode === 'apply') { args.push('--apply'); onApply() }
                 const result = await child(BUN,args,childEnv,childTimeoutMs(c.counts, mode === 'apply'),spawn)
                 if (!success(result)) {
                     if (!result.error && !result.signal && result.status === 1 && result.stdout === '') {
@@ -192,10 +197,10 @@ const live = {
 // executable paths, credential values, DB URLs, state roots or transport overrides.
 export async function runRoutine(argv, env = process.env, deps = live) {
     if (argv.length === 1 && argv[0] === '--help') return {help:usage}
-    const {root} = deps, {action,mode,manifest,limit,pilot,invalidFlag} = command(argv,env,root)
+    const {root} = deps, {action,mode,manifest,limit,pilot,warning} = command(argv,env,root)
     const work = path.join(root,'RUNNING'), pause = path.join(root,'PAUSE')
     const noDispatch = pilot ? {mode:'pilot',attempted:0,succeeded:0} : {mode}
-    let locked = false, workFd, attemptedReport, small, pool, callbacks
+    let locked = false, smallApplyInvoked = false, workFd, attemptedReport, small, pool, callbacks
     function checkRunning() {
         if (workFd === undefined) return
         const owner = fstatSync(workFd), named = lstatSync(work,{throwIfNoEntry:false})
@@ -204,7 +209,7 @@ export async function runRoutine(argv, env = process.env, deps = live) {
             throw new Error('unsafe_state')
         }
     }
-    function withWarning(s) { return invalidFlag ? {...s,warnings:{invalid_large_pilot_flag:1}} : s }
+    function withWarning(s) { return warning ? {...s,warnings:{[warning]:1}} : s }
     function cleanupFailure() {
         // Reporting already happened under the lock. Never resend; retain exact
         // worker evidence in the private CLI record even if lock removal fails.
@@ -216,11 +221,15 @@ export async function runRoutine(argv, env = process.env, deps = live) {
     async function report(summary) {
         check(!attemptedReport); summary = withWarning(summary); attemptedReport = summary
         try { await deps.report(summary) } catch {
-            if (locked) {
+            // The pilot batch handles its own confirmed or ambiguous dispatch.
+            // Carry the small apply fact across both reports, not a gate count.
+            if (locked && smallApplyInvoked) {
                 try { closeSync(openSync(pause,F.O_CREAT|F.O_EXCL|F.O_NOFOLLOW|F.O_WRONLY,0o600)) }
                 catch (err) { if (err.code !== 'EEXIST') locked = false /* retain RUNNING */ }
             }
-            throw new Error('report_failed')
+            // Setup/discovery failures report from the outer catch, before a
+            // batch exists to attach the original reason to the CLI failure.
+            throw new ReceiptFailure('report_failed',summary)
         }
         return summary
     }
@@ -237,7 +246,7 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         const paused = () => lstatSync(pause,{throwIfNoEntry:false}) !== undefined
         if (paused()) return await report({status:'paused',reason:'pause_present',...noDispatch})
         // A nightly invocation cannot claim tomorrow after a long small phase.
-        const utcNow = deps.utcNow ?? Date.now
+        const utcNow = pilot ? deps.utcNow ?? Date.now : undefined
         const night = pilot ? new Date(utcNow()).toISOString().slice(0,10) : undefined
         const dir = path.dirname(manifest)
         try { mkdirSync(dir,{mode:0o700}) } catch (err) { if (err.code !== 'EEXIST') throw err }
@@ -252,7 +261,7 @@ export async function runRoutine(argv, env = process.env, deps = live) {
                 skipped:found.skips.reduce((n,s) => n+s.count,0),skips:Object.fromEntries(found.skips.map(s => [s.reason,s.count]))})
         }
         const saved = loadManifest(manifest,config.proxy)
-        callbacks = campaignCallbacks({env,config,sql,pool,work,spawn:deps.spawn,observe:deps.observe})
+        callbacks = campaignCallbacks({env,config,sql,pool,work,spawn:deps.spawn,observe:deps.observe,onApply:() => { smallApplyInvoked = true }})
         // performance.now() starts at worker process startup, not after discovery.
         let smallPreflightLock = false
         const result = await runBatch({manifest:saved,mode,limit,pausePath:pause,lockPath:path.join(work,'BATCH'),...callbacks,
@@ -266,7 +275,7 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         const smallPool = pool; pool = undefined; await smallPool.end()
         checkRunning(); check(readdirSync(work).length === 0,'unsafe_state')
         attemptedReport = undefined // separate topic receipt, still under the same lifecycle lock
-        const large = await runPilotBatch({root, report, retainRunning:() => { locked = false }, now:deps.now, utcNow, night, smallPreflightLock, smallSkips:small.skips, checkLifecycle:checkRunning,
+        const large = await runPilotBatch({root, report, retainRunning:() => { locked = false }, now:deps.now, utcNow, night, smallApplyInvoked, smallPreflightLock, smallSkips:small.skips, checkLifecycle:checkRunning,
             execute:async ctx => {
                 const invoke = deps.pilotWorker ?? (await import('./retention-pilot-dispatch.mjs')).dispatchPilot
                 return invoke({...ctx,root,config,env:{...env,RETENTION_LIMIT:'1'}})
@@ -278,7 +287,7 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         // batch receipts for the private journal without attempting a resend.
         if (safeError(err) === 'report_failed') throw new ReceiptFailure('report_failed',small ? {...attemptedReport,small} : attemptedReport)
         if (attemptedReport?.mode === 'pilot' && attemptedReport.attempted === 1) throw cleanupFailure()
-        if ((pilot || invalidFlag) && attemptedReport) throw new ReceiptFailure(safeError(err),attemptedReport)
+        if ((pilot || warning) && attemptedReport) throw new ReceiptFailure(safeError(err),attemptedReport)
         throw new Error(safeError(err))
     } finally {
         try { callbacks?.cleanup() } finally {

@@ -1,11 +1,10 @@
 // Deliberately import-only. The nightly worker NEVER imports this module.
-// A separately reviewed, exclusive setup controller supplies the pinned clients,
+// The separate fixed manual setup CLI supplies the pinned clients,
 // protected scope and a freshly published Ghost file. No argv/env, discovery,
 // connection construction, timers, PAUSE clearing, executor, or source DML.
 import { bindPilotManifest } from './retention-pilot-manifest.js'
-import type { PrismaClient } from '../lib/generated/index.js'
 import { loadLargeCampaignPlan, type LargeSnapshotInput } from '../service/newsletter-retention-large-snapshot.js'
-import { persistLargePlan, readLargeJournal } from '../service/newsletter-retention-large-journal.js'
+import { persistLargePlan, readLargeJournal, type JournalDatabase } from '../service/newsletter-retention-large-journal.js'
 import { ATTESTED_HEADER, verifyPlanHeader } from '../service/newsletter-retention-large-plan.js'
 import { campaignFits } from '../service/newsletter-retention-campaign-budget.mjs'
 
@@ -28,7 +27,7 @@ export async function inspectPilotSeal(input: Input) {
 }
 // Separate approval of the exact digest is mandatory; this call regenerates the
 // full seal, then inserts only journal rows. No retries on conflict or lost ACK.
-export async function recordApprovedPilotSeal(input: Input, writer: PrismaClient, approvedPlanSha256: string) {
+export async function recordApprovedPilotSeal(input: Input, writer: JournalDatabase, approvedPlanSha256: string) {
     check(input.proxy !== writer && typeof approvedPlanSha256 === 'string' && approvedPlanSha256.length === 64 && !/[^0-9a-f]/.test(approvedPlanSha256))
     const plan = await snapshot(input,approvedPlanSha256)
     check(plan.planSha256 === approvedPlanSha256)

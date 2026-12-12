@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import type { Prisma } from '../../lib/generated/index.js'
+import { SealedResidualDrift } from '../../service/newsletter-retention-large-proof'
 import { assertLargeResidual, prepareLargeParts } from '../../service/newsletter-retention-large-residual'
 import { sealAttestedPlan } from '../../service/newsletter-retention-large-plan'
 
@@ -74,7 +75,15 @@ describe('indexed residual read view', () => {
         ['N',{typeHex:hex('failed')}], ['N',{eventTime:'2020-01-02T00:00:00.001000Z'}],
     ] as const)('rejects equal counts with changed %s bytes, age or ownership', async (t,change) => {
         const {tx} = fixture(0, q => isProjection(q.sql,t) ? [{ ...wire[t], ...change }] : undefined)
-        await expect(assertLargeResidual(tx, plan, 0)).rejects.toThrow('residual rejected')
+        await expect(assertLargeResidual(tx, plan, 0)).rejects.toBeInstanceOf(SealedResidualDrift)
+    })
+    it('does not conflate unreadable metadata or a malformed source projection with observed drift', async () => {
+        for (const hook of [(q:Query) => q.sql.includes('information_schema.COLUMNS') ? [] : undefined,
+            (q:Query) => isProjection(q.sql,'M') ? [{}] : undefined,
+            (q:Query) => { if (isProjection(q.sql,'M')) throw Error('large campaign residual rejected') }]) {
+            const {tx} = fixture(0,hook)
+            await expect(assertLargeResidual(tx,plan,0)).rejects.not.toBeInstanceOf(SealedResidualDrift)
+        }
     })
     it.each([['N','n',nid], ['M','m',mid], ['E','e','err']] as const)('probes globally for former %s identities and collisions even after the owner has gone', async (t,id,logical) => {
         const {tx,calls} = fixture(4, q => q.sql.startsWith('WITH retained') && q.values.includes(hex(id)) ? [{ drift:1 }] : undefined)
@@ -114,11 +123,16 @@ describe('indexed residual read view', () => {
 describe('current-parent guard and immediate independent readback', () => {
     it.each(['M','E','N'] as const)('rejects a new %s key or equal-count replacement before any DELETE', async t => {
         for (const [n,keysSha] of [[2, null], [1, sha('substitute')]]) {
-            const {tx,calls} = fixture(0, q => q.sql.includes(' AS keysSha') && q.sql.includes(table[t] + ' AS t FORCE INDEX') ? [{ n, keysSha }] : undefined)
-            await expect(compiled.remove(tx,1)).rejects.toThrow('residual rejected')
+            const {tx,calls} = fixture(0, q => q.sql.includes(' AS keysSha') && q.sql.includes(table[t] + ' AS t FORCE INDEX') ? [{ n, keysSha, cap:2_000_000 }] : undefined)
+            await expect(compiled.remove(tx,1)).rejects.toBeInstanceOf(SealedResidualDrift)
             expect(calls.at(-1)?.sql).toContain('ORDER BY BINARY k.id DESC'); expect(calls.at(-1)?.values).toEqual([hex(parent),2])
             expect(calls.some(q => q.sql.startsWith('DELETE') || q.sql.includes('OFFSET 100000'))).toBe(false)
         }
+    })
+    it('does not diagnose a truncated membership hash as changed rows', async () => {
+        const {tx,calls} = fixture(0, q => q.sql.includes(' AS keysSha') ? [{n:1,keysSha:sha('truncated'),cap:16}] : undefined)
+        await expect(compiled.remove(tx,1)).rejects.not.toBeInstanceOf(SealedResidualDrift)
+        expect(calls.some(q => q.sql.startsWith('DELETE'))).toBe(false)
     })
     it('matches the independent binary-PK suffix after multiple parts without mixing parent keys', async () => {
         const parents = [parent, 'z-other']

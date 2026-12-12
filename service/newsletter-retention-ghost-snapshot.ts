@@ -82,7 +82,7 @@ function parse(bytes: Buffer, pins: Pins, now: Date): { snapshot: GhostSnapshot;
         if (openedAt !== null) totals.opened++
         return { digest: row.digest, deliveredAt, failedAt, openedAt }
     })
-    for (const k of fields) check(totals[k] === value.totals[k] && totals[k] === pins.expected[k])
+    for (const k of fields) check(totals[k] === value.totals[k])
     return { snapshot: { recipients, totals }, readAtUtc: new Date(readAt).toISOString() }
 }
 
@@ -110,10 +110,17 @@ async function capture(path: string): Promise<Buffer> {
     }
 }
 
-export async function readGhostSnapshotFile(path: string, pins: Pins, now?: Date): Promise<{snapshot: GhostSnapshot; readAtUtc: string; sha256: string}> {
+export async function readGhostSnapshotFile(path: string, pins: Pins, now?: Date,
+    proof?: { after: Date; onTotalsMismatch?: () => void }): Promise<{snapshot: GhostSnapshot; readAtUtc: string; sha256: string}> {
     try {
         const bytes = await capture(path)
-        return { ...parse(bytes, pins, now ?? new Date()), sha256: createHash('sha256').update(bytes).digest('hex') }
+        const file = parse(bytes, pins, now ?? new Date())
+        if (!fields.every(k => file.snapshot.totals[k] === pins.expected[k])) {
+            // A stale, unpinned, malformed or internally inconsistent file is not proof of changed data.
+            if (proof && Date.parse(file.readAtUtc) > proof.after.getTime()) proof.onTotalsMismatch?.()
+            throw new Error(refusal)
+        }
+        return { ...file, sha256: createHash('sha256').update(bytes).digest('hex') }
     } catch {
         // Neither filesystem errors (path) nor JSON errors (source snippets) are safe to forward.
         throw new Error(refusal)

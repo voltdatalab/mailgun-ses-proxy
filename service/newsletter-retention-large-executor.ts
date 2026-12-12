@@ -2,15 +2,17 @@ import { channel } from 'node:diagnostics_channel'
 import type { Prisma, PrismaClient } from '../lib/generated/index.js'
 import { readGhostSnapshotFile } from './newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from './newsletter-retention-ghost-state.mjs'
-import { applyLargeJournalPart, closeLargeJournal, journalStorage, JournalCommitUnknown, assertLargePartJournalTx, pinLargeJournalPlan, readLargeJournalTx, suspendLargeJournal,
+import { applyLargeJournalPart, closeLargeJournal, journalStorage, JournalCommitUnknown, JournalPlanSuspended, assertLargePartJournalTx, pinLargeJournalPlan, readLargeJournalTx, suspendLargeJournal,
     type FinalGhostSource, type JournalDatabase, type JournalSnapshot } from './newsletter-retention-large-journal.js'
 import { campaignDriverCode } from './newsletter-retention-diagnostic.mjs'
 import { admitLargeCounts, ATTESTED_HEADER, type LargePlanScope } from './newsletter-retention-large-plan.js'
+import { SealedResidualDrift } from './newsletter-retention-large-proof.js'
 import { assertLargeResidual, prepareLargeParts } from './newsletter-retention-large-residual.js'
 
 // Invocation-local policy. Under a writer lock: only bounded local lease/PAUSE and clock checks.
 export type PilotHooks = {
     scope(scope: Required<LargePlanScope>, domain: string): void
+    refuse(reason: 'plan_suspended' | 'ghost_mismatch' | 'sealed_residual_drift'): never
     gate(): Promise<void>
     admit(kind: 'part' | 'close' | 'close_write', rows: number): boolean
     start(kind: 'part' | 'close'): void
@@ -123,7 +125,15 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
                     await tx.$queryRaw`SELECT ordinal FROM NewsletterRetentionLargeJournal LIMIT 0`
                     await journalStorage(tx)
                 }
-                const out = await fn(tx)
+                const out = await fn(tx).catch((error: unknown) => {
+                    // Observe the failed proof inside this transaction, before journal
+                    // sanitization; stop-only views must not override the original cause.
+                    if (pilot && !handlingFailure) {
+                        if (error instanceof SealedResidualDrift) pilot.refuse('sealed_residual_drift')
+                        if (error instanceof JournalPlanSuspended) pilot.refuse('plan_suspended')
+                    }
+                    throw error
+                })
                 finished = true
                 return out
             }, options).catch((error: unknown) => {
@@ -149,6 +159,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
             last = s // trusted seal/identity available even when the residual proof fails
             if (mode !== 'stop') {
                 admitLargeCounts(header.scope.expected) // legacy seals remain inspectable, not executable above the tested ceiling
+                if (mode === 'progress' && s.state === 'suspended') pilot?.refuse('plan_suspended')
                 check(header.domain === ATTESTED_HEADER && header.scope.manifestSha256 === manifestSha256 && (mode === 'reconcile' || s.state !== 'suspended'))
                 await assertLargeResidual(tx, s.plan, s.receipts.length)
             }
@@ -169,10 +180,14 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
         let point = await view('progress'), s = point.snapshot
         confirmed = s
         const plan = pinLargeJournalPlan(s.plan), scope = JSON.parse(plan.headerJson).scope
+        const ghostMismatch = () => pilot?.refuse('ghost_mismatch')
         async function freshGhost(after: Date) {
             check(ghost.pins.campaignSha256 === scope.campaignSha256)
-            const file = await readGhostSnapshotFile(await ghost.collect(), ghost.pins)
-            check(Date.parse(file.readAtUtc) > after.getTime() && ghostStateSha256(ghost.pins, file.snapshot) === scope.ghostStateSha256)
+            const file = await readGhostSnapshotFile(await ghost.collect(), ghost.pins, undefined, {after,onTotalsMismatch:ghostMismatch})
+            check(Date.parse(file.readAtUtc) > after.getTime())
+            if (ghostStateSha256(ghost.pins, file.snapshot) !== scope.ghostStateSha256) {
+                ghostMismatch(); throw new Error('large executor refused')
+            }
         }
         await freshGhost(point.at); await active()
         if (s.state === 'closed') {
@@ -252,6 +267,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
                 pilot?.start('close')
                 try {
                     const evidence = await closeLargeJournal(lane(writer,true,false,'close'), primary, plan, ghost, s, {
+                        onGhostMismatch:ghostMismatch,
                         beforeDispatch: async () => { await pilot?.gate(); await beforeDml() },
                         beforeDml:async () => { await beforeDml(); dispatchDml() }, stop:preDmlStop,
                     })

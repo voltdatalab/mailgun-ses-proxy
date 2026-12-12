@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { Prisma, type PrismaClient } from '../lib/generated/index.js'
+import type { JournalDatabase } from './newsletter-retention-large-journal.js'
+import { Prisma } from '../lib/generated/index.js'
 import { readGhostSnapshotFile } from './newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from './newsletter-retention-ghost-state.mjs'
 import { admitLargeCounts, normalizePartSize, sealAttestedPlan, type LargePlanScope } from './newsletter-retention-large-plan.js'
@@ -8,7 +9,7 @@ type Tx = Pick<Prisma.TransactionClient, '$queryRaw'>
 type GhostPins = Parameters<typeof readGhostSnapshotFile>[1]
 type Ghost = Awaited<ReturnType<typeof readGhostSnapshotFile>>['snapshot']
 export type LargeSnapshotInput = {
-    proxy: Pick<PrismaClient, '$transaction'>
+    proxy: JournalDatabase<Prisma.TransactionClient>
     scope: LargePlanScope
     ghost: { path: string; pins: GhostPins }
     /** Only preparation uses a fresh manifest; nightly resumes the fixed journal. */

@@ -190,7 +190,9 @@ export function reportParts(summary) {
     const lines = ['Núcleo retention', project(summary)]
     if (['simulate','simulation','apply'].includes(summary?.mode)) lines.push(`mode=${summary.mode}`)
     // Never echo an unknown option or warning key/value from the environment.
-    if (summary?.warnings?.invalid_large_pilot_flag === 1) lines.push('warnings: invalid_large_pilot_flag=1')
+    for (const warning of ['invalid_large_pilot_flag','large_pilot_requires_apply']) {
+        if (summary?.warnings?.[warning] === 1) lines.push(`warnings: ${warning}=1`)
+    }
     const reasons = new Map()
     function addReason(reason, n) {
         const key = safeStatus(reason), next = (reasons.get(key) ?? 0) + n
