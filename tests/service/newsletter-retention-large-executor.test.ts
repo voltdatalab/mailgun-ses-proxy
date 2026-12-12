@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PrismaClient } from '../../lib/generated/index.js'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
 import { executeLargePlan, partReadbackComplete } from '../../service/newsletter-retention-large-executor.js'
+import { pilotWindow } from '../../scripts/retention-pilot-live.mjs'
+import { pilotUsefulMs } from '../../service/newsletter-retention-campaign-budget.mjs'
 import { runLargePilotNight, type PilotGate, type PilotOptions } from '../../service/newsletter-retention-large-pilot.js'
 import { partStateHash, sealAttestedPlan } from '../../service/newsletter-retention-large-plan.js'
 import { JournalCommitUnknown, applyLargeJournalPart, persistLargePlan, readLargeJournal, resumeLargeJournal, suspendLargeJournal } from '../../service/newsletter-retention-large-journal.js'
@@ -465,10 +467,10 @@ describe('large pilot policy over the single-lane executor', () => {
     }, 60_000)
     it.each(['Ghost','admission gate','pre-DML','short caller window'] as const)('charges the entire monotonic session including %s and returns a verified zero-DML partial', async when => {
         const f = await pilotFixture(), collect = f.ghost.collect.getMockImplementation()!, del = deleteLargePart.getMockImplementation()!
-        if (when === 'Ghost') f.ghost.collect.mockImplementationOnce(async () => { f.time.ms = 899_999; return collect() })
-        if (when === 'admission gate') f.gate.mockResolvedValueOnce(f.sample).mockImplementationOnce(async () => { f.time.ms = 899_999; return f.sample })
-        if (when === 'short caller window') f.options.deadlineMs = 10
-        if (when === 'pre-DML') deleteLargePart.mockImplementationOnce(async (...args) => { f.time.ms = 899_999; await args[2]?.(); return del(...args) })
+        if (when === 'Ghost') f.ghost.collect.mockImplementationOnce(async () => { f.time.ms = pilotUsefulMs-1_000; return collect() })
+        if (when === 'admission gate') f.gate.mockResolvedValueOnce(f.sample).mockImplementationOnce(async () => { f.time.ms = pilotUsefulMs-1_000; return f.sample })
+        if (when === 'short caller window') f.options.deadlineMs = 1_000
+        if (when === 'pre-DML') deleteLargePart.mockImplementationOnce(async (...args) => { f.time.ms = pilotUsefulMs-1_000; await args[2]?.(); return del(...args) })
         const result = await f.pilot()
         expect(result).toMatchObject({status:'partial',state:'partial_verified',reason:'time_budget',rows:0,parts:0})
         expect(f.w.state.journal.every(r => r.status === (r.ordinal ? 'pending' : 'open'))).toBe(true)
@@ -476,7 +478,7 @@ describe('large pilot policy over the single-lane executor', () => {
     })
     it('stops cleanly even with every part committed if close preflight used the remaining admission time', async () => {
         const f = await pilotFixture(), collect = f.ghost.collect.getMockImplementation()!
-        f.ghost.collect.mockImplementationOnce(collect).mockImplementationOnce(async () => { f.time.ms = 899_999; return collect() })
+        f.ghost.collect.mockImplementationOnce(collect).mockImplementationOnce(async () => { f.time.ms = pilotUsefulMs-1_000; return collect() })
         expect(await f.pilot()).toMatchObject({status:'partial',state:'partial_verified',parts:10,rows:10,reason:'time_budget',closeMs:null})
         expect(f.w.state.journal[0].status).toBe('open')
         expect(await f.pilot()).toMatchObject({status:'completed',state:'closed',parts:0,rows:0,closeMs:0})
@@ -485,14 +487,15 @@ describe('large pilot policy over the single-lane executor', () => {
         const f = await pilotFixture(), del = deleteLargePart.getMockImplementation()!
         deleteLargePart.mockImplementationOnce(async (...args) => { await del(...args); throw Object.assign(Error('private'),{code:'P2010',meta:{code:String(errno)}}) })
         f.control.pause.mockRejectedValue(Error('private')); f.flags.loseSuspendAck = true
-        expect(await f.pilot()).toMatchObject({status:'halted',state:'unknown',reason:'lock_error',rows:0,parts:0,pauseVerified:false})
+        expect(await f.pilot()).toMatchObject({status:'halted',state:'unknown',reason:'lock_error',rows:0,parts:0,pauseVerified:false,
+            backlogStart:1000,waits:null,backlogEnd:null,backlogNet:null})
         expect(f.w.state.present.has('M:b:m0')).toBe(true); expect(deleteLargePart).toHaveBeenCalledOnce()
     })
     it.each([true,false])('unknown ACK never advances; only a reconciled prefix contributes a new part (reconciled=%s)', async reconcile => {
         const f = await pilotFixture(); f.flags.loseNextPartAck = true
         if (!reconcile) vi.mocked(assertLargeResidual).mockResolvedValueOnce(undefined).mockRejectedValue(Error('private'))
         expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',reason:'commit_unknown',rows:reconcile ? 1:0,parts:reconcile ? 1:0,
-            prefixReconciled:reconcile,partMaxMs:null,pauseVerified:true})
+            prefixReconciled:reconcile,partMaxMs:null,pauseVerified:true,waits:null,backlogEnd:null,backlogNet:null})
         expect(deleteLargePart).toHaveBeenCalledOnce()
     })
     it('never counts a newly ACKed part before independent readback or trusts a lookalike commit error from that read', async () => {
@@ -500,7 +503,7 @@ describe('large pilot policy over the single-lane executor', () => {
         // Part 2 ends parent B (full readback); part 3 is local again.
         readPart.mockReset().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new JournalCommitUnknown(f.plan.planSha256,3,null))
         const report = await f.pilot()
-        expect(report).toMatchObject({status:'halted',reason:'executor',state:'suspended',parts:2,rows:2,prefixReconciled:false})
+        expect(report).toMatchObject({status:'halted',reason:'executor',state:'suspended',parts:2,rows:2,prefixReconciled:false,waits:null,backlogEnd:null,backlogNet:null})
         expect(f.w.state.journal.filter(r => r.status === 'committed')).toHaveLength(3)
     })
     it('re-admits with a fresh gate even after a green post-part gate; no pilot timing enters the global fixture channel', async () => {
@@ -518,15 +521,65 @@ describe('large pilot policy over the single-lane executor', () => {
     })
     it('close writer repeats the time check immediately before its UPDATE', async () => {
         const f = await pilotFixture()
-        f.hooks.beforeWrite = (_,opts) => { if (opts.timeout === 30_000) f.time.ms = 899_999 }
+        f.hooks.beforeWrite = (_,opts) => { if (opts.timeout === 30_000) f.time.ms = pilotUsefulMs-1_000 }
         expect(await f.pilot()).toMatchObject({status:'partial',state:'partial_verified',reason:'time_budget',closeMs:null,parts:10})
         expect(f.w.transactions.filter(tx=>tx.sql.some(q=>q.includes("SET status = 'closed'")))).toHaveLength(0)
         expect(f.w.state.journal[0].status).toBe('open')
     })
+    it.each(['part','close'] as const)('wall expiry at the last %s DML guard refuses even while monotonic time is green', async kind => {
+        const f = await pilotFixture(), day = '2026-01-03', start = Date.parse(day+'T12:00:00Z'), expiresMs = start+600_000
+        let wall = start
+        Object.assign(f.options,pilotWindow({day,expiresMs,deadlineMs:pilotUsefulMs,nowMs:() => f.time.ms,utcNow:() => wall}))
+        expect(f.options.deadlineMs).toBe(600_000)
+        if (kind === 'part') {
+            const del = deleteLargePart.getMockImplementation()!
+            deleteLargePart.mockImplementationOnce(async (...args) => { wall = expiresMs; await args[2]!(); return del(...args) })
+        } else {
+            f.w.absentResidual = () => { wall = expiresMs; return false } // during writer-side retained-key proof
+        }
+        expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',reason:'executor',pauseVerified:true,parts:kind === 'part' ? 0 : 10})
+        expect(wall).toBe(expiresMs); expect(f.time.ms).toBe(0)
+        expect(f.w.transactions.flatMap(t => t.sql).some(q => q.includes("SET status = 'closed'"))).toBe(false)
+        if (kind === 'part') expect(f.w.state.present.has('M:b:m0')).toBe(true)
+    })
+    it('observes PAUSE first established inside the close writer proof; never issues the closed UPDATE', async () => {
+        const f = await pilotFixture()
+        f.w.absentResidual = () => { f.flags.paused = true; return false }
+        expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',reason:'paused',pauseVerified:true,parts:10})
+        expect(f.w.probes.length).toBeGreaterThan(0)
+        expect(f.w.transactions.flatMap(t => t.sql).some(q => q.includes("SET status = 'closed'"))).toBe(false)
+        expect(f.w.state.journal[0].finalEvidenceJson).toBeNull()
+    })
+    it('records a part independently verified at the deadline, halts, and never dispatches its successor', async () => {
+        const f = await pilotFixture(), read = readPart.getMockImplementation()!
+        f.options.deadlineMs = 600_000
+        readPart.mockImplementationOnce(async (...args) => { await read(...args); f.time.ms=600_000 })
+        expect(await f.pilot()).toMatchObject({status:'halted',reason:'executor',state:'suspended',parts:1,rows:1,pauseVerified:true})
+        expect(deleteLargePart).toHaveBeenCalledOnce(); expect(f.gate).toHaveBeenCalledTimes(2)
+        expect(f.w.state.journal.filter(r => r.status === 'committed')).toHaveLength(1)
+    })
+    it.each(['green gate','partial cleanup'] as const)('overrun during %s halts instead of returning a clean time partial', async phase => {
+        const f = await pilotFixture(); f.options.deadlineMs = 600_000
+        if (phase === 'green gate') f.gate.mockResolvedValueOnce(f.sample).mockImplementationOnce(async () => { f.time.ms=600_000; return f.sample })
+        else {
+            f.time.ms=599_000 // still time to prove a clean partial, but not to admit the first part
+            f.disconnect.mockImplementationOnce(async () => { f.time.ms=600_001 })
+        }
+        expect(await f.pilot()).toMatchObject({status:'halted',reason:'executor',state:'suspended',parts:0,pauseVerified:true})
+        expect(deleteLargePart).not.toHaveBeenCalled()
+        expect(f.w.transactions.some(t => t.options.timeout === 7_000)).toBe(false)
+    })
+    it('exhausted reconciliation tail keeps PAUSE and reports uncertainty rather than dispatching a late fence', async () => {
+        const f = await pilotFixture(); f.options.deadlineMs = 600_000
+        f.gate.mockResolvedValueOnce(f.sample).mockImplementationOnce(async () => { f.time.ms=600_000; return f.sample })
+        f.hooks.beforeRead = () => { if (f.flags.paused) f.time.ms=630_000 } // time spent acquiring the stop view
+        expect(await f.pilot()).toMatchObject({status:'halted',reason:'executor',state:'unknown',parts:0,pauseVerified:true,prefixReconciled:false})
+        expect(f.w.transactions).toHaveLength(0); expect(f.w.state.journal[0].status).toBe('open')
+    })
     it('does not turn a lost close ACK into success or count the close as a part', async () => {
         const f = await pilotFixture(); f.flags.loseCloseAck = true
         expect(await f.pilot()).toMatchObject({status:'halted',state:'closed',reason:'commit_unknown',rows:10,parts:10,
-            prefixReconciled:true,pauseVerified:true,closeMs:null})
+            prefixReconciled:true,pauseVerified:true,closeMs:null,waits:null,backlogEnd:null,backlogNet:null})
     })
     it('does not claim timely completion if final cleanup overruns even the reserved tail', async () => {
         const f = await pilotFixture()

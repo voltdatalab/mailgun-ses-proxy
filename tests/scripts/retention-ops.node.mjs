@@ -65,6 +65,15 @@ test('rejects wrong scope, wrong identity, absent or invalid DB evidence; SQS st
     const gate = await f.run(); assert.equal(gate.ok,false); assert.equal(gate.database.recentBatches,2); assert.equal(gate.reasons.length,7); assert(!JSON.stringify(gate).includes('secret-host'))
 })
 
+test('pinned read exposes only a structured MySQL lock refusal; text and arbitrary errnos are not evidence', async () => {
+    for (const [err,reason] of [[{errno:1205},'lock_error'],[{meta:{driverAdapterError:{cause:{originalCode:'1213'}}}},'lock_error'],
+        [{errno:1062,message:'private 1213'},'database_unavailable'],[Error('private 1205'),'database_unavailable']]) {
+        const f=gateFixture(); f.proxy.query=()=>{throw err}
+        const result=await f.run(); assert.equal(result.ok,false); assert.deepEqual(result.reasons,[reason]); assert.equal(result.database,null)
+        assert.equal(f.commands.length,6); assert.doesNotMatch(JSON.stringify(result),/1213|1205|private/)
+    }
+})
+
 test('Prisma parameter bindings and MariaDB server pin', async () => {
     const f = gateFixture(); f.env.NUCLEO_PROXY_SERVER_UUID=f.row.serverIdentity='mariadb:1:fixture'; delete f.proxy.query
     let calls=0; f.proxy.$queryRawUnsafe = (sql, arg) => { calls++; assert.match(sql, /@@server_id, ':', @@hostname/); assert.equal(arg,site); return [f.row] }

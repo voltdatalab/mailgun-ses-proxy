@@ -1,4 +1,4 @@
-import { campaignFits } from './newsletter-retention-campaign-budget.mjs'
+import { campaignFits, pilotReconcileMs, pilotUsefulMs } from './newsletter-retention-campaign-budget.mjs'
 import { campaignDriverCode } from './newsletter-retention-diagnostic.mjs'
 import { executeLargePlan, LargeExecutorStopped, type LargeExecutorOptions, type PilotHooks } from './newsletter-retention-large-executor.js'
 import { closeBudgetMs, partBudgetMs } from './newsletter-retention-large-journal.js'
@@ -10,18 +10,24 @@ export type PilotOptions = Omit<LargeExecutorOptions, 'maxParts' | 'pilot'> & {
     campaignSha256: string; proxyPins: Pick<LargePlanScope, 'siteId' | 'databaseName' | 'serverUuid'>
     /** From the independent campaign approval, not decoded from the supplied plan. */
     expectedCounts: LargePlanScope['expected']
+    authorized?: () => boolean // local, synchronous wall-clock authorization; never a network observation
     gate: () => Promise<PilotGate>; nowMs?: () => number; deadlineMs?: number // absolute on the same monotonic clock
 }
-export type PilotReport = {
+export type MeasuredPilotReport = {
     mode: 'pilot'; status: 'completed' | 'halted' | 'partial'; state: 'partial_verified' | 'closed' | 'suspended' | 'unknown'
     reason: PilotGateReason | 'row_budget' | 'time_budget' | 'scope' | 'executor' | 'commit_unknown'
     parts: number; rows: number; partP95Ms: number | null; partMaxMs: number | null; closeMs: number | null
     waits: number | null; backlogStart: number | null; backlogEnd: number | null; backlogNet: number | null
     pauseVerified: boolean; prefixReconciled: boolean; quarantineWriter: boolean
 }
+export type PilotReport = MeasuredPilotReport | {
+    mode:'pilot'; status:'halted'; state:'unknown'; reason:'receipt_unknown'; parts:null; rows:null
+    partP95Ms:null; partMaxMs:null; closeMs:null; waits:null; backlogStart:null; backlogEnd:null; backlogNet:null
+    pauseVerified:boolean; prefixReconciled:false; quarantineWriter:false
+}
 const gates = new Set<PilotGateReason>(['ok','queue','ingestion','latency','lock_wait','lock_error','telemetry','paused'])
 const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
-const wallBudget = 15 * 60_000, rowBudget = 10_000, gateMs = 10_000, ghostMs = 30_000, disposeMs = 5_000
+const rowBudget = 10_000, gateMs = 10_000, ghostMs = 30_000, disposeMs = 5_000
 // Budget the independent part/close readback, a full final proof, partial Ghost
 // collection, gates and disposal. A close additionally needs its pre-Ghost RR view.
 // This is admission, not a timer that abandons an in-flight writer or COMMIT.
@@ -47,16 +53,16 @@ async function bounded<T>(ms: number, fn: () => Promise<T>) {
  * queue/ingestion, send/create latency vs baseline, lock waits and 1205/1213.
  * Backlog is independently observed eligible rows (including arrivals); net is
  * START MINUS END, not rows deleted and not SQS depth. */
-export async function runLargePilotNight(options: PilotOptions): Promise<PilotReport> {
+export async function runLargePilotNight(options: PilotOptions): Promise<MeasuredPilotReport> {
     const { campaignSha256, manifestSha256, gate, nowMs = () => performance.now(), deadlineMs } = options
     const proxy = { ...options.proxyPins }, expected = options.expectedCounts && { ...options.expectedCounts }
-    const report: PilotReport = { mode:'pilot', status:'halted', state:'unknown', reason:'executor', parts:0, rows:0,
+    const report: MeasuredPilotReport = { mode:'pilot', status:'halted', state:'unknown', reason:'executor', parts:0, rows:0,
         partP95Ms:null, partMaxMs:null, closeMs:null, waits:null, backlogStart:null, backlogEnd:null, backlogNet:null,
         pauseVerified:false, prefixReconciled:false, quarantineWriter:false }
-    let failure: PilotReport['reason'] | undefined, budget: 'row_budget' | 'time_budget' | undefined
+    let failure: MeasuredPilotReport['reason'] | undefined, budget: 'row_budget' | 'time_budget' | undefined
     let previous = -Infinity, deadline = NaN, started = 0, sampled = false
     const samples: number[] = []
-    const fail = (reason: PilotReport['reason']): never => { failure ??= reason; throw new Error('pilot refused') }
+    const fail = (reason: MeasuredPilotReport['reason']): never => { failure ??= reason; throw new Error('pilot refused') }
     function clock() {
         const value = nowMs()
         if (!Number.isFinite(value) || value < 0 || value < previous) fail('telemetry')
@@ -68,9 +74,23 @@ export async function runLargePilotNight(options: PilotOptions): Promise<PilotRe
     try {
         const start = clock()
         if (deadlineMs !== undefined && (!Number.isFinite(deadlineMs) || deadlineMs < 0)) fail('telemetry')
-        deadline = Math.min(start + wallBudget, deadlineMs ?? Infinity)
+        deadline = Math.min(start + pilotUsefulMs, deadlineMs ?? Infinity)
     } catch { failure = 'telemetry' }
+    function useful() {
+        if (failure) fail(failure)
+        const remaining = deadline - clock()
+        if (!(remaining > 0) || (options.authorized && options.authorized() !== true)) fail('executor')
+        return remaining
+    }
+    let recoveryEnd: number | undefined
+    function recovery() {
+        const at = clock()
+        recoveryEnd ??= Math.min(at,deadline) + pilotReconcileMs
+        if (!(at < recoveryEnd)) throw new Error('pilot recovery exhausted')
+        return recoveryEnd - at
+    }
     const hooks: PilotHooks = {
+        useful, recovery,
         scope(s, domain) {
             try { admitLargeCounts(s.expected) } catch { fail('scope') }
             if (!(domain === ATTESTED_HEADER && s.partSize === 100 && s.campaignSha256 === campaignSha256 && s.manifestSha256 === manifestSha256
@@ -79,9 +99,9 @@ export async function runLargePilotNight(options: PilotOptions): Promise<PilotRe
                 && !campaignFits({ batches:s.expected.B, messages:s.expected.M, errors:s.expected.E, notifications:s.expected.N }))) fail('scope')
         },
         async gate() {
-            if (failure) fail(failure)
+            const available = useful()
             let reading: PilotGate
-            try { reading = await bounded(gateMs, gate) } catch (error) {
+            try { reading = await bounded(Math.min(gateMs, available), gate) } catch (error) {
                 report.waits = report.backlogEnd = null
                 return fail(['1205','1213'].includes(campaignDriverCode(error)) ? 'lock_error' : 'telemetry')
             }
@@ -95,35 +115,34 @@ export async function runLargePilotNight(options: PilotOptions): Promise<PilotRe
             if (ok === false && reason === 'lock_wait') fail('telemetry') // no positive wait observation
             if (ok === false && gates.has(reason) && reason !== 'ok') fail(reason)
             if (ok !== true || reason !== 'ok' || !count(waits) || !count(backlog)) fail('telemetry')
-            clock()
+            useful()
         },
         admit(kind, rows) {
+            const remaining = useful()
             if (report.rows + rows > rowBudget) budget = 'row_budget'
-            else if (deadline - clock() <= reserveMs[kind]) budget = 'time_budget'
+            else if (remaining <= reserveMs[kind]) budget = 'time_budget'
             return !budget
         },
         start() { started = clock() },
+        dispatched() {
+            // No pre-write observation describes the end of this part/close.
+            // Only a new gate endpoint covering the dispatch can restore it.
+            report.waits = report.backlogEnd = null
+        },
         verified(kind, rows) {
             if (kind === 'part') { report.parts++; report.rows += rows }
             const duration = Math.ceil(clock() - started)
             if (kind === 'part') samples.push(duration)
             else report.closeMs = duration
+            useful()
         },
         reconciledPart(rows) { report.parts++; report.rows += rows }, // only #40 full independent residual + receipt reconciliation
         dispose: fn => bounded(disposeMs, fn),
-        finished(state) {
-            if (clock() > deadline) {
-                // A late cleanup/ACK cannot undo closure or be reported as a
-                // clean budget partial. Latch and reconcile that executor overrun.
-                if (state === 'closed') fail('executor')
-                budget = 'time_budget'
-            }
-        },
     }
     try {
         const ghost = options.ghost
         const result = await executeLargePlan({ ...options, pilot:hooks, maxParts:Number.MAX_SAFE_INTEGER,
-            ghost:{ get pins() { return ghost.pins }, collect:() => bounded(ghostMs, () => ghost.collect()) } })
+            ghost:{ get pins() { return ghost.pins }, collect:() => bounded(Math.min(ghostMs,useful()), () => ghost.collect()) } })
         const closed = result.state === 'closed'
         report.status = closed ? 'completed' : 'partial'; report.state = closed ? 'closed' : 'partial_verified'
         report.reason = closed ? 'ok' : budget ?? 'executor'

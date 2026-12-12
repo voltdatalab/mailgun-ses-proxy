@@ -40,6 +40,21 @@ export function ghostSource(root, pins, spawn = spawnSync) {
         } catch { cleanup(); throw new Error('ghost_mismatch') }
     }}
 }
+// Pin the tighter wall-clock boundary ONCE onto the parent's monotonic
+// timeline. Re-read wall time locally on use: a forward step may revoke work
+// sooner; a backward step must never extend the original useful deadline.
+export function pilotWindow({day,expiresMs,deadlineMs,nowMs,utcNow = Date.now}) {
+    const at = nowMs(), wall = utcNow(), midnight = Date.parse(day+'T00:00:00.000Z') + 86_400_000
+    check(Number.isSafeInteger(expiresMs) && Number.isFinite(at) && Number.isFinite(deadlineMs) &&
+        Number.isSafeInteger(wall) && new Date(wall).toISOString().slice(0,10) === day)
+    const end = Math.min(midnight, expiresMs)
+    const until = Math.min(deadlineMs, at + (end-wall))
+    check(at < until)
+    return {deadlineMs:until, authorized() {
+        const current = utcNow()
+        return Number.isSafeInteger(current) && current >= wall && current < end
+    }}
+}
 // All inherited descriptors must still name their exact private object. A
 // missing/replaced claim or lock is NOT evidence that the worker can continue.
 export function workerControl(root,day,claimFd,batchFd) {
@@ -86,6 +101,9 @@ export function freshPilotGate({pool,env,root,approval,control,observe,telemetry
         // Sample telemetry AFTER the potentially slow DB/SQS query; never
         // reuse a cached green sample or substitute the queue count for backlog.
         const op = await observe(pool,approval.proxy.siteId,{env})
+        // A lock refusal from the pinned SQL read is sufficient to stop; don't
+        // lose it to a later telemetry timeout or imply we collected a gauge.
+        if (op.ok === false && op.reasons?.includes('lock_error')) return stop('lock_error')
         const t = await telemetry({root,approval})
         if (await control.isPaused()) return stop('paused')
         if (t.ok !== true) return t

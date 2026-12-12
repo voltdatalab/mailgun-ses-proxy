@@ -11,6 +11,8 @@ export type LargeSnapshotInput = {
     proxy: Pick<PrismaClient, '$transaction'>
     scope: LargePlanScope
     ghost: { path: string; pins: GhostPins }
+    /** Only preparation uses a fresh manifest; nightly resumes the fixed journal. */
+    manifestCreatedAtUtc?: string
     /** On replay, compare against this independently retained seal, not just counts. */
     priorPlanSha256?: string
 }
@@ -228,7 +230,7 @@ const emptyDigest = sha('')
 // The caller supplies independent scope/manifest and Ghost pins, NOT a list of candidate
 // rows. Replaying a fixed cutoff on an unchanged source yields the same seal; consumers
 // must compare the complete seal to their trusted prior seal, never just the four counts.
-export async function loadLargeCampaignPlan({ proxy, scope: supplied, ghost: suppliedGhost, priorPlanSha256 }: LargeSnapshotInput) {
+export async function loadLargeCampaignPlan({ proxy, scope: supplied, ghost: suppliedGhost, priorPlanSha256, manifestCreatedAtUtc }: LargeSnapshotInput) {
     try {
         const scope = structuredClone(supplied), ghost = structuredClone(suppliedGhost)
         scope.partSize = normalizePartSize(scope.partSize)
@@ -240,6 +242,10 @@ export async function loadLargeCampaignPlan({ proxy, scope: supplied, ghost: sup
         const cutoff = utc(scope.cutoffUtc)
         return await proxy.$transaction(async tx => {
             const { now, batchIndex, coll } = await verifySource(tx, scope, cutoff)
+            if (manifestCreatedAtUtc !== undefined) {
+                const age = now.getTime() - utc(manifestCreatedAtUtc).getTime()
+                check(age >= 0 && age < 86400_000)
+            }
             const { snapshot } = await readGhostSnapshotFile(ghost.path, ghost.pins, now)
             check(ghostStateSha256(ghost.pins, snapshot) === scope.ghostStateSha256)
             const plan = await selectAndSeal(tx, scope, cutoff, snapshot, batchIndex, coll)

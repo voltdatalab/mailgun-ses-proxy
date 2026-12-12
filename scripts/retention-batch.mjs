@@ -1,7 +1,7 @@
 import { closeSync, constants, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, rmdirSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { campaignFailure } from '../service/newsletter-retention-diagnostic.mjs'
-import { campaignFits, childTimeoutMs, workerBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
+import { campaignFits, childTimeoutMs, pilotControllerTailMs, pilotReconcileMs, pilotUsefulMs, workerBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
 
 const tables = ['batches', 'messages', 'errors', 'notifications']
 const ghostFields = ['recipients', 'delivered', 'failed', 'opened']
@@ -50,7 +50,7 @@ const preflightReasons = new Map([
 ])
 const queueRoles = ['newsletter', 'newsletterNotifications', 'transactionalNotifications']
 const gateReasons = new Set([...preflightReasons.values(), 'queue_busy', 'queue_gate', 'recent_batches',
-    'database_unavailable', 'queue_config_invalid', 'newsletter_nonempty', 'newsletter_notifications_over_limit',
+    'database_unavailable', 'lock_error', 'queue_config_invalid', 'newsletter_nonempty', 'newsletter_notifications_over_limit',
     ...queueRoles.flatMap(k => [`${k}_unavailable`, `${k}Dlq_unavailable`, `${k}Dlq_nonempty`]),
     'operational_gate_failed', 'ghost_read_failed', 'ghost_unavailable', 'ghost_mismatch', 'count_drift', 'too_recent', 'ambiguous_scope', 'scope_mismatch'])
 const manifestReasons = new Set(['not_eligible', 'out_of_scope', 'ambiguous', 'orphan', 'unmatched', 'oversize',
@@ -128,23 +128,35 @@ export async function runPilotBatch({root, execute, report, retainRunning = () =
         const at = now(), wall = utcNow(), day = new Date(wall).toISOString().slice(0,10)
         // Never spend a second day's quota under yesterday's fence. Leave tail
         // for disconnect, protocol delivery, topic report and systemd teardown.
-        const deadlineMs = Math.floor(Math.min(workerBudgetMs-60_000, at+15*60_000, at+Date.parse(day+'T00:00:00Z')+86_400_000-wall-60_000))
+        const tail = pilotReconcileMs + pilotControllerTailMs
+        const deadlineMs = Math.floor(Math.min(workerBudgetMs-tail, at+pilotUsefulMs, at+(Date.parse(day+'T00:00:00Z')+86_400_000-wall)-tail))
         if (!Number.isFinite(at) || at < 0 || deadlineMs <= at) return stop('halted','worker_budget_exceeded')
         claimPath = `/proc/self/fd/${pc.fd}/PILOT-NIGHT-${day}`
         try { claimFd = openSync(claimPath,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600) }
         catch (e) { if (e.code !== 'EEXIST') throw e; return stop('halted','pilot_night_claimed') }
         fsyncSync(claimFd); fsyncSync(pc.fd)
         const control = {isPaused:async () => paused(pc.target), pause:async () => pause()}
+        const {checkPilotReport,pilotNotLaunched} = await import('./retention-pilot-dispatch.mjs')
         if (await control.isPaused()) return stop('paused','pause_present')
-        if (now() >= deadlineMs || new Date(utcNow()).toISOString().slice(0,10) !== day) return stop('halted','worker_budget_exceeded')
+        if (!(now() < deadlineMs) || new Date(utcNow()).toISOString().slice(0,10) !== day) return stop('halted','worker_budget_exceeded')
         summary.attempted = 1
-        const pilot = await execute({control,nowMs:now,deadlineMs,day,claimFd,batchFd})
+        summary.parts = summary.rows = null // cannot infer effects without the worker's canonical receipt
+        let pilot
+        try { pilot = await execute({control,nowMs:now,deadlineMs,day,claimFd,batchFd}) } catch (error) {
+            if (error !== pilotNotLaunched) throw error
+            summary.attempted = summary.parts = summary.rows = 0
+            pause(); summary.pauseVerified = paused(pc.target)
+            return stop('halted','worker_not_launched') // claim remains spent
+        }
         // The fixed worker's receipt is a strict projection, including the
         // service result on a verified stop. Never forward a raw exception.
-        const {checkPilotReport} = await import('./retention-pilot-dispatch.mjs')
         summary.pilot = checkPilotReport(pilot) // immutable worker evidence, even if a later cleanup or report fails
         Object.assign(summary,summary.pilot)
         requireThat(matchesFd(claimPath,claimFd) && ownedEmptyLock())
+        if (summary.status !== 'halted' && !(now() < deadlineMs && new Date(utcNow()).toISOString().slice(0,10) === day)) {
+            stop('halted','executor')
+            if (summary.state === 'partial_verified') summary.state = 'unknown'
+        }
         if (summary.status === 'halted') pause()
         if (paused(pc.target)) {
             summary.pauseVerified = true
@@ -154,8 +166,9 @@ export async function runPilotBatch({root, execute, report, retainRunning = () =
     }
     try {
         try { await run() } catch {
-            stop('halted',summary.attempted ? 'pilot_execution_failed' : 'control_path_failed')
-            if (owns) try { pause(); summary.pauseVerified = paused(pc.target) } catch { /* retain BATCH */ }
+            stop('halted',summary.pilot?.status === 'halted' ? summary.pilot.reason : summary.attempted ? 'pilot_execution_failed' : 'control_path_failed')
+            summary.pauseVerified = false // a prior worker observation isn't verification of the controller's latch
+            if (owns && !retain) try { pause(); summary.pauseVerified = paused(pc.target) } catch { /* retain BATCH */ }
         }
         try { await report(structuredClone(summary)) } catch {
             if (owns) try { pause() } catch { /* retain BATCH */ }

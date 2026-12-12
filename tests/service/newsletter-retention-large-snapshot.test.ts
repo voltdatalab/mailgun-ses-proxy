@@ -3,6 +3,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { PrismaClient } from '../../lib/generated/index.js'
+import { inspectPilotSeal, recordApprovedPilotSeal } from '../../scripts/retention-pilot-preseal'
 import { loadLargeCampaignPlan, type LargeSnapshotInput } from '../../service/newsletter-retention-large-snapshot'
 import { verifySealedPlan } from '../../service/newsletter-retention-large-plan'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
@@ -104,6 +106,34 @@ async function fixture() {
 }
 
 describe('large campaign snapshot loader (injected proxy, synthetic Ghost file)', () => {
+    it('inspects the byte-bound five-parent selection and refuses same-count key drift on publication before INSERT',async()=>{
+        const f=await fixture()
+        for (let i=2;i<=5;i++) {
+            f.rows[B].push({...f.rows[B][0],id:`b-${i}`})
+            f.rows[M].push({...f.rows[M][0],id:`m-${i}`,newsletterBatchId:`b-${i}`,messageId:`msg-${i}`})
+        }
+        const createdAtUtc='2026-01-01T00:00:00.000Z'
+        const scope={...f.scope,cutoffUtc:new Date(Date.parse(createdAtUtc)-90*86400_000).toISOString(),expected:{B:5,M:5,E:1,N:1},partSize:100 as const}
+        const raw=JSON.stringify({version:1,siteId:scope.siteId,databaseName:scope.databaseName,serverUuid:scope.serverUuid,
+            createdAtUtc,cutoffUtc:scope.cutoffUtc,campaigns:[{campaignSha256,counts:{batches:5,messages:5,errors:1,notifications:1},ghost:f.snap.totals}],skips:[]})+'\n'
+        scope.manifestSha256=sha(raw)
+        const i={...f.input,scope,manifestBytes:Buffer.from(raw)}, candidate=await inspectPilotSeal(i)
+        expect(candidate.state).toBe('candidate_v2')
+        f.rows[M][1].id='changed-key'
+        const tx=vi.fn()
+        await expect(recordApprovedPilotSeal(i,{$transaction:tx} as unknown as PrismaClient,candidate.planSha256)).rejects.toThrow(denied)
+        expect(tx).not.toHaveBeenCalled()
+        f.rows[M].pop(); await expect(inspectPilotSeal(i)).rejects.toThrow(denied)
+    })
+    it('preparation checks manifest freshness against the primary clock inside its snapshot',async()=>{
+        const f=await fixture()
+        for (const created of ['2025-12-31T00:02:00.000Z','2026-01-01T00:02:00.001Z']) {
+            f.input.manifestCreatedAtUtc=created
+            await expect(f.run()).rejects.toThrow(denied)
+        }
+        f.input.manifestCreatedAtUtc='2025-12-31T00:02:00.001Z'
+        await expect(f.run()).resolves.toHaveProperty('planSha256')
+    })
     it('uses one ordinary RR transaction, emits a verified seal, and never projects payloads or recipient addresses', async () => {
         const f = await fixture(), plan = await f.run()
         verifySealedPlan(plan)

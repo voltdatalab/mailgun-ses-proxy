@@ -133,6 +133,15 @@ test('each p95/p99 accepts equality; any historical breach or wait/error stops; 
     }
 })
 
+test('a breached interval ending before the request cannot supply final waits or backlog', async t => {
+    const f=setup(t), a=f.load(); assert((await f.read(a)).ok)
+    const prior=f.append(99); prior.interval.waits=prior.cumulative.waits=1; f.sample(); f.now+=2000; f.mono+=2000
+    assert.deepEqual(await f.read(a),unknown) // no subsequent covering frame
+    const g=setup(t), b=g.load(); assert((await g.read(b)).ok)
+    const old=g.append(77); old.interval.waits=old.cumulative.waits=1; g.sample(); g.now+=2000;g.mono+=2000
+    g.onTick=()=>{g.append(55).cumulative.waits=1;g.sample()};assert.deepEqual(await g.read(b),{ok:false,reason:'lock_wait',waits:1,backlog:55})
+})
+
 test('reject missing coverage, replay, reset, stale/future, wrong origin/scope, missing samples and non-monotonic clocks', async t => {
     for (const mutate of [d=>{d.frames=[]},d=>{d.version++},d=>{d.proxy.siteId='other'},d=>{d.proxy.serverUuid='other'},d=>{d.metricVersion='other'},d=>{d.approvalSha256=H('other')},
         d=>{d.backlogSourceId=d.sourceId},d=>{d.sourceId='other'},d=>{d.runId='1'.repeat(32)},d=>{d.invocationId='1'.repeat(32)},d=>{d.epochId='1'.repeat(32)},

@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
+import { reportParts } from '../../scripts/retention-ops.mjs'
 import { runRoutine } from '../../scripts/retention-routine.mjs'
 import { runPilotBatch } from '../../scripts/retention-batch.mjs'
 import { checkPilotReport, dispatchPilot, pilotTopicSummary } from '../../scripts/retention-pilot-dispatch.mjs'
-import { freshPilotGate, ghostSource, workerControl } from '../../scripts/retention-pilot-live.mjs'
+import { freshPilotGate, ghostSource, pilotWindow, workerControl } from '../../scripts/retention-pilot-live.mjs'
+import { pilotReconcileMs, pilotUsefulMs } from '../../service/newsletter-retention-campaign-budget.mjs'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
 const partial = {mode:'pilot',status:'partial',state:'partial_verified',reason:'row_budget',parts:100,rows:10000,
     partP95Ms:17,partMaxMs:20,closeMs:null,waits:0,backlogStart:24000,backlogEnd:14000,backlogNet:10000,
@@ -72,12 +74,88 @@ test('malformed/uncertain result latches without leak; failed report is not retr
     for (const ret of [{...partial,secret:'DONOTPRINT'},null]) {
         const f=fixture(t); f.deps.pilotWorker=()=>ret
         const s=await f.run(); assert.equal(s.reason,'pilot_execution_failed'); assert.equal(s.partP95Ms,null); assert.equal(s.closeMs,null)
+        assert.equal(s.parts,null); assert.equal(s.rows,null); assert.match(reportParts(pilotTopicSummary(s))[0],/reason=receipt_unknown parts=unknown rows=unknown/)
         assert(!JSON.stringify(s).includes('DONOTPRINT')); assert(existsSync(f.pause)); assert.equal(f.reports.length,1)
     }
     const f=fixture(t); f.deps.pilotWorker=()=>closed; let calls=0
     f.deps.report=()=>{++calls; assert(existsSync(f.work)&&existsSync(f.batch));throw Error('DONOTPRINT')}
     await assert.rejects(f.run(),e=> e.message==='report_failed' && e.summary.pilot.state==='closed'); assert.equal(calls,1); assert(existsSync(f.pause))
 })
+test('child uses the earliest of its parent deadline, approval expiry and UTC midnight',()=>{
+    const day='2025-01-01', end=Date.parse('2025-01-02T00:00:00Z'), start=end-8000
+    let wall=start
+    for(const [expiresMs,parent,expected] of [[end-6000,10000,3000],[end+6000,11000,9000],[end+6000,5000,5000]]) {
+        const w=pilotWindow({day,expiresMs,deadlineMs:parent,nowMs:()=>1000,utcNow:()=>wall})
+        assert.equal(w.deadlineMs,expected); assert(w.authorized())
+        wall=Math.min(expiresMs,end); assert.equal(w.authorized(),false); wall=start
+    }
+    assert.throws(()=>pilotWindow({day,expiresMs:start,deadlineMs:9000,nowMs:()=>1000,utcNow:()=>wall}))
+})
+test('parent reserves a bounded stop tail, latches an uncertain kill, and rejects an overtime receipt',async t=>{
+    for (const kind of ['kill','overtime']) {
+        const f=fixture(t); let calls=0
+        f.deps.pilotWorker=ctx=>dispatchPilot(ctx,(_exe,_args,opts)=>{
+            calls++; assert.equal(opts.timeout,ctx.deadlineMs-ctx.nowMs()+pilotReconcileMs)
+            assert.equal(ctx.deadlineMs,pilotUsefulMs); assert.equal(opts.killSignal,'SIGKILL'); assert(opts.timeout<=15*60_000)
+            if(kind==='kill') return {status:null,signal:'SIGKILL',error:Object.assign(Error(),{code:'ETIMEDOUT'})}
+            f.now(ctx.deadlineMs); return good(partial)
+        })
+        const res=await f.run(); assert.equal(res.status,'halted'); assert.equal(res.succeeded,0); assert(res.pauseVerified)
+        if(kind==='overtime') {assert.deepEqual(res.pilot,partial); assert.equal(res.state,'unknown')}
+        assert.equal((await f.run()).status,'paused'); assert.equal(calls,1)
+    }
+})
+test('nightly CLI process exits zero for a verified partial only; the same-night refusal exits nonzero', t=>{
+    const f=fixture(t), entry=fileURLToPath(new URL('./fixtures/retention-pilot-cli.mjs',import.meta.url))
+    const invoke=()=>spawnSync(process.execPath,[entry,f.root],{env:{...f.env},encoding:'utf8'})
+    const first=invoke(); assert.equal(first.status,0,first.stderr); assert.equal(JSON.parse(first.stdout).status,'partial')
+    const again=invoke(); assert.equal(again.status,1); assert.equal(JSON.parse(again.stdout).reason,'pilot_night_claimed')
+})
+test('a proved exec failure is not an ambiguous child exit; neither is retried',async t=>{
+    const noExec=spawnSync(join(fixture(t).root,'absent-binary'),[],{encoding:'utf8'});assert.equal(noExec.error.code,'ENOENT')
+    const failures = [noExec,{...noExec,pid:123}, {...noExec,error:{code:'ETIMEDOUT'}},
+        {pid:123,status:null,signal:'SIGKILL',stdout:'',stderr:''},{...good(closed),stderr:'private'}]
+    for (const failure of failures) {
+        const f=fixture(t); let calls=0
+        f.deps.pilotWorker=ctx=>dispatchPilot(ctx,()=>{++calls;return failure})
+        const s=await f.run(), known=failure===noExec
+        assert.equal(s.reason,known?'worker_not_launched':'pilot_execution_failed'); assert.equal(s.attempted,known?0:1)
+        assert.equal(s.parts,known?0:null);assert.equal(s.rows,known?0:null);assert.equal(s.pilot,undefined)
+        assert(existsSync(f.pause));assert.doesNotMatch(reportParts(pilotTopicSummary(s))[0],/private/)
+        await f.run(); assert.equal(calls,1)
+    }
+})
+
+test('a child can persist an effect and die without emitting a receipt',async t=>{
+    const f=fixture(t), marker=join(f.root,'synthetic-effect')
+    f.deps.pilotWorker=ctx=>dispatchPilot(ctx,()=>spawnSync(process.execPath,['-e',
+        `require('node:fs').writeFileSync(process.argv[1],'fixture',{flag:'wx'});process.kill(process.pid,'SIGKILL')`,marker],{encoding:'utf8'}))
+    const s=await f.run();assert(existsSync(marker));assert(existsSync(f.pause));assert.equal(s.attempted,1)
+    assert.equal(s.parts,null);assert.equal(s.rows,null);assert.equal(s.pilot,undefined)
+    assert.match(reportParts(pilotTopicSummary(s))[0],/parts=unknown rows=unknown/)
+})
+
+test('cleanup exception after report retains exact closure and cannot verify PAUSE or resend',async t=>{
+    const f=fixture(t);f.deps.pilotWorker=()=>closed;let calls=0
+    f.deps.report=()=>{calls++;renameSync(f.batch,f.batch+'.moved')} // original path gone before final release
+    await assert.rejects(f.run(),e=>{
+        assert.equal(e.message,'unsafe_state');assert.deepEqual(e.summary.pilot,closed);assert.equal(e.summary.rows,closed.rows)
+        assert.equal(e.summary.pauseVerified,false);assert.equal(e.summary.succeeded,0);assert.equal(e.summary.status,'halted');return true
+    });assert.equal(calls,1);assert(existsSync(f.work))
+})
+
+test('uncertain counts require a fully unknown halted receipt in the protocol and topic',()=>{
+    const missing={...partial,status:'halted',state:'unknown',reason:'receipt_unknown',parts:null,rows:null,
+        partP95Ms:null,partMaxMs:null,waits:null,backlogStart:null,backlogEnd:null,backlogNet:null}
+    assert.deepEqual(pilotTopicSummary({...missing,secret:'DONOTPRINT',pilot:{secret:'DONOTPRINT'}}),missing)
+    assert.deepEqual(checkPilotReport(missing),missing); assert.match(reportParts(missing)[0],/parts=unknown rows=unknown/)
+    for (const changes of [{state:'closed'},{reason:'latency'},{status:'partial'},{parts:0},{rows:0},{waits:0},
+        {partMaxMs:1},{backlogStart:1},{backlogNet:0},{prefixReconciled:true},{quarantineWriter:true},
+        {...closed,parts:null,rows:null},{...partial,parts:null,rows:null}]) {
+        assert.throws(()=>checkPilotReport({...missing,...changes})); assert.throws(()=>reportParts({...missing,...changes}))
+    }
+})
+
 test('fixed live protocol: constrained env/fds/clock; no stdout+stderr ambiguity; strict service projection',()=>{
     const ctx={env:{...envPins,PATH:'/untrusted',NODE_OPTIONS:'--import evil',NUCLEO_PROXY_DATABASE_URL:'untrusted',RETENTION_LARGE_PILOT:'1'},
         day:'2025-01-01',claimFd:20,batchFd:21,nowMs:()=>1000,deadlineMs:5000}
@@ -108,6 +186,7 @@ test('real Node TypeScript worker rejects a bare invocation without touching any
 test('foreign cleanup artifact halts before report, latches PAUSE, preserves the receipt and both locks',async t=>{
     const f=fixture(t),foreign=join(f.batch,'foreign'); f.deps.pilotWorker=()=>{writeFileSync(foreign,'do-not-delete',{mode:0o600});return partial}
     const s=await f.run();assert.equal(s.status,'halted');assert.equal(s.succeeded,0);assert.deepEqual(s.pilot,partial);assert.equal(s.reason,'pilot_execution_failed')
+    assert.match(reportParts(pilotTopicSummary(s))[0],/reason=executor parts=100 rows=10000/)
     assert.equal(f.reports.length,1);assert(existsSync(foreign)&&existsSync(f.pause)&&existsSync(f.batch)&&existsSync(f.work))
     assert.equal((await f.run()).status,'locked')
 })
@@ -118,7 +197,8 @@ test('real operational gate adapter uses the concrete pool and a new approved te
         telemetry:({root:r,approval:a})=>{assert.equal(r,root);assert.equal(a,approval);calls.push('metric');return metric}})
     assert.deepEqual(await gate(),metric);op={ok:false,reasons:['recent_batches']};assert.equal((await gate()).reason,'ingestion')
     op={ok:false,reasons:['newsletter_nonempty']};assert.equal((await gate()).reason,'queue');metric={ok:false,reason:'latency',waits:0,backlog:39};assert.deepEqual(await gate(),metric)
-    paused=true;assert.equal((await gate()).reason,'paused');assert.deepEqual(calls,Array(4).fill(['op','metric']).flat())
+    op={ok:false,reasons:['lock_error']};assert.deepEqual(await gate(),{ok:false,reason:'lock_error',waits:null,backlog:null})
+    paused=true;assert.equal((await gate()).reason,'paused');assert.deepEqual(calls,[...Array(4).fill(['op','metric']).flat(),'op'])
 })
 test('fresh Ghost files have pinned identity and are removed between collections and on failure; foreign replacements never removed',async t=>{
     const f=fixture(t);mkdirSync(f.work,{mode:0o700});mkdirSync(f.batch,{mode:0o700});let bad=false

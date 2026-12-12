@@ -186,7 +186,9 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
                     assert.equal(trace.active,0); if (blocked) { blocked++; assert.fail('gate retried after refusal') }
                     const done = trace.deletes.length; trace.admissions.push(done)
                     // Advance only the programmatic monotonic clock, after a real observed ACK.
-                    if (scenario === 'clock' && done === 1) clockOffset=15*60_000
+                    // Exhaust admission headroom, not the useful deadline itself:
+                    // the final Ghost/proxy/gate proof still has to finish in time.
+                    if (scenario === 'clock' && done === 1) clockOffset=ctx.deadlineMs-180_000
                     if (scenario === 'budget' && done === 1 && !arrivals) {
                         const toEmail = 'unrelated@example.invalid'
                         await f.ghostTarget.db.$executeRaw`INSERT INTO FixtureGhostRecipients (batchId,digest) VALUES (${outsideId},${sha(toEmail)})`

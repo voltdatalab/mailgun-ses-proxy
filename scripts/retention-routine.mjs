@@ -24,8 +24,8 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
 const publicErrors = new Set(['invalid_arguments','invalid_configuration','credential_failed','unsafe_state','manifest_save_failed','manifest_load_failed',
     'retention_discovery_failed','discovery_budget_exceeded','report_failed','snapshot_cleanup_failed','routine_failed'])
-class ReportFailure extends Error {
-    constructor(summary) { super('report_failed'); this.summary = summary }
+class ReceiptFailure extends Error {
+    constructor(reason, summary) { super(reason); this.summary = summary }
 }
 function check(ok, reason = 'invalid_configuration') { if (!ok) throw new Error(reason) }
 const safeError = e => publicErrors.has(e?.message) ? e.message : 'routine_failed'
@@ -196,6 +196,14 @@ export async function runRoutine(argv, env = process.env, deps = live) {
     const work = path.join(root,'RUNNING'), pause = path.join(root,'PAUSE')
     const noDispatch = pilot ? {mode:'pilot',attempted:0,succeeded:0} : {mode}
     let locked = false, attemptedReport, pool, callbacks
+    function cleanupFailure() {
+        // Reporting already happened under the lock. Never resend; retain exact
+        // worker evidence in the private CLI record even if lock removal fails.
+        const s = attemptedReport
+        return new ReceiptFailure('unsafe_state',{...s,status:'halted',succeeded:0,pauseVerified:false,
+            state:s.state === 'partial_verified' ? 'unknown' : s.state,
+            reason:s.pilot?.status === 'halted' ? s.pilot.reason : 'pilot_execution_failed'})
+    }
     async function report(summary) {
         check(!attemptedReport); attemptedReport = summary
         try { await deps.report(summary) } catch {
@@ -217,9 +225,14 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         if (paused()) return await report({status:'paused',reason:'pause_present',...noDispatch})
         if (pilot) {
             // No discovery, saved legacy manifest, legacy executor or DB pool on this lane.
-            const invoke = deps.pilotWorker ?? (await import('./retention-pilot-dispatch.mjs')).dispatchPilot
+            const {dispatchPilot,pilotNotLaunched} = await import('./retention-pilot-dispatch.mjs')
+            const invoke = deps.pilotWorker ?? dispatchPilot
             return await runPilotBatch({root, report, retainRunning:() => { locked = false }, now:deps.now, utcNow:deps.utcNow,
-                execute: ctx => invoke({ ...ctx, root, env, config:pins(env) })})
+                execute: ctx => {
+                    let config
+                    try { config = pins(env) } catch { throw pilotNotLaunched }
+                    return invoke({ ...ctx, root, env, config })
+                }})
         }
         const dir = path.dirname(manifest)
         try { mkdirSync(dir,{mode:0o700}) } catch (err) { if (err.code !== 'EEXIST') throw err }
@@ -242,21 +255,28 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         if (!attemptedReport) await report({status:'halted',reason:safeError(err),mode})
         // A Telegram failure does not undo a commit. Preserve the sanitized
         // batch receipts for the private journal without attempting a resend.
-        if (safeError(err) === 'report_failed') throw new ReportFailure(attemptedReport)
+        if (safeError(err) === 'report_failed') throw new ReceiptFailure('report_failed',attemptedReport)
+        if (pilot && attemptedReport?.attempted === 1) throw cleanupFailure()
         throw new Error(safeError(err))
     } finally {
         try { callbacks?.cleanup() } finally {
             try { if (pool) await pool.end() } finally {
                 // Never delete an unrecognized file or stale lock to make progress.
-                if (locked) rmdirSync(work)
+                if (locked) try { rmdirSync(work) } catch (error) {
+                    if (pilot && attemptedReport?.attempted === 1) throw cleanupFailure()
+                    throw error
+                }
             }
         }
     }
 }
+export async function runRoutineCli(argv, env = process.env, deps = live) {
+    try {
+        const result = await runRoutine(argv,env,deps); console.log(result.help ?? JSON.stringify(result))
+        return result.help || result.status === 'completed' || (result.mode === 'pilot' && result.status === 'partial' && result.state === 'partial_verified') ? 0 : 1
+    } catch (err) { console.error(JSON.stringify({status:'halted',reason:safeError(err),summary:err instanceof ReceiptFailure ? err.summary : undefined})); return 1 }
+}
 if (import.meta.main) {
     process.umask(0o077)
-    try {
-        const result = await runRoutine(process.argv.slice(2)); console.log(result.help ?? JSON.stringify(result))
-        if (!result.help && result.status !== 'completed') process.exitCode = 1
-    } catch (err) { console.error(JSON.stringify({status:'halted',reason:safeError(err),summary:err instanceof ReportFailure ? err.summary : undefined})); process.exitCode = 1 }
+    process.exitCode = await runRoutineCli(process.argv.slice(2))
 }

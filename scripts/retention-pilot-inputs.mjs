@@ -262,7 +262,7 @@ export async function readPilotTelemetry({root,approval}) {
                 const next = {...h,len:lastLen,prefix:lastPrefix}
                 const result = evaluate(data,next,now,mono)
                 lastSha = sha; lastLen = next.len; lastPrefix = next.prefix
-                if (!result.ok || data.frames.at(-1).endMs >= requestMs) {
+                if (data.frames.at(-1).endMs >= requestMs) {
                     check(readPolicy(root,h.pins,h.a.scope.proxy,h.a.scope.ghost).sha === h.sha)
                     const wall = Date.now(), end = performance.now()
                     check(wall >= now && end >= mono && end-entered <= 4000 && wall < h.a.expiresMs && wall-data.frames.at(-1).endMs <= AGE &&

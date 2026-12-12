@@ -35,7 +35,7 @@ jobs:
           # code, node_modules, the workspace root, or Docker credentials.
           git ls-files -z -- package.json package-lock.json prisma.config.ts prisma/schema.prisma \
             'vendor/braces/**' 'prisma/migrations/**/migration.sql' prisma/migrations/migration_lock.toml \
-            service/newsletter-retention-campaign-claim.ts service/newsletter-retention-diagnostic.mjs \
+            service/newsletter-retention-campaign-claim.ts service/newsletter-retention-diagnostic.mjs service/newsletter-retention-pilot-report.mjs \
             'service/newsletter-retention-large-*' 'service/newsletter-retention-ghost-*' service/newsletter-retention-campaign-budget.mjs \
             scripts/retention-routine.mjs scripts/retention-batch.mjs scripts/retention-discovery.mjs scripts/newsletter-retention-ghost-snapshot.mjs \
             'scripts/retention-pilot-*.mjs' scripts/retention-ops.mjs scripts/retention-queue-refs.mjs \

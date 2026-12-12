@@ -5,10 +5,12 @@ import { open, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { GetQueueAttributesCommand, SQSClient } from '@aws-sdk/client-sqs'
 
+import { projectPilotReport } from '../service/newsletter-retention-pilot-report.mjs'
+import { campaignDriverCode } from '../service/newsletter-retention-diagnostic.mjs'
 import { fromPolicy, mainQueues, roles } from './retention-queue-refs.mjs'
 const countAttrs = ['ApproximateNumberOfMessages', 'ApproximateNumberOfMessagesNotVisible', 'ApproximateNumberOfMessagesDelayed']
 const labels = Object.keys(roles).flatMap(k => [k, `${k}Dlq`])
-const gateCodes = ['database_unavailable', 'recent_batches', 'queue_config_invalid', 'newsletter_nonempty', 'newsletter_notifications_over_limit',
+const gateCodes = ['database_unavailable', 'lock_error', 'recent_batches', 'queue_config_invalid', 'newsletter_nonempty', 'newsletter_notifications_over_limit',
     ...labels.map(k => `${k}_unavailable`), ...Object.keys(roles).map(k => `${k}Dlq_nonempty`)]
 function check(value) { if (!value) throw new Error('check_failed') }
 const isCount = n => Number.isSafeInteger(n) && n >= 0
@@ -75,10 +77,14 @@ export async function observeQueues(env, injected) {
 
 /** Always check `result.ok === true`. SQS counts are approximate point-in-time observations, not a lock. */
 export async function operationalGate(proxy, siteId, { env = process.env, sqs } = {}) {
+    let dbFailure = 'database_unavailable'
     const [database, { queues, reasons }] = await Promise.all([
-        observeDb(proxy, siteId, env).catch(() => null), observeQueues(env, sqs),
+        observeDb(proxy, siteId, env).catch(error => {
+            if (['1205','1213'].includes(campaignDriverCode(error))) dbFailure = 'lock_error'
+            return null
+        }), observeQueues(env, sqs),
     ])
-    if (!database) reasons.unshift('database_unavailable')
+    if (!database) reasons.unshift(dbFailure)
     else if (database.recentBatches !== 0) reasons.unshift('recent_batches')
     return { ok: reasons.length === 0, reasons, database, queues }
 }
@@ -110,29 +116,12 @@ function project(record) {
 // Separate projection: never pass a pilot receipt through project(), including
 // its digest, generic counts, arbitrary reason maps or nested receipt handling.
 function pilotReportParts(s) {
-    const finished = s.status === 'completed', partial = s.status === 'partial', halted = s.status === 'halted'
     const reason = s.reason
-    if (['pilot_night_claimed','lock_exists','pause_present','worker_budget_exceeded','control_path_failed'].includes(reason)) {
+    if (['pilot_night_claimed','lock_exists','pause_present','worker_budget_exceeded','control_path_failed','worker_not_launched'].includes(reason)) {
         check(s.status === (reason === 'lock_exists' ? 'locked' : reason === 'pause_present' ? 'paused' : 'halted') && s.attempted === 0 && s.succeeded === 0)
         return [`Núcleo retention\nmode=pilot status=${s.status} reason=${reason} attempted=0 succeeded=0`]
     }
-    check((finished && s.state === 'closed' && reason === 'ok') ||
-        (partial && s.state === 'partial_verified' && ['row_budget','time_budget'].includes(reason)) ||
-        (halted && ['closed','suspended','unknown'].includes(s.state) &&
-            ['queue','ingestion','latency','lock_wait','lock_error','telemetry','paused','scope','executor','commit_unknown'].includes(reason)))
-    for (const k of ['pauseVerified','prefixReconciled','quarantineWriter']) {
-        if (Object.hasOwn(s,k)) check(typeof s[k] === 'boolean' && (!(finished || partial) || !s[k]))
-    }
-    check(isCount(s.parts) && isCount(s.rows) && s.rows <= 10_000 && s.parts <= s.rows && s.rows <= s.parts*100)
-    const optional = x => x === null || isCount(x)
-    check([s.partP95Ms,s.partMaxMs,s.closeMs,s.waits,s.backlogStart,s.backlogEnd].every(optional))
-    check((s.partP95Ms === null) === (s.partMaxMs === null) && (s.partMaxMs === null || (s.parts > 0 && s.partP95Ms <= s.partMaxMs)))
-    check(halted || !s.parts || s.partMaxMs !== null)
-    // Closed may be a readback of *prior* closure; don't invent a close duration.
-    check(s.closeMs === null || s.state === 'closed')
-    check((s.backlogStart === null || s.backlogEnd === null) ? s.backlogNet === null : s.backlogNet === s.backlogStart - s.backlogEnd)
-    check(!(finished || partial) || (s.waits === 0 && s.backlogNet !== null))
-    check(reason !== 'lock_wait' || (isCount(s.waits) && s.waits > 0))
+    s = projectPilotReport(s)
     const fields = ['status','state','reason','parts','rows','partP95Ms','partMaxMs','closeMs','waits','backlogStart','backlogEnd','backlogNet']
     return ['Núcleo retention\nmode=pilot ' + fields.map(k => `${k}=${s[k] === null ? 'unknown' : s[k]}`).join(' ')]
 }

@@ -393,7 +393,7 @@ async function absenceView(reader: JournalDatabase, plan: SealedPlan, inspect: (
  * The executor's dedicated writer lane sets and verifies 1s row/metadata
  * lock waits before opening any table, independent of the Prisma timeout. */
 export async function closeLargeJournal(writer: JournalDatabase, reader: JournalDatabase, input: SealedPlan, ghost: FinalGhostSource, prior?: ExpectedProgress,
-    admission?: { beforeDispatch(): Promise<void>; beforeDml(): void; stop: Error }) {
+    admission?: { beforeDispatch(): Promise<void>; beforeDml(): void | Promise<void>; stop: Error }) {
     const plan = pin(input), sha = plan.planSha256
     const expected = prior && { stateVersion: prior.stateVersion, receipts: structuredClone(prior.receipts) }
     const { scope } = JSON.parse(plan.headerJson)
@@ -433,7 +433,7 @@ export async function closeLargeJournal(writer: JournalDatabase, reader: Journal
         const local = await observation(tx)
         const freshAt = (time: number) => utcMs(evidence.ghostReadAtUtc) <= time && time - proxy.now.getTime() <= 3_600_000
         check(local.sessionId !== proxy.sessionId && freshAt(local.now.getTime()), 'invalid final observation')
-        admission?.beforeDml() // local clock only; never poll external telemetry under locks
+        await admission?.beforeDml() // local authorization, PAUSE and lease only; no network telemetry under locks
         check(await tx.$executeRaw`UPDATE NewsletterRetentionLargeJournal SET status = 'closed', stateVersion = stateVersion + 1,
             finalEvidenceJson = ${JSON.stringify(evidence)}, committedAtUtc = UTC_TIMESTAMP(3)
             WHERE planSha256 = CONVERT(${sha} USING ascii) COLLATE ascii_bin AND ordinal = 0 AND status = CONVERT('open' USING ascii) COLLATE ascii_bin AND stateVersion = ${version}` === 1, 'close transition failed')

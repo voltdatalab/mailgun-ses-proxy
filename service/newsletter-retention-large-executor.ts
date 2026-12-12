@@ -8,16 +8,18 @@ import { campaignDriverCode } from './newsletter-retention-diagnostic.mjs'
 import { admitLargeCounts, ATTESTED_HEADER, type LargePlanScope } from './newsletter-retention-large-plan.js'
 import { assertLargeResidual, prepareLargeParts } from './newsletter-retention-large-residual.js'
 
-// Invocation-local policy. Only synchronous budget checks may run under a lock.
+// Invocation-local policy. Under a writer lock: only bounded local lease/PAUSE and clock checks.
 export type PilotHooks = {
     scope(scope: Required<LargePlanScope>, domain: string): void
     gate(): Promise<void>
     admit(kind: 'part' | 'close' | 'close_write', rows: number): boolean
     start(kind: 'part' | 'close'): void
+    dispatched(): void
     verified(kind: 'part' | 'close', rows: number): void
     reconciledPart(rows: number): void
     dispose(disconnect: () => Promise<void>): Promise<void>
-    finished(state: LargeExecutorResult['state']): void
+    useful(): number // remaining monotonic time; throws outside the authorized phase
+    recovery(): number // bounded stop-only interval; never consulted by normal lanes
 }
 export class LargeExecutorStopped extends Error {
     constructor(message: string, readonly paused: boolean, readonly state: 'closed' | 'suspended' | 'unknown',
@@ -92,10 +94,21 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
     // session default; the default alone would not prove this transaction's isolation.
     function lane(db: PrismaClient, writing: boolean, stopping = false): JournalDatabase<Tx> {
         return { async $transaction(fn, options) {
+            // Do not race an abandoned transaction promise. Shorten Prisma's
+            // acquisition + transaction limits before BEGIN; the independent
+            // process deadline is the final bound for uninterruptible I/O.
+            const remainingMs = pilot && (handlingFailure ? pilot.recovery : pilot.useful)
+            if (remainingMs) {
+                const remaining = Math.floor(remainingMs())
+                check(remaining >= 2)
+                const maxWait = Math.min(options.maxWait, Math.max(1,Math.floor(remaining/2)))
+                options = {...options,maxWait,timeout:Math.min(options.timeout,remaining-maxWait)}
+            }
             check(writer !== reader && options.isolationLevel === 'RepeatableRead')
             let entered = false, finished = false
             const result = await db.$transaction(async tx => {
                 check(!entered && !('$connect' in tx)); entered = true
+                remainingMs?.()
                 // An interactive transaction deadline does not cancel a blocked server
                 // statement. Bound MDL on every lane (including post-ACK readback),
                 // and InnoDB record waits on writers, before opening any table.
@@ -124,6 +137,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
                 throw error
             })
             check(finished)
+            if (handlingFailure) remainingMs?.() // never certify an overdue reconciliation/ACK
             return result
         } }
     }
@@ -180,6 +194,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
                 await pilot?.gate() // AFTER Ghost/preflight and immediately before dispatch
                 if (pilot && !pilot.admit('part', rows)) { budgetStop = true; break }
                 pilot?.start('part')
+                pilot?.dispatched()
                 let result
                 try {
                     result = await applyLargeJournalPart(writes, plan, ordinal, async tx => {
@@ -231,11 +246,14 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
             }
             if (s.nextOrdinal === null && !budgetStop && (!pilot || pilot.admit('close', 0))) {
                 beforeWrite = s
-                const beforeDml = () => { if (pilot && !pilot.admit('close_write', 0)) throw preDmlStop }
+                const beforeDml = async () => {
+                    await active() // local PAUSE and night-claim inode check, after the writer's absence proof
+                    if (pilot && !pilot.admit('close_write', 0)) throw preDmlStop
+                }
                 pilot?.start('close')
                 try {
-                    const evidence = await closeLargeJournal(writes, primary, plan, ghost, s, pilot && {
-                        beforeDispatch: async () => { await pilot.gate(); beforeDml() }, beforeDml, stop:preDmlStop,
+                    const evidence = await closeLargeJournal(writes, primary, plan, ghost, s, {
+                        beforeDispatch: async () => { await pilot?.gate(); await beforeDml(); pilot?.dispatched() }, beforeDml, stop:preDmlStop,
                     })
                     s = { ...s, state: 'closed', stateVersion: s.stateVersion + 1, finalEvidence: evidence }
                     pilot?.verified('close', 0)
@@ -246,12 +264,14 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
         const final = await view('progress'); match(final.snapshot, s); await active()
         return { state: s.state === 'closed' ? 'closed' : 'partial', committedThisRun, committedParts: s.receipts.length }
     }
+    let verifiedClosed = false
     try {
         const result = await run()
+        verifiedClosed = result.state === 'closed' // final independent proof, before cleanup; closure is terminal
         disposing = true; await disconnect()
         disposing = false
         // The last gate also covers the final independent full proof and pool cleanup.
-        if (pilot) { await pilot.gate(); await active(); pilot.finished(result.state) }
+        if (pilot) { await pilot.gate(); await active(); pilot.useful() }
         return result
     } catch (failure) {
         handlingFailure = true
@@ -295,7 +315,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
         if (!disposing) try { await disconnect(); disposed = true } catch { /* quarantine this run-specific client */ }
         const ack = unknownWrite ? 'commit outcome unknown; ' : ''
         throw new LargeExecutorStopped(`large executor stopped: ${ack}${paused ? 'PAUSE verified' : 'PAUSE unverified'}; ${suspension}; ${reconciliation}${disposed ? '' : 'quarantine writer; '}operator reconciliation required; do not retry`,
-            paused, suspension === 'already closed' ? 'closed' : suspension === 'suspended' ? 'suspended' : 'unknown',
+            paused, suspension === 'already closed' ? 'closed' : suspension === 'suspended' ? 'suspended' : verifiedClosed ? 'closed' : 'unknown',
             Boolean(unknownWrite), lockError, observedPause, !disposed, reconciliation === 'primary prefix verified; ')
     }
 }
