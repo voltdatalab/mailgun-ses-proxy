@@ -121,6 +121,30 @@ test('a known shared red gate on small is not retried for pilot, and no claim or
     assert.deepEqual(f.reports.map(r=>r.status),['completed','skipped']); assert.match(reportParts(s)[0],/status=skipped reason=small_gate_blocked/)
     assert(!existsSync(f.pause));assert(!readdirSync(f.root).some(k=>k.startsWith('PILOT-NIGHT')))
 })
+test('validated small preflight lock codes block only the pilot handoff, not legacy small skips',async t=>{
+    for (const code of ['1205','1213','UNKNOWN']) {
+        const f=fixture(t,counts,[campaign,'c'.repeat(64)]);Object.assign(f.env,{RETENTION_LARGE_PILOT:'1',RETENTION_MODE:'apply'})
+        const spawn=f.deps.spawn
+        f.deps.spawn=(exe,args,opts)=>exe!==process.execPath && args[2]===campaign ? {status:1,stdout:'',stderr:json({
+            state:'preflight_failed: scope, count, age or correlation',diagnostic:{phase:'preflight',parent:0,elapsedMs:1,code}})} : spawn(exe,args,opts)
+        let workers=0;f.deps.pilotWorker=()=>{workers++;return pilotReceipt}
+        const s=await f.run('nightly');assert.deepEqual(s.small.skips,{scope_count_age_or_correlation:1});assert.equal(s.small.succeeded,1)
+        assert.equal(workers,code==='UNKNOWN'?1:0);assert.equal(s.reason,workers?'row_budget':'small_gate_blocked')
+        assert.equal(readdirSync(f.root).some(k=>k.startsWith('PILOT-NIGHT')),workers===1);assert(!existsSync(f.pause))
+    }
+})
+test('failed pilot delivery still latches and retains the verified small receipt and no-write pilot receipt',async t=>{
+    const f=fixture(t);Object.assign(f.env,{RETENTION_LARGE_PILOT:'1',RETENTION_MODE:'apply'})
+    const noWrite={...pilotReceipt,status:'skipped',state:'not_started',reason:'queue',parts:0,rows:0,writeDispatched:false,
+        partWriterMaxMs:null,partP95Ms:null,partMaxMs:null}
+    f.deps.pilotWorker=()=>noWrite
+    f.deps.report=s=>{f.reports.push(s);if(s.mode==='pilot')throw Error('offline delivery failure')}
+    await assert.rejects(f.run('nightly'),err=>{
+        assert.equal(err.message,'report_failed');assert.deepEqual(err.summary.pilot,noWrite)
+        assert.equal(err.summary.small.receipts[0].ghostVerified,true);assert.equal(err.summary.small.succeeded,1);return true
+    })
+    assert(existsSync(f.pause));assert.equal(f.reports.length,2)
+})
 test('uncertain small child, failed small report, PAUSE or foreign leftover at handoff never opens pilot',async t=>{
     for (const stop of ['uncertain','report','pause','foreign','batch']) {
         const f=fixture(t);Object.assign(f.env,{RETENTION_LARGE_PILOT:'1',RETENTION_MODE:'apply'})
@@ -141,6 +165,11 @@ test('real CLI help and bad invocation are offline and redact argv', () => {
         assert.equal(result.status,status); assert.match(result.stdout+result.stderr,status ? /invalid_arguments/ : /Usage:/)
         assert.doesNotMatch(result.stdout+result.stderr,/unsafe-private/)
     }
+})
+test('an unrelated parse error retains only the sanitized invalid pilot flag warning',()=>{
+    const out=spawnSync(process.execPath,[cli,'nightly'],{encoding:'utf8',env:{RETENTION_LIMIT:'bad',RETENTION_LARGE_PILOT:'private-invalid'}})
+    assert.equal(out.status,1);assert.equal(out.stdout,'');assert.deepEqual(JSON.parse(out.stderr),{
+        status:'halted',reason:'invalid_configuration',warnings:{invalid_large_pilot_flag:1}})
 })
 test('pinned totals distinguish a complete missing row from SQL/transport failure, wrong pins, duplicate or truncated rows', () => {
     const pins = {databaseName:db,serverUuid:uuid}, I = `I\t${db}\t${uuid}\t2026-01-01T00:00:00.000Z\n`, end = 'E\t2\nEND\n'

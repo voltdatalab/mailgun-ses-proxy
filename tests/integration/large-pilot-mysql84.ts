@@ -205,8 +205,8 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
                 const [gateSession] = await gatePool.query('SELECT CONNECTION_ID() AS id, CURRENT_USER() AS account, @@collation_connection AS c')
                 assert.deepEqual([gateSession.account,gateSession.c],[`${f.restricted.user}@localhost`,f.collation])
                 assert.equal(new Set([await checkClient(f,w),await checkClient(f,r),gateSession.id].map(String)).size,3)
-                const gate = freshPilotGate({root,approval:input,control:ctx.control,recheck:() =>
-                    sha(readFileSync(handoffFile)) === sha(bytes) && sha(readFileSync(s.manifestFile!)) === input.manifestSha256,
+                const recheckBeforeWrite = () => sha(readFileSync(handoffFile)) === sha(bytes) && sha(readFileSync(s.manifestFile!)) === input.manifestSha256
+                const gate = freshPilotGate({root,approval:input,control:ctx.control,recheck:recheckBeforeWrite,
                     observe:async () => {
                     // No external gate may execute under a writer transaction.
                     assert.equal(trace.active,0); if (blocked) { blocked++; assert.fail('gate retried after refusal') }
@@ -237,7 +237,7 @@ async function controller(f: ExecutorFixture, s: Seed, scenario: Scenario, openP
                 ownWriter = false // the executor consumes this lane; never retry its disconnect
                 return await runLargePilotNight({writer:tracedWriter(w,trace,scenario),reader:r,proxyPins:ctx.config.proxy,
                     planSha256:input.planSha256,manifestSha256:input.manifestSha256,campaignSha256:input.campaignSha256,
-                    expectedCounts:input.counts,ghost,control:ctx.control,gate,nowMs:ctx.nowMs,deadlineMs:ctx.deadlineMs})
+                    expectedCounts:input.counts,ghost,control:ctx.control,gate,recheckBeforeWrite,nowMs:ctx.nowMs,deadlineMs:ctx.deadlineMs})
             } finally { try { await observer.close(); ghost.cleanup() } finally { await Promise.all([ownWriter && w.$disconnect(),r.$disconnect(),gatePool.end()]) } }
         },
     }

@@ -107,7 +107,7 @@ function receiptFrom(raw, campaign, mode) {
 // Separate from the legacy executor: never infer a pilot from a manifest row.
 // A claim is an empty permanent 0600 inode. File + parent are synced BEFORE
 // dispatch. No PID/age takeover, no deletion on errors or on clean partials.
-export async function runPilotBatch({root, execute, report, retainRunning = () => {}, now = () => performance.now(), utcNow = Date.now, night, smallSkips = {}, checkLifecycle = () => {}}) {
+export async function runPilotBatch({root, execute, report, retainRunning = () => {}, now = () => performance.now(), utcNow = Date.now, night, smallSkips = {}, smallPreflightLock = false, checkLifecycle = () => {}}) {
     const summary = {mode:'pilot', limit:1, status:'halted', state:'unknown', reason:'control_path_failed', attempted:0, succeeded:0,
         parts:0,rows:0,writeDispatched:false,partWriterMaxMs:null,partP95Ms:null,partMaxMs:null,closeMs:null,waits:null,backlogStart:null,backlogEnd:null,backlogNet:null,
         pauseVerified:false,prefixReconciled:false,quarantineWriter:false}
@@ -127,7 +127,7 @@ export async function runPilotBatch({root, execute, report, retainRunning = () =
         catch (e) { if (e.code !== 'EEXIST') throw e; return stop('locked','lock_exists') }
         batchFd = openSync(lc.target,constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW)
         if (paused(pc.target)) return stop('paused','pause_present')
-        if (Object.keys(smallSkips).some(r => sharedGateReasons.has(r))) return stop('skipped','small_gate_blocked')
+        if (smallPreflightLock || Object.keys(smallSkips).some(r => sharedGateReasons.has(r))) return stop('skipped','small_gate_blocked')
         const at = now(), wall = utcNow(), day = new Date(wall).toISOString().slice(0,10)
         if (night !== undefined && day !== night) return stop('halted','worker_budget_exceeded')
         // Never spend a second day's quota under yesterday's fence. Leave tail
@@ -155,7 +155,12 @@ export async function runPilotBatch({root, execute, report, retainRunning = () =
         }
         // The fixed worker's receipt is a strict projection, including the
         // service result on a verified stop. Never forward a raw exception.
-        summary.pilot = checkPilotReport(pilot) // immutable worker evidence, even if a later cleanup or report fails
+        const checked = checkPilotReport(pilot)
+        // A worker halt/unknown ACK is not a no-write attestation. Controller
+        // summaries may be halted later, but do not trust such a child receipt.
+        requireThat(checked.writeDispatched !== false || checked.status === 'skipped' || checked.status === 'completed' ||
+            (checked.status === 'partial' && checked.reason === 'time_budget'))
+        summary.pilot = checked // immutable worker evidence, even if a later cleanup or report fails
         Object.assign(summary,summary.pilot)
         checkLifecycle(); requireThat(matchesFd(claimPath,claimFd) && ownedEmptyLock())
         // A canonical, verified no-write refusal is final even if its ACK arrives late.
@@ -164,7 +169,7 @@ export async function runPilotBatch({root, execute, report, retainRunning = () =
             stop('halted','executor')
             if (summary.state === 'partial_verified') summary.state = 'unknown'
         }
-        if (summary.status === 'halted') pause()
+        if (summary.status === 'halted' && summary.writeDispatched !== false) pause()
         if (paused(pc.target)) {
             summary.pauseVerified = true
             if (summary.status !== 'halted') stop('halted','paused')
@@ -175,8 +180,8 @@ export async function runPilotBatch({root, execute, report, retainRunning = () =
         try { await run() } catch {
             stop('halted',summary.pilot?.status === 'halted' ? summary.pilot.reason : summary.attempted ? 'pilot_execution_failed' : 'control_path_failed')
             summary.pauseVerified = false // a prior worker observation isn't verification of the controller's latch
-            if (summary.attempted && owns && !retain) try { pause(); summary.pauseVerified = paused(pc.target) } catch { /* retain BATCH */ }
-            else if (!summary.attempted) retain = true // control setup failed before launch; fence, never suspend a plan or set PAUSE
+            if (summary.writeDispatched === false) retain = true // unsafe controls, but a known no-write cannot create PAUSE
+            else if (owns && !retain) try { pause(); summary.pauseVerified = paused(pc.target) } catch { /* retain BATCH */ }
         }
         try { await report(structuredClone(summary)) } catch {
             if (owns) try { pause() } catch { /* retain BATCH */ }
@@ -212,7 +217,7 @@ export async function runPilotBatch({root, execute, report, retainRunning = () =
  * that prepared resources must supply discardPrepared for refusal at dispatch.
  */
 export async function runBatch({ manifest, mode, limit = 10, pausePath, lockPath, execute, gate, postVerify, report,
-    deadlineMs = workerBudgetMs, now = () => performance.now(), discardPrepared = () => {} }) {
+    deadlineMs = workerBudgetMs, now = () => performance.now(), discardPrepared = () => {}, onPreflightLock = () => {} }) {
     const summary = { mode: ['simulate', 'apply'].includes(mode) ? mode : null, limit: count(limit) ? limit : null,
         status: 'halted', reason: 'invalid_input', eligible: 0, attempted: 0, succeeded: 0, skipped: 0,
         skips: {}, counts: Object.fromEntries(tables.map(k => [k, 0])), receipts: [], stoppedCampaignSha256: null }
@@ -281,7 +286,11 @@ export async function runBatch({ manifest, mode, limit = 10, pausePath, lockPath
                 raw = await execute(campaign, mode)
             } catch (error) {
                 const failure = campaignFailure(error, campaign.counts.batches, apply), m = failure?.state, reason = preflightReasons.get(m)
-                if (reason) { addSkip(summary, reason, 1); continue }
+                if (reason) {
+                    // Preserve the legacy skip; only the pilot handoff consumes this shared red.
+                    if (['1205','1213'].includes(failure.diagnostic?.code)) onPreflightLock()
+                    addSkip(summary, reason, 1); continue
+                }
                 // Single-campaign refusal, not a receipt: no deletes, post-read or
                 // successful counts. campaignFailure requires a mode-matched diagnostic.
                 if (m === 'campaign_reserved') {

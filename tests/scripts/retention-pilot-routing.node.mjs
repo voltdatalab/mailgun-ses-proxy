@@ -84,6 +84,22 @@ test('clean worker-proven prewrite refusal spends only the pilot claim even if A
     const [text]=reportParts(pilotTopicSummary(result)); assert.match(text,/status=skipped state=not_started reason=queue/); assert.match(text,/writeDispatched=false/)
     assert(!existsSync(f.pause));assert.equal((await f.run()).reason,'pilot_night_claimed')
 })
+test('a late no-write partial or dirty prewrite cleanup retains evidence without creating PAUSE',async t=>{
+    const noWrite={...partial,reason:'time_budget',writeDispatched:false,parts:0,rows:0,partWriterMaxMs:null,partP95Ms:null,partMaxMs:null}
+    for(const dirty of [false,true]) {
+        const f=fixture(t),receipt=dirty?{...noWrite,status:'skipped',state:'not_started',reason:'queue'}:noWrite
+        const foreign=join(f.batch,'foreign'); f.deps.pilotWorker=ctx=>{
+            if(dirty)writeFileSync(foreign,'unowned');else f.now(ctx.deadlineMs)
+            return receipt
+        }
+        const s=await f.run();assert.deepEqual(s.pilot,receipt);assert.equal(s.status,'halted');assert.equal(s.succeeded,0)
+        assert.equal(s.writeDispatched,false);assert.equal(s.pauseVerified,false);assert(!existsSync(f.pause));assert(existsSync(join(f.root,'PILOT-NIGHT-2025-01-01')))
+        assert.equal(existsSync(foreign),dirty);assert.equal(existsSync(f.work),dirty);assert.equal(existsSync(f.batch),dirty)
+        assert.match(reportParts(pilotTopicSummary(s))[0],/writeDispatched=false/)
+    }
+    const f=fixture(t);f.deps.pilotWorker=()=>({...noWrite,status:'halted',state:'suspended',reason:'commit_unknown'})
+    const s=await f.run();assert.equal(s.writeDispatched,null);assert.equal(s.pilot,undefined);assert(existsSync(f.pause))
+})
 test('malformed/uncertain result latches without leak; failed report is not retried and preserves original evidence',async t => {
     for (const ret of [{...partial,secret:'DONOTPRINT'},null]) {
         const f=fixture(t); f.deps.pilotWorker=()=>ret

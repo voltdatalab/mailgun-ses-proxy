@@ -80,7 +80,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
         if (paused === true) observedPause = true
         check(paused === false)
     }
-    const dispatchDml = () => { dispatched = true; pilot?.dispatched() }
+    const dispatchDml = () => { pilot?.dispatched(); dispatched = true }
     const disconnect = () => pilot ? pilot.dispose(() => writer.$disconnect()) : writer.$disconnect()
     // Prisma sets the requested isolation before BEGIN. Also refuse a non-RR
     // session default; the default alone would not prove this transaction's isolation.

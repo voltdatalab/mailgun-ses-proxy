@@ -379,7 +379,7 @@ async function pilotFixture(messages = [1,1,1,1,1], partSize: 100 | 500 = 100) {
     const time = { ms:0 }, sample = { ok:true, reason:'ok', waits:0 } as const
     const gate = vi.fn<() => Promise<PilotGate>>(async () => sample)
     const options: PilotOptions = { ...f.opts, campaignSha256:hash(batchId), proxyPins:{ siteId:'site',databaseName:'proxy',serverUuid:'server' },
-        expectedCounts:{ B:messages.length,M:messages.reduce((a,b)=>a+b),E:0,N:0 }, gate,nowMs:() => time.ms }
+        expectedCounts:{ B:messages.length,M:messages.reduce((a,b)=>a+b),E:0,N:0 }, gate,recheckBeforeWrite:() => true,nowMs:() => time.ms }
     const pilot = async () => {
         const report = await runLargePilotNight(options)
         expect(checkPilotReport(report)).toEqual(report)
@@ -431,6 +431,24 @@ describe('large pilot policy over the single-lane executor', () => {
             reason:'queue',parts:0,rows:0,writeDispatched:when === 'after',pauseVerified:when === 'after'})
         if (when === 'before') { expect(f.w.state.journal).toEqual(prefix); expect(f.w.transactions).toHaveLength(0) }
         expect(deleteLargePart).toHaveBeenCalledTimes(10)
+    })
+    it.each(['first part','second part','close only'] as const)('rechecks local consent after the green gate, before %s DML', async when => {
+        const f = await pilotFixture()
+        if (when === 'close only') {
+            const collect = f.ghost.collect.getMockImplementation()!
+            f.ghost.collect.mockImplementationOnce(collect).mockImplementationOnce(async () => { f.time.ms = pilotUsefulMs-1000; return collect() })
+            expect(await f.pilot()).toMatchObject({status:'partial',parts:10}); f.w.transactions.length = 0
+        }
+        const before = structuredClone(f.w.state), count = when === 'second part' ? 1 : 0
+        let writes = 0, revoked = false
+        f.hooks.beforeWrite = () => { if (++writes === count+1) revoked = true }
+        f.options.recheckBeforeWrite = () => !revoked
+        const out = await f.pilot()
+        expect(out).toMatchObject({status:count?'halted':'skipped',state:count?'suspended':'not_started',reason:'gate_unavailable',
+            parts:count,rows:count,pauseVerified:Boolean(count),writeDispatched:Boolean(count)})
+        expect(f.w.transactions.flatMap(t=>t.sql).some(q=>q.includes("SET status = 'closed'"))).toBe(false)
+        if (!count) expect(f.w.state).toEqual(before)
+        else expect(f.w.state.journal.filter(r=>r.status==='committed')).toHaveLength(1)
     })
     it.each(['small','part size','site','schema','uuid','campaign','manifest','counts','missing counts'] as const)('does not even suspend the wrong scope: %s', async which => {
         const f = await pilotFixture(which === 'small' ? [10] : undefined, which === 'part size' ? 500 : 100)

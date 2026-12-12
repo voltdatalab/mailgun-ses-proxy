@@ -52,6 +52,12 @@ test('native row waits include active at baseline AND elapsed episodes no longer
     const g=pilotFixture();g.c.active='2';const read=g.status;g.status=()=>{const rows=read();g.c.active='0';g.c.total='21';return rows}
     assert.deepEqual(await g.observe(),{ok:false,reason:'lock_wait',waits:3})
 })
+test('a wait resolved during the first ingestion query is not hidden in the baseline',async()=>{
+    const f=pilotFixture(), query=f.proxy.query
+    f.proxy.query=(...args)=>{f.c.total='21';return query(...args)}
+    assert.deepEqual(await f.observe(),{ok:false,reason:'lock_wait',waits:1})
+    assert.equal(f.commands.length,6);assert.equal(f.readings(),2);await f.close()
+})
 test('no guessed zero or classification from SQL text on missing, reset, invalid, unpinned or failed observations',async()=>{
     for (const change of [f=>{f.status=()=>[]},f=>{f.c.active=null},f=>{f.c.total='19'},f=>{f.c.active='01'},f=>{f.c.total='9007199254740992'},
         f=>{f.status=()=>Array(2).fill({Variable_name:'Innodb_row_lock_waits',Value:'0'})},f=>{f.row.db='other'},f=>{f.row.serverIdentity='other'},

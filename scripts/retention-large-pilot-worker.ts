@@ -56,7 +56,7 @@ export async function runClaimedPilot({root,env,day,claimFd,batchFd,nowMs,deadli
         handedOff = true // only the executor can attest to no dispatch after this point
         receipt = await runLargePilotNight({writer,reader,proxyPins:config.proxy,planSha256:approval.planSha256,
             manifestSha256:approval.manifestSha256,campaignSha256:approval.campaignSha256,expectedCounts:approval.counts,
-            ghost,control,gate,nowMs,...window})
+            ghost,control,gate,nowMs,...window,recheckBeforeWrite:() => recheckPilotApproval({root,approval})})
     } catch (error) {
         if (handedOff) throw error // no trustworthy receipt: launcher latches, never retries
         receipt = skipped('executor')

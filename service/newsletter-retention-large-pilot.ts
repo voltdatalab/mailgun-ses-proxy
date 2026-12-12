@@ -11,6 +11,7 @@ export type PilotOptions = Omit<LargeExecutorOptions, 'maxParts' | 'pilot'> & {
     /** From the independent campaign approval, not decoded from the supplied plan. */
     expectedCounts: LargePlanScope['expected']
     authorized?: () => boolean // local, synchronous wall-clock authorization; never a network observation
+    recheckBeforeWrite: () => boolean // local approval bytes only; after locks/proofs, before DML
     gate: () => Promise<PilotGate>; nowMs?: () => number; deadlineMs?: number // absolute on the same monotonic clock
 }
 export type MeasuredPilotReport = {
@@ -124,6 +125,8 @@ export async function runLargePilotNight(options: PilotOptions): Promise<Measure
         start() { started = clock() },
         partWriterStarted() { writerStarted = clock() },
         dispatched() {
+            if (options.recheckBeforeWrite?.() !== true) fail('gate_unavailable')
+            useful() // the local approval read must not extend the window
             report.writeDispatched = true
             // No pre-write observation describes the end of this part/close.
             // Only a new gate endpoint covering the dispatch can restore it.

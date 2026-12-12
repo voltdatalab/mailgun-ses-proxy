@@ -32,6 +32,7 @@ const safeError = e => publicErrors.has(e?.message) ? e.message : 'routine_faile
 const exact = (obj, keys) => obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).length === keys.length && keys.every(k => Object.hasOwn(obj,k))
 const matches = (v,re) => typeof v === 'string' && !/[\x00-\x1f\x7f]/.test(v) && re.test(v)
 
+const invalidPilotFlag = flag => flag !== undefined && flag !== '0' && flag !== '1'
 function command(argv, env, root) {
     const [action, file] = argv, nightly = action === 'nightly'
     check(nightly ? argv.length === 1 : ['discover','simulate','apply'].includes(action) && argv.length === 2, 'invalid_arguments')
@@ -42,7 +43,7 @@ function command(argv, env, root) {
     check(matches(base,/^[A-Za-z0-9][A-Za-z0-9._-]{0,155}\.json$/) && (nightly || file === base || file === manifest), 'invalid_arguments')
     const limit = env.RETENTION_LIMIT ?? '10'; check(matches(limit,/^(?:[1-9]\d?|100)$/), 'invalid_configuration')
     const flag = env.RETENTION_LARGE_PILOT
-    const pilot = flag === '1', invalidFlag = flag !== undefined && flag !== '0' && !pilot
+    const pilot = flag === '1', invalidFlag = invalidPilotFlag(flag)
     check(!pilot || (nightly && mode === 'apply'))
     return { action, mode, manifest, limit:Number(limit), pilot, invalidFlag }
 }
@@ -253,8 +254,10 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         const saved = loadManifest(manifest,config.proxy)
         callbacks = campaignCallbacks({env,config,sql,pool,work,spawn:deps.spawn,observe:deps.observe})
         // performance.now() starts at worker process startup, not after discovery.
+        let smallPreflightLock = false
         const result = await runBatch({manifest:saved,mode,limit,pausePath:pause,lockPath:path.join(work,'BATCH'),...callbacks,
-            deadlineMs:pilot ? smallPilotNightBudgetMs : workerBudgetMs, now:deps.now,discardPrepared:callbacks.cleanup,report})
+            deadlineMs:pilot ? smallPilotNightBudgetMs : workerBudgetMs, now:deps.now,discardPrepared:callbacks.cleanup,report,
+            onPreflightLock:() => { smallPreflightLock = true }})
         if (!pilot || result.status !== 'completed') return withWarning(result)
         // A completed empty batch is healthy. Release every small resource (not RUNNING)
         // before opening the pilot lane. Never let a foreign work file or BATCH be reused.
@@ -263,7 +266,7 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         const smallPool = pool; pool = undefined; await smallPool.end()
         checkRunning(); check(readdirSync(work).length === 0,'unsafe_state')
         attemptedReport = undefined // separate topic receipt, still under the same lifecycle lock
-        const large = await runPilotBatch({root, report, retainRunning:() => { locked = false }, now:deps.now, utcNow, night, smallSkips:small.skips, checkLifecycle:checkRunning,
+        const large = await runPilotBatch({root, report, retainRunning:() => { locked = false }, now:deps.now, utcNow, night, smallPreflightLock, smallSkips:small.skips, checkLifecycle:checkRunning,
             execute:async ctx => {
                 const invoke = deps.pilotWorker ?? (await import('./retention-pilot-dispatch.mjs')).dispatchPilot
                 return invoke({...ctx,root,config,env:{...env,RETENTION_LIMIT:'1'}})
@@ -294,7 +297,11 @@ export async function runRoutineCli(argv, env = process.env, deps = live) {
     try {
         const result = await runRoutine(argv,env,deps); console.log(result.help ?? JSON.stringify(result))
         return result.help || result.status === 'completed' || (result.mode === 'pilot' && result.status === 'partial' && result.state === 'partial_verified') ? 0 : 1
-    } catch (err) { console.error(JSON.stringify({status:'halted',reason:safeError(err),summary:err instanceof ReceiptFailure ? err.summary : undefined})); return 1 }
+    } catch (err) {
+        const summary = err instanceof ReceiptFailure ? err.summary : undefined
+        const warnings = !summary && invalidPilotFlag(env.RETENTION_LARGE_PILOT) ? {invalid_large_pilot_flag:1} : undefined
+        console.error(JSON.stringify({status:'halted',reason:safeError(err),summary,warnings})); return 1
+    }
 }
 if (import.meta.main) {
     process.umask(0o077)

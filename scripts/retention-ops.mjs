@@ -113,8 +113,9 @@ export function createPilotObserver(pool, proxy, options) {
             if (closed) { await client.release(); throw new Error('observer_closed') }
             conn = client
         }
-        const database = await observeDb(conn,proxy.siteId,env)
+        // Cover waits that start and resolve during the very first ingestion read.
         if (!first) { first = await locks(); last = first.total }
+        const database = await observeDb(conn,proxy.siteId,env)
         check(!closed)
         const {queues,reasons} = await observeQueues(env,sqs)
         const end = await locks()

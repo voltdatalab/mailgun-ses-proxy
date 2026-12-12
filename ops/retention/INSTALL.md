@@ -2,7 +2,7 @@
 
 **Regra de execução:** no Telegram, apresentar o número da fase, o host, o SHA e os blocos de comandos indicados abaixo, sem valores secretos. Aguardar o **sim de Felippe para esses blocos** antes de executar; um sim não autoriza a fase seguinte nem o rollback. Ao fim, entregar a conferência e parar. Sem aprovação, insumo ou canal privado, parar no primeiro comando afetado. Nunca fazer merge nem deploy do proxy por este roteiro. Na rotina de campanhas pequenas, o `apply` manual pertence exclusivamente à fase 8; configurar o `apply` noturno e habilitar o timer pertence exclusivamente à fase 9. Ambas exigem aprovação própria; publicar este documento não autoriza nenhuma execução.
 
-**Campanhas grandes:** o [roteiro de aprovação e ensaio do piloto de uma campanha](piloto-campanha-grande.md) é separado da onda manual e da rotina pequena. Exige selo v2, 7B de uma única campanha e telemetria independente; instalar a release com o piloto desligado não autoriza executá-lo.
+**Campanhas grandes:** o [roteiro de aprovação e ensaio do piloto de uma campanha](piloto-campanha-grande.md) é separado da onda manual. Na noite combinada, a rotina pequena termina primeiro; só então o piloto pode usar um selo v2, backup 7B restaurado e autorização do dia UTC. Instalar a release com o piloto desligado não autoriza executá-lo.
 
 ## Fase 1 — concluída: identificadores e IAM
 
