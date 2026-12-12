@@ -1,12 +1,12 @@
 // Operational controller. Importing it (including --help) opens no clients.
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, constants as F, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, rmdirSync, unlinkSync } from 'node:fs'
+import { closeSync, constants as F, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, rmdirSync, unlinkSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readPinnedGhostTotals } from './newsletter-retention-ghost-snapshot.mjs'
 import { ghostStateSha256 } from '../service/newsletter-retention-ghost-state.mjs'
-import { childTimeoutMs, socketTimeoutMs, workerBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
+import { childTimeoutMs, socketTimeoutMs, workerBudgetMs, smallPilotNightBudgetMs } from '../service/newsletter-retention-campaign-budget.mjs'
 import { campaignErrorFrom } from '../service/newsletter-retention-diagnostic.mjs'
 import { discover, loadManifest, saveManifest } from './retention-discovery.mjs'
 import { runBatch, runPilotBatch } from './retention-batch.mjs'
@@ -18,7 +18,7 @@ const usage = `Usage: node scripts/retention-routine.mjs discover MANIFEST | sim
 MANIFEST: a .json filename under ${ROOT}/manifests, or its absolute path.
 nightly discovers a new manifest; RETENTION_MODE defaults to simulate. Only explicit apply enables deletion.
 RETENTION_LIMIT: 1..100 campaigns (default 10). No automatic retries; RUNNING and PAUSE require operator reconciliation after an uncertain run.
-Exact RETENTION_LARGE_PILOT=1 is nightly-only and requires explicit apply/1 plus a pre-approved existing v2 plan; it never discovers a campaign.`
+Exact RETENTION_LARGE_PILOT=1 is nightly-only and requires explicit apply. Small campaigns keep RETENTION_LIMIT; then at most one separately approved existing large plan may run.`
 const tables = ['batches','messages','errors','notifications'], totals = ['recipients','delivered','failed','opened']
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
@@ -42,15 +42,14 @@ function command(argv, env, root) {
     check(matches(base,/^[A-Za-z0-9][A-Za-z0-9._-]{0,155}\.json$/) && (nightly || file === base || file === manifest), 'invalid_arguments')
     const limit = env.RETENTION_LIMIT ?? '10'; check(matches(limit,/^(?:[1-9]\d?|100)$/), 'invalid_configuration')
     const flag = env.RETENTION_LARGE_PILOT
-    check(flag === undefined || flag === '0' || flag === '1')
-    const pilot = flag === '1'
-    check(!pilot || (nightly && mode === 'apply' && env.RETENTION_LIMIT === '1'))
-    return { action, mode, manifest, limit:Number(limit), pilot }
+    const pilot = flag === '1', invalidFlag = flag !== undefined && flag !== '0' && !pilot
+    check(!pilot || (nightly && mode === 'apply'))
+    return { action, mode, manifest, limit:Number(limit), pilot, invalidFlag }
 }
 
 // A real, non-replaceable path. A root-owned sticky temp root is safe for
 // offline fixtures; the service path is constant, never taken from env/argv.
-function privateDir(dir, credential = false) {
+export function privateDir(dir, credential = false) {
     check(path.isAbsolute(dir) && realpathSync(dir) === dir, 'unsafe_state')
     let part = '/', fenced = false; const uid = process.geteuid()
     for (const name of dir.slice(1).split('/')) {
@@ -120,10 +119,10 @@ function campaignCallbacks({env, config, sql, pool, work, spawn, observe}) {
         } catch { throw new Error('snapshot_cleanup_failed') }
         finally { closeSync(fd); owned = undefined; evidence = undefined }
     }
-    function generate(c) {
+    async function generate(c) {
         check(!owned)
         const file = path.join(work,`${randomUUID()}.json`), start = Date.now()
-        const result = child(process.execPath,[snapshotScript,c.campaignSha256,file],{ PATH:'/usr/bin:/bin', LANG:'C' },35000,spawn)
+        const result = await child(process.execPath,[snapshotScript,c.campaignSha256,file],{ PATH:'/usr/bin:/bin', LANG:'C' },35000,spawn)
         if (!success(result)) {
             const err = line(result.stderr)
             if (!result.error && !result.signal && result.status === 1 && !result.stdout && err?.state === 'ghost_read_failed') throw new Error('ghost_read_failed')
@@ -143,19 +142,19 @@ function campaignCallbacks({env, config, sql, pool, work, spawn, observe}) {
         cleanup,
         async gate(c) {
             try {
-                evidence = generate(c)
+                evidence = await generate(c)
                 // Observe both operational gates last, immediately before dispatch.
                 const gate = await observe(pool,config.proxy.siteId,{env})
                 if (gate.ok !== true) throw new Error(gate.reasons?.[0] ?? 'unknown_gate_result')
                 return true
             } catch (error) { cleanup(); throw error }
         },
-        execute(c, mode) {
+        async execute(c, mode) {
             try {
                 check(evidence?.campaign === c.campaignSha256 && ['simulate','apply'].includes(mode))
                 const args = ['--no-env-file',singleScript,c.campaignSha256,tables.map(k => c.counts[k]).join(','),totals.map(k => c.ghost[k]).join(','),'--ghost-snapshot',evidence.file]
                 if (mode === 'apply') args.push('--apply')
-                const result = child(BUN,args,childEnv,childTimeoutMs(c.counts, mode === 'apply'),spawn)
+                const result = await child(BUN,args,childEnv,childTimeoutMs(c.counts, mode === 'apply'),spawn)
                 if (!success(result)) {
                     if (!result.error && !result.signal && result.status === 1 && result.stdout === '') {
                         const err = campaignErrorFrom(line(result.stderr), c.counts.batches)
@@ -172,8 +171,8 @@ function campaignCallbacks({env, config, sql, pool, work, spawn, observe}) {
                 return valid ? receipt : null // runBatch's typed invalid_receipt halt/latch
             } finally { cleanup() }
         },
-        postVerify(c, receipt) {
-            try { return generate(c).ghostStateSha256 === receipt.ghostStateSha256 } finally { cleanup() }
+        async postVerify(c, receipt) {
+            try { return (await generate(c)).ghostStateSha256 === receipt.ghostStateSha256 } finally { cleanup() }
         },
     }
 }
@@ -192,20 +191,29 @@ const live = {
 // executable paths, credential values, DB URLs, state roots or transport overrides.
 export async function runRoutine(argv, env = process.env, deps = live) {
     if (argv.length === 1 && argv[0] === '--help') return {help:usage}
-    const {root} = deps, {action,mode,manifest,limit,pilot} = command(argv,env,root)
+    const {root} = deps, {action,mode,manifest,limit,pilot,invalidFlag} = command(argv,env,root)
     const work = path.join(root,'RUNNING'), pause = path.join(root,'PAUSE')
     const noDispatch = pilot ? {mode:'pilot',attempted:0,succeeded:0} : {mode}
-    let locked = false, attemptedReport, pool, callbacks
+    let locked = false, workFd, attemptedReport, small, pool, callbacks
+    function checkRunning() {
+        if (workFd === undefined) return
+        const owner = fstatSync(workFd), named = lstatSync(work,{throwIfNoEntry:false})
+        if (!named || !named.isDirectory() || owner.ino !== named.ino || owner.dev !== named.dev) {
+            locked = false // not ours to unlink, even if the replacement is empty
+            throw new Error('unsafe_state')
+        }
+    }
+    function withWarning(s) { return invalidFlag ? {...s,warnings:{invalid_large_pilot_flag:1}} : s }
     function cleanupFailure() {
         // Reporting already happened under the lock. Never resend; retain exact
         // worker evidence in the private CLI record even if lock removal fails.
         const s = attemptedReport
-        return new ReceiptFailure('unsafe_state',{...s,status:'halted',succeeded:0,pauseVerified:false,
+        return new ReceiptFailure('unsafe_state',{...s,small,status:'halted',succeeded:0,pauseVerified:false,
             state:s.state === 'partial_verified' ? 'unknown' : s.state,
             reason:s.pilot?.status === 'halted' ? s.pilot.reason : 'pilot_execution_failed'})
     }
     async function report(summary) {
-        check(!attemptedReport); attemptedReport = summary
+        check(!attemptedReport); summary = withWarning(summary); attemptedReport = summary
         try { await deps.report(summary) } catch {
             if (locked) {
                 try { closeSync(openSync(pause,F.O_CREAT|F.O_EXCL|F.O_NOFOLLOW|F.O_WRONLY,0o600)) }
@@ -221,19 +229,15 @@ export async function runRoutine(argv, env = process.env, deps = live) {
             if (err.code !== 'EEXIST') throw err
             return await report({status:'locked',reason:'lock_exists',...noDispatch})
         }
+        if (pilot) {
+            try { workFd = openSync(work,F.O_RDONLY|F.O_DIRECTORY|F.O_NOFOLLOW) }
+            catch { locked = false; throw new Error('unsafe_state') }
+        }
         const paused = () => lstatSync(pause,{throwIfNoEntry:false}) !== undefined
         if (paused()) return await report({status:'paused',reason:'pause_present',...noDispatch})
-        if (pilot) {
-            // No discovery, saved legacy manifest, legacy executor or DB pool on this lane.
-            const {dispatchPilot,pilotNotLaunched} = await import('./retention-pilot-dispatch.mjs')
-            const invoke = deps.pilotWorker ?? dispatchPilot
-            return await runPilotBatch({root, report, retainRunning:() => { locked = false }, now:deps.now, utcNow:deps.utcNow,
-                execute: ctx => {
-                    let config
-                    try { config = pins(env) } catch { throw pilotNotLaunched }
-                    return invoke({ ...ctx, root, env, config })
-                }})
-        }
+        // A nightly invocation cannot claim tomorrow after a long small phase.
+        const utcNow = deps.utcNow ?? Date.now
+        const night = pilot ? new Date(utcNow()).toISOString().slice(0,10) : undefined
         const dir = path.dirname(manifest)
         try { mkdirSync(dir,{mode:0o700}) } catch (err) { if (err.code !== 'EEXIST') throw err }
         privateDir(dir)
@@ -249,23 +253,39 @@ export async function runRoutine(argv, env = process.env, deps = live) {
         const saved = loadManifest(manifest,config.proxy)
         callbacks = campaignCallbacks({env,config,sql,pool,work,spawn:deps.spawn,observe:deps.observe})
         // performance.now() starts at worker process startup, not after discovery.
-        return await runBatch({manifest:saved,mode,limit,pausePath:pause,lockPath:path.join(work,'BATCH'),...callbacks,
-            deadlineMs:workerBudgetMs,discardPrepared:callbacks.cleanup,report})
+        const result = await runBatch({manifest:saved,mode,limit,pausePath:pause,lockPath:path.join(work,'BATCH'),...callbacks,
+            deadlineMs:pilot ? smallPilotNightBudgetMs : workerBudgetMs, now:deps.now,discardPrepared:callbacks.cleanup,report})
+        if (!pilot || result.status !== 'completed') return withWarning(result)
+        // A completed empty batch is healthy. Release every small resource (not RUNNING)
+        // before opening the pilot lane. Never let a foreign work file or BATCH be reused.
+        small = result
+        callbacks.cleanup(); callbacks = undefined
+        const smallPool = pool; pool = undefined; await smallPool.end()
+        checkRunning(); check(readdirSync(work).length === 0,'unsafe_state')
+        attemptedReport = undefined // separate topic receipt, still under the same lifecycle lock
+        const large = await runPilotBatch({root, report, retainRunning:() => { locked = false }, now:deps.now, utcNow, night, smallSkips:small.skips, checkLifecycle:checkRunning,
+            execute:async ctx => {
+                const invoke = deps.pilotWorker ?? (await import('./retention-pilot-dispatch.mjs')).dispatchPilot
+                return invoke({...ctx,root,config,env:{...env,RETENTION_LIMIT:'1'}})
+            }})
+        return {...large,small}
     } catch (err) {
         if (!attemptedReport) await report({status:'halted',reason:safeError(err),mode})
         // A Telegram failure does not undo a commit. Preserve the sanitized
         // batch receipts for the private journal without attempting a resend.
-        if (safeError(err) === 'report_failed') throw new ReceiptFailure('report_failed',attemptedReport)
-        if (pilot && attemptedReport?.attempted === 1) throw cleanupFailure()
+        if (safeError(err) === 'report_failed') throw new ReceiptFailure('report_failed',small ? {...attemptedReport,small} : attemptedReport)
+        if (attemptedReport?.mode === 'pilot' && attemptedReport.attempted === 1) throw cleanupFailure()
+        if ((pilot || invalidFlag) && attemptedReport) throw new ReceiptFailure(safeError(err),attemptedReport)
         throw new Error(safeError(err))
     } finally {
         try { callbacks?.cleanup() } finally {
             try { if (pool) await pool.end() } finally {
                 // Never delete an unrecognized file or stale lock to make progress.
-                if (locked) try { rmdirSync(work) } catch (error) {
-                    if (pilot && attemptedReport?.attempted === 1) throw cleanupFailure()
+                try { if (locked) {checkRunning(); rmdirSync(work)} } catch (error) {
+                    if (attemptedReport?.mode === 'pilot' && attemptedReport.attempted === 1) throw cleanupFailure()
+                    if (pilot && attemptedReport) throw new ReceiptFailure('unsafe_state',attemptedReport)
                     throw error
-                }
+                } finally { if (workFd !== undefined) closeSync(workFd) }
             }
         }
     }

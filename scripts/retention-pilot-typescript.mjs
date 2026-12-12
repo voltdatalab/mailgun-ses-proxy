@@ -5,6 +5,7 @@ import { registerHooks } from 'node:module'
 const base = new URL('../service/',import.meta.url)
 const urls = new Map(['large-pilot','large-snapshot','large-executor','large-journal','large-absence','large-plan','large-residual','campaign-claim','ghost-snapshot']
     .map(name => [new URL(`newsletter-retention-${name}.js`,base).href,new URL(`newsletter-retention-${name}.ts`,base).href]))
+urls.set(new URL('./retention-pilot-manifest.js',import.meta.url).href,new URL('./retention-pilot-manifest.ts',import.meta.url).href)
 registerHooks({resolve(specifier,ctx,next) {
     if (specifier.startsWith('.') && ctx.parentURL?.startsWith('file:')) {
         const source = urls.get(new URL(specifier,ctx.parentURL).href)

@@ -60,6 +60,7 @@ class Netns(unittest.TestCase):
         self.proc = stack.enter_context(mock.patch.object(n.subprocess, 'run', side_effect=self.execute))
         self.mounted: tuple[int, int, int] | None = None
         self.actions = []
+        self.expected_worker = f'nucleo-retention-worker@{A}-nightly.service'
         self.ps, self.row = PS, ROW
         self.on_bind = lambda: None
         self.on_start = lambda: None
@@ -103,7 +104,7 @@ class Netns(unittest.TestCase):
             self.mounted = None
         elif args[0] == '/usr/bin/systemctl':
             self.assertEqual(args[1:3], ('--system', '--no-ask-password'))
-            self.assertEqual(args[4], f'nucleo-retention-worker@{A}-nightly.service')
+            self.assertEqual(args[4], self.expected_worker)
             self.actions.append(args[3])
             {'start': self.on_start, 'stop': self.on_stop}[args[3]]()
         else:
@@ -122,6 +123,21 @@ class Netns(unittest.TestCase):
         self.assertEqual(self.actions, ['bind', 'start', 'stop', 'unbind'])
         self.assertFalse(self.target.exists())
         self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_manual_resume_uses_only_its_own_oneshot(self):
+        self.expected_worker = f'nucleo-retention-pilot-resume@{A}-resume.service'
+        self.call('prepare', mode='resume')
+        self.call('run', mode='resume')
+        self.call('clean', mode='resume')
+        self.assertEqual(self.actions, ['bind', 'start', 'stop', 'unbind'])
+        unit = (OPS / 'nucleo-retention-pilot-resume@.service').read_text()
+        self.assertEqual([x for x in unit.splitlines() if x.startswith('LoadCredential=')],
+                         ['LoadCredential=proxy-password:/etc/nucleo-retention/secrets/proxy-password'])
+        for required in ['ExecStart=/usr/bin/env -i ', 'AssertPathExists=/run/netns/.nucleo-retention-state/%i/ready',
+                         'NetworkNamespacePath=/run/netns/nucleo-retention-proxy', 'User=nuclia',
+                         '/opt/nucleo-retention/release/scripts/retention-pilot-resume.ts resume', 'Restart=no']:
+            self.assertIn(required, unit)
+        self.assertNotIn('retention-routine.mjs', unit)
 
     def test_discovery_rejections(self):
         for ps in ['', CID[:12] + '\n', PS + PS, PS + '\n', CID.upper() + '\n', CID + 'x\n']:
@@ -319,7 +335,7 @@ class Netns(unittest.TestCase):
             run = pool.submit(self.call, 'run')
             try:
                 self.assertTrue(worker.wait(5))
-                for mode in ['check', 'simulation', 'nightly']:
+                for mode in ['check', 'simulation', 'nightly', 'resume']:
                     with self.assertRaises(n.Refused):
                         pool.submit(self.call, 'prepare', B, mode).result(timeout=3)
                     pool.submit(self.call, 'clean', B, mode).result(timeout=3)

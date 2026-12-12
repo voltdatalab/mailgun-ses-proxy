@@ -8,6 +8,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { decodePinnedTotals } from '../../scripts/newsletter-retention-ghost-snapshot.mjs'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
+import { reportParts } from '../../scripts/retention-ops.mjs'
 import { proxyOptions, runRoutine } from '../../scripts/retention-routine.mjs'
 
 const cli = fileURLToPath(new URL('../../scripts/retention-routine.mjs',import.meta.url))
@@ -80,6 +81,60 @@ test('absent and exact zero produce identical discovery, simulation/apply and ni
     } finally {hook.deregister()}
 })
 
+test('invalid pilot flag including empty is OFF, with one allowlisted warning in JSON and topic', async t => {
+    for (const flag of ['', 'false', '01', 'private-value\n']) {
+        const f=fixture(t); Object.assign(f.env,{RETENTION_LARGE_PILOT:flag,RETENTION_MODE:'apply'})
+        Object.defineProperty(f.deps,'pilotWorker',{get:()=>assert.fail('invalid flag accessed pilot')})
+        const s=await f.run('nightly'); assert.equal(s.succeeded,1); assert.equal(s.receipts[0].ghostVerified,true)
+        assert.deepEqual(f.reports,[s]); assert.deepEqual(s.warnings,{invalid_large_pilot_flag:1})
+        const text=reportParts({...s,warnings:{...s.warnings,private_extra:1}}).join('\n')
+        assert.match(text,/^warnings: invalid_large_pilot_flag=1$/m); assert.doesNotMatch(text+JSON.stringify(s),/private-value|private_extra/)
+        assert.deepEqual(readdirSync(f.root).sort(),['creds','manifests'])
+    }
+})
+const pilotReceipt = {mode:'pilot',status:'partial',state:'partial_verified',reason:'row_budget',parts:100,rows:10000,
+    partWriterMaxMs:2,writeDispatched:true,partP95Ms:3,partMaxMs:4,closeMs:null,waits:0,backlogStart:null,backlogEnd:null,backlogNet:null,
+    pauseVerified:false,prefixReconciled:false,quarantineWriter:false}
+test('pilot night keeps the small limit, all small postchecks, independent report and one lifecycle lock',async t=>{
+    const f=fixture(t,counts,[campaign,'c'.repeat(64)]); Object.assign(f.env,{RETENTION_LARGE_PILOT:'1',RETENTION_MODE:'apply',RETENTION_LIMIT:'2'})
+    let inode, poolEnded=false
+    const open=f.deps.openPool; f.deps.openPool=async opts=>{const pool=await open(opts); pool.end=async()=>{poolEnded=true}; return pool}
+    f.deps.report=s=>{inode??=statSync(f.work).ino; assert.equal(inode,statSync(f.work).ino); assert.ok(existsSync(path.join(f.work,'BATCH')));f.reports.push(s)}
+    f.deps.pilotWorker=ctx=>{
+        assert.equal(ctx.env.RETENTION_LIMIT,'1');assert.equal(f.env.RETENTION_LIMIT,'2');assert(poolEnded)
+        assert.equal(inode,statSync(f.work).ino);assert.deepEqual(readdirSync(f.work),['BATCH']);assert.equal(f.calls.length,6)
+        assert.deepEqual(f.reports.map(s=>[s.mode,s.limit,s.succeeded]),[['apply',2,2]]);assert(f.reports[0].receipts.every(r=>r.ghostVerified))
+        return pilotReceipt
+    }
+    const result=await f.run('nightly'); assert.deepEqual(f.reports.map(s=>s.mode),['apply','pilot']); assert.deepEqual(result.small,f.reports[0]);assert.deepEqual(result.pilot,pilotReceipt)
+})
+test('35-minute small deadline is enforced after its gate; the other 15 include both pilot tails',async t=>{
+    const f=fixture(t);Object.assign(f.env,{RETENTION_LARGE_PILOT:'1',RETENTION_MODE:'apply'})
+    let at=0;f.deps.now=()=>at; f.deps.observe=()=>{at=35*60_000;return {ok:true}}
+    f.deps.pilotWorker=ctx=>{assert.equal(ctx.deadlineMs+60_000,50*60_000);assert.equal(f.reports[0].limit,10);return pilotReceipt}
+    const result=await f.run('nightly');assert.deepEqual(result.small.skips,{worker_budget_exceeded:1}); assert.equal(f.calls.length,1);assert.deepEqual(result.pilot,pilotReceipt)
+})
+test('a known shared red gate on small is not retried for pilot, and no claim or PAUSE is created',async t=>{
+    const f=fixture(t); Object.assign(f.env,{RETENTION_LARGE_PILOT:'1',RETENTION_MODE:'apply'})
+    let calls=0;f.deps.pilotWorker=()=>{calls++;return pilotReceipt};f.deps.observe=()=>({ok:false,reasons:['recent_batches']})
+    const s=await f.run('nightly');assert.equal(calls,0); assert.equal(s.attempted,0); assert.deepEqual(s.small.skips,{recent_batches:1})
+    assert.deepEqual(f.reports.map(r=>r.status),['completed','skipped']); assert.match(reportParts(s)[0],/status=skipped reason=small_gate_blocked/)
+    assert(!existsSync(f.pause));assert(!readdirSync(f.root).some(k=>k.startsWith('PILOT-NIGHT')))
+})
+test('uncertain small child, failed small report, PAUSE or foreign leftover at handoff never opens pilot',async t=>{
+    for (const stop of ['uncertain','report','pause','foreign','batch']) {
+        const f=fixture(t);Object.assign(f.env,{RETENTION_LARGE_PILOT:'1',RETENTION_MODE:'apply'})
+        let calls=0;f.deps.pilotWorker=()=>{calls++;return pilotReceipt}
+        if(stop==='uncertain') {const spawn=f.deps.spawn; f.deps.spawn=(exe,...rest)=>exe===process.execPath?spawn(exe,...rest):{status:null,signal:'SIGKILL'}}
+        f.deps.report=s=>{f.reports.push(s);if(s.mode!=='apply')return
+            if(stop==='report')throw Error('private');if(stop==='pause')writeFileSync(f.pause,'',{mode:0o600})
+            if(stop==='foreign'||stop==='batch')writeFileSync(path.join(f.work,stop==='batch'?'BATCH/foreign':'foreign'),'')}
+        if(['report','foreign','batch'].includes(stop))await assert.rejects(f.run('nightly'))
+        else assert.equal((await f.run('nightly')).reason,stop==='pause'?'pause_present':'execution_failed')
+        assert.equal(calls,0); assert(!readdirSync(f.root).some(k=>k.startsWith('PILOT-NIGHT')))
+        assert.equal(existsSync(f.work),stop==='foreign'||stop==='batch'); assert.equal(existsSync(f.pause),['uncertain','report','pause'].includes(stop))
+    }
+})
 test('real CLI help and bad invocation are offline and redact argv', () => {
     for (const [args,status] of [[['--help'],0],[['apply','../unsafe-private.json'],1],[['nightly','--apply'],1],[['nightly'],1]]) {
         const result = spawnSync(process.execPath,[cli,...args],{encoding:'utf8',env:{RETENTION_MODE:'APPLY'}})

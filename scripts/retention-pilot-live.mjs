@@ -94,21 +94,14 @@ export function workerControl(root,day,claimFd,batchFd) {
         },
     }
 }
-export function freshPilotGate({pool,env,root,approval,control,observe,telemetry}) {
+export function freshPilotGate({root,approval,control,recheck,observe}) {
     return async () => {
-        const stop = reason => ({ok:false,reason,waits:null,backlog:null})
+        const stop = reason => ({ok:false,reason,waits:null})
         if (await control.isPaused()) return stop('paused')
-        // Sample telemetry AFTER the potentially slow DB/SQS query; never
-        // reuse a cached green sample or substitute the queue count for backlog.
-        const op = await observe(pool,approval.proxy.siteId,{env})
-        // A lock refusal from the pinned SQL read is sufficient to stop; don't
-        // lose it to a later telemetry timeout or imply we collected a gauge.
-        if (op.ok === false && op.reasons?.includes('lock_error')) return stop('lock_error')
-        const t = await telemetry({root,approval})
+        if (recheck({root,approval}) !== true) return stop('gate_unavailable')
+        const measured = await observe()
+        if (measured.ok !== true) return measured
         if (await control.isPaused()) return stop('paused')
-        if (t.ok !== true) return t
-        if (op.ok !== true) return {...t,ok:false,reason:op.reasons?.includes('recent_batches') ? 'ingestion' :
-            op.reasons?.includes('database_unavailable') ? 'telemetry' : 'queue'}
-        return t
+        return recheck({root,approval}) === true ? measured : stop('gate_unavailable')
     }
 }

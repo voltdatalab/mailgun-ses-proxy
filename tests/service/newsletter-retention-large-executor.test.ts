@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { PrismaClient } from '../../lib/generated/index.js'
 import { ghostStateSha256 } from '../../service/newsletter-retention-ghost-state.mjs'
 import { executeLargePlan, partReadbackComplete } from '../../service/newsletter-retention-large-executor.js'
+import { checkPilotReport } from '../../service/newsletter-retention-pilot-report.mjs'
 import { pilotWindow } from '../../scripts/retention-pilot-live.mjs'
 import { pilotUsefulMs } from '../../service/newsletter-retention-campaign-budget.mjs'
 import { runLargePilotNight, type PilotGate, type PilotOptions } from '../../service/newsletter-retention-large-pilot.js'
@@ -49,12 +50,13 @@ async function scenario(attested = true, afterCloseCommit?: (w: Model) => void, 
         return path
     }) }
     await persistLargePlan(w, plan); w.transactions.length = 0
-    const hooks: { beforeRead?: (db: Model) => void; beforeWrite?: (db: Model, opts: Options) => void } = {}
+    const hooks: { afterCommit?: (sql: string) => void; beforeRead?: (db: Model) => void; beforeWrite?: (db: Model, opts: Options) => void } = {}
     const disconnect = vi.fn(async () => {})
     const writer = { $disconnect:disconnect, async $transaction<T>(fn: (tx: FakeTx) => Promise<T>, opts: Options) {
         hooks.beforeWrite?.(w, opts)
         const result = await w.$transaction(tx => { ids.set(tx,'writer'); return fn(tx) }, opts)
         const sql = w.transactions.at(-1)!.sql.join(' ')
+        hooks.afterCommit?.(sql) // actual model commit, before delivery of the writer ACK
         if (flags.loseNextPartAck && sql.includes("SET status = 'committed'")) throw new Error('private ACK')
         if (sql.includes("SET status = 'closed'")) {
             afterCloseCommit?.(w)
@@ -80,7 +82,8 @@ async function scenario(attested = true, afterCloseCommit?: (w: Model) => void, 
         expect(current.planSha256).toBe(plan.planSha256)
         return { endsParent: ordinal => JSON.parse(current.parts[ordinal-1].bodyJson).table === 'B', remove:deleteLargePart, readback:readPart }
     })
-    deleteLargePart.mockImplementation(async (tx, ordinal) => {
+    deleteLargePart.mockImplementation(async (tx, ordinal, beforeDelete) => {
+        await beforeDelete?.()
         calls.push(`${ids.get(tx)}:local:${ordinal}`)
         return mark(tx as unknown as FakeTx, { ...plan.parts[ordinal-1], ...plan })
     })
@@ -373,28 +376,61 @@ describe('single-lane large executor (offline)', () => {
 // mocked runner, global timing subscriber, DB client creation or runtime flag.
 async function pilotFixture(messages = [1,1,1,1,1], partSize: 100 | 500 = 100) {
     const f = await scenario(true, undefined, { messages, partSize })
-    const time = { ms:0 }, sample = { ok:true, reason:'ok', waits:0, backlog:1000 } as const
+    const time = { ms:0 }, sample = { ok:true, reason:'ok', waits:0 } as const
     const gate = vi.fn<() => Promise<PilotGate>>(async () => sample)
     const options: PilotOptions = { ...f.opts, campaignSha256:hash(batchId), proxyPins:{ siteId:'site',databaseName:'proxy',serverUuid:'server' },
         expectedCounts:{ B:messages.length,M:messages.reduce((a,b)=>a+b),E:0,N:0 }, gate,nowMs:() => time.ms }
-    const pilot = () => runLargePilotNight(options)
+    const pilot = async () => {
+        const report = await runLargePilotNight(options)
+        expect(checkPilotReport(report)).toEqual(report)
+        return report
+    }
     return { ...f, gate, options, time, pilot, sample }
 }
 
 describe('large pilot policy over the single-lane executor', () => {
-    it('reports only this invocation, from independent readbacks, including arrivals and full close; terminal verification is receipt-only', async () => {
+    it('reports only this invocation, from independent readbacks, including full close; terminal verification is receipt-only', async () => {
         const f = await pilotFixture([1,1,1,1,11]), del = deleteLargePart.getMockImplementation()!
         deleteLargePart.mockImplementation(async (...args) => { f.time.ms += args[1]; return del(...args) })
-        // Observe independent eligible backlog, not queue depth or number deleted.
-        f.gate.mockImplementation(async () => ({ ...f.sample, backlog:1000+3*Math.min(1,deleteLargePart.mock.calls.length)
-            -f.w.state.journal.reduce((sum,r) => sum+(r.affectedRows ?? 0),0) }))
         const collect = f.ghost.collect.getMockImplementation()!
         f.ghost.collect.mockImplementation(async () => { f.time.ms += 20; return collect() })
         const result = await f.pilot()
         expect(result).toEqual({ mode:'pilot',status:'completed',state:'closed',reason:'ok',parts:10,rows:20,partP95Ms:10,partMaxMs:10,
-            closeMs:20,waits:0,backlogStart:1000,backlogEnd:983,backlogNet:17,pauseVerified:false,prefixReconciled:false,quarantineWriter:false })
+            writeDispatched:true,partWriterMaxMs:10,closeMs:20,waits:0,backlogStart:null,backlogEnd:null,backlogNet:null,pauseVerified:false,prefixReconciled:false,quarantineWriter:false })
         expect(f.calls.filter(c=>c === 'reader:0')).toHaveLength(1)
-        expect(await f.pilot()).toMatchObject({status:'completed',parts:0,rows:0,partP95Ms:null,partMaxMs:null,closeMs:null,backlogNet:0})
+        expect(await f.pilot()).toMatchObject({status:'completed',parts:0,rows:0,partP95Ms:null,partMaxMs:null,closeMs:null,backlogNet:null})
+    })
+    it.each([2_000, 2_000.1])('measures through part COMMIT ACK, excludes readback, and exempts a 3s close (%s ms)', async duration => {
+        const f = await pilotFixture()
+        f.hooks.afterCommit = sql => {
+            if (sql.includes("SET status = 'committed'")) f.time.ms += duration
+            if (sql.includes("SET status = 'closed'")) f.time.ms += 3_000
+        }
+        f.hooks.beforeRead = () => { f.time.ms += 2_100 }
+        f.gate.mockResolvedValue({ok:true,reason:'ok',waits:0}) // no producer required
+        const result = await f.pilot()
+        expect(result).toMatchObject({writeDispatched:true,partWriterMaxMs:Math.ceil(duration),backlogNet:null})
+        expect(result.partMaxMs!).toBeGreaterThan(result.partWriterMaxMs!)
+        if (duration > 2_000) {
+            expect(result).toMatchObject({status:'halted',reason:'delete_slow',state:'suspended',parts:1,rows:1,prefixReconciled:true,pauseVerified:true})
+            expect(f.calls).toContain('reader:absence:1'); expect(deleteLargePart).toHaveBeenCalledOnce()
+        } else {
+            expect(result).toMatchObject({status:'completed',state:'closed',parts:10,rows:10})
+            expect(result.closeMs!).toBeGreaterThanOrEqual(3_000); expect(f.control.pause).not.toHaveBeenCalled()
+        }
+    })
+    it.each(['before', 'after'] as const)('a red gate %s close-only dispatch uses this night, not historical parts', async when => {
+        const f = await pilotFixture(), collect = f.ghost.collect.getMockImplementation()!
+        f.ghost.collect.mockImplementationOnce(collect).mockImplementationOnce(async () => { f.time.ms = pilotUsefulMs-1_000; return collect() })
+        expect(await f.pilot()).toMatchObject({status:'partial',parts:10,closeMs:null})
+        const prefix = structuredClone(f.w.state.journal)
+        f.ghost.collect.mockClear(); f.w.transactions.length = 0
+        f.gate.mockImplementation(async () => (when === 'before' ? f.ghost.collect.mock.calls.length >= 2 : f.w.state.journal[0].status === 'closed')
+            ? {...f.sample,ok:false,reason:'queue'} : f.sample)
+        expect(await f.pilot()).toMatchObject({status:when === 'before'?'skipped':'halted',state:when === 'before'?'not_started':'closed',
+            reason:'queue',parts:0,rows:0,writeDispatched:when === 'after',pauseVerified:when === 'after'})
+        if (when === 'before') { expect(f.w.state.journal).toEqual(prefix); expect(f.w.transactions).toHaveLength(0) }
+        expect(deleteLargePart).toHaveBeenCalledTimes(10)
     })
     it.each(['small','part size','site','schema','uuid','campaign','manifest','counts','missing counts'] as const)('does not even suspend the wrong scope: %s', async which => {
         const f = await pilotFixture(which === 'small' ? [10] : undefined, which === 'part size' ? 500 : 100)
@@ -405,7 +441,7 @@ describe('large pilot policy over the single-lane executor', () => {
         if (which === 'manifest') f.options.manifestSha256 = hash('wrong')
         if (which === 'counts') f.options.expectedCounts.N++
         if (which === 'missing counts') Reflect.deleteProperty(f.options,'expectedCounts')
-        expect(await f.pilot()).toMatchObject({status:'halted',state:'unknown',reason:'scope',parts:0,rows:0,pauseVerified:true})
+        expect(await f.pilot()).toMatchObject({status:'skipped',state:'not_started',reason:'scope',parts:0,rows:0,pauseVerified:false})
         expect(f.w.transactions).toHaveLength(0); expect(f.ghost.collect).not.toHaveBeenCalled()
     })
     it.each(['campaign','Ghost schema','Ghost UUID','expected totals','original state'] as const)('refuses mismatched %s in fresh Ghost evidence', async which => {
@@ -417,18 +453,19 @@ describe('large pilot policy over the single-lane executor', () => {
         if (which === 'expected totals') pins.expected.opened++
         if (which === 'original state') f.flags.drift = true
         f.options.ghost = { pins, collect:f.ghost.collect }
-        expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',parts:0,rows:0,pauseVerified:true})
+        expect(await f.pilot()).toMatchObject({status:'skipped',state:'not_started',writeDispatched:false,parts:0,rows:0,pauseVerified:false})
         expect(deleteLargePart).not.toHaveBeenCalled()
     })
-    it.each(['queue','latency','ingestion','lock_error','telemetry','paused'] as const)('fresh %s failure after initial Ghost cannot dispatch the first part', async reason => {
+    it.each(['queue','ingestion','lock_error','gate_unavailable','paused'] as const)('fresh %s failure after initial Ghost cannot dispatch the first part', async reason => {
         const f = await pilotFixture()
         f.gate.mockResolvedValueOnce(f.sample).mockImplementationOnce(async () => {
             expect(f.ghost.collect).toHaveBeenCalledOnce(); return { ...f.sample,ok:false,reason }
         })
-        expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',reason,parts:0,rows:0,pauseVerified:true})
+        expect(await f.pilot()).toMatchObject({status:'skipped',state:'not_started',writeDispatched:false,reason,parts:0,rows:0,pauseVerified:false})
+        expect(f.control.pause).not.toHaveBeenCalled(); expect(f.w.transactions).toHaveLength(0)
         expect(deleteLargePart).not.toHaveBeenCalled(); expect(f.gate).toHaveBeenCalledTimes(2)
     })
-    it.each(['missing backlog','missing waits','positive waits','unsanitized error','unknown reason','contradiction'] as const)('stops on %s and retains the independently verified prefix', async which => {
+    it.each(['missing waits','positive waits','unsanitized error','unknown reason','contradiction'] as const)('stops on %s and retains the independently verified prefix', async which => {
         const f = await pilotFixture()
         f.gate.mockImplementation(async () => {
             if (!deleteLargePart.mock.calls.length) return f.sample
@@ -436,11 +473,10 @@ describe('large pilot policy over the single-lane executor', () => {
             if (which === 'unsanitized error') throw Error('private SQL')
             if (which === 'unknown reason') return { ...f.sample,ok:false,reason:'private SQL' } as unknown as PilotGate
             if (which === 'contradiction') return { ...f.sample,ok:true,reason:'ingestion' }
-            if (which === 'missing backlog') return { ...f.sample,backlog:null }
             return { ...f.sample, waits:which === 'missing waits' ? null : 1 }
         })
         const result = await f.pilot()
-        expect(result).toMatchObject({status:'halted',state:'suspended',reason:which === 'positive waits' ? 'lock_wait':'telemetry',parts:1,rows:1})
+        expect(result).toMatchObject({status:'halted',state:'suspended',reason:which === 'positive waits' ? 'lock_wait':'gate_unavailable',parts:1,rows:1,prefixReconciled:true})
         expect(JSON.stringify(result)).not.toContain('private'); expect(deleteLargePart).toHaveBeenCalledOnce()
     })
     it.each(['pre-close Ghost','final readback'] as const)('an observation after %s cannot be bypassed or unclose a durable closure', async when => {
@@ -456,8 +492,8 @@ describe('large pilot policy over the single-lane executor', () => {
         const f = await pilotFixture([9999,1,1,1,1])
         expect(await f.pilot()).toMatchObject({status:'partial',reason:'row_budget',state:'partial_verified',rows:10000,parts:101})
         expect(f.w.state.journal[0].status).toBe('open'); expect(f.control.pause).not.toHaveBeenCalled()
-        f.gate.mockResolvedValueOnce({ ...f.sample,ok:false,reason:'latency' })
-        expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',reason:'latency',rows:0,parts:0,pauseVerified:true})
+        f.gate.mockResolvedValueOnce({ ...f.sample,ok:false,reason:'queue' })
+        expect(await f.pilot()).toMatchObject({status:'skipped',state:'not_started',reason:'queue',rows:0,parts:0,pauseVerified:false})
         expect(deleteLargePart).toHaveBeenCalledTimes(101)
     }, 60_000)
     it('refuses the whole next sealed part when the remaining budget cannot fit it', async () => {
@@ -488,34 +524,51 @@ describe('large pilot policy over the single-lane executor', () => {
         deleteLargePart.mockImplementationOnce(async (...args) => { await del(...args); throw Object.assign(Error('private'),{code:'P2010',meta:{code:String(errno)}}) })
         f.control.pause.mockRejectedValue(Error('private')); f.flags.loseSuspendAck = true
         expect(await f.pilot()).toMatchObject({status:'halted',state:'unknown',reason:'lock_error',rows:0,parts:0,pauseVerified:false,
-            backlogStart:1000,waits:null,backlogEnd:null,backlogNet:null})
+            backlogStart:null,waits:null,backlogEnd:null,backlogNet:null})
         expect(f.w.state.present.has('M:b:m0')).toBe(true); expect(deleteLargePart).toHaveBeenCalledOnce()
     })
     it.each([true,false])('unknown ACK never advances; only a reconciled prefix contributes a new part (reconciled=%s)', async reconcile => {
         const f = await pilotFixture(); f.flags.loseNextPartAck = true
         if (!reconcile) vi.mocked(assertLargeResidual).mockResolvedValueOnce(undefined).mockRejectedValue(Error('private'))
-        expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',reason:'commit_unknown',rows:reconcile ? 1:0,parts:reconcile ? 1:0,
+        expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',reason:'commit_unknown',rows:reconcile ? 1:null,parts:reconcile ? 1:null,
             prefixReconciled:reconcile,partMaxMs:null,pauseVerified:true,waits:null,backlogEnd:null,backlogNet:null})
         expect(deleteLargePart).toHaveBeenCalledOnce()
     })
-    it('never counts a newly ACKed part before independent readback or trusts a lookalike commit error from that read', async () => {
+    it('counts an ACKed part only after an exact independent recovery proof; rejects a lookalike commit error from normal readback', async () => {
         const f = await pilotFixture()
         // Part 2 ends parent B (full readback); part 3 is local again.
         readPart.mockReset().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new JournalCommitUnknown(f.plan.planSha256,3,null))
         const report = await f.pilot()
-        expect(report).toMatchObject({status:'halted',reason:'executor',state:'suspended',parts:2,rows:2,prefixReconciled:false,waits:null,backlogEnd:null,backlogNet:null})
+        expect(report).toMatchObject({status:'halted',reason:'executor',state:'suspended',parts:3,rows:3,prefixReconciled:true,waits:null,backlogEnd:null,backlogNet:null})
         expect(f.w.state.journal.filter(r => r.status === 'committed')).toHaveLength(3)
+    })
+    it('keeps an ACKed slow write unknown if both independent proofs fail; never fills counts from writer ACK', async () => {
+        const f = await pilotFixture()
+        f.hooks.afterCommit = sql => { if (sql.includes("SET status = 'committed'")) f.time.ms += 2_001 }
+        readPart.mockRejectedValueOnce(Error('readback unavailable'))
+        vi.mocked(assertLargeResidual).mockResolvedValueOnce(undefined).mockRejectedValue(Error('reconciliation unavailable'))
+        expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',partWriterMaxMs:2001,partMaxMs:null,
+            rows:null,parts:null,prefixReconciled:false,pauseVerified:true,writeDispatched:true})
+        expect(deleteLargePart).toHaveBeenCalledOnce(); expect(f.w.state.journal[1].status).toBe('committed')
+    })
+    it('red after a verified budget exit and writer disposal suspends, verifies the prefix, and releases the fence connection', async () => {
+        const f = await pilotFixture(), read = readPart.getMockImplementation()!
+        readPart.mockImplementationOnce(async (...args) => { await read(...args); f.time.ms = pilotUsefulMs-100_000 })
+        f.gate.mockImplementation(async () => f.disconnect.mock.calls.length ? {...f.sample,ok:false,reason:'queue'} : f.sample)
+        expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',reason:'queue',rows:1,parts:1,prefixReconciled:true,
+            writeDispatched:true,pauseVerified:true,quarantineWriter:false})
+        expect(deleteLargePart).toHaveBeenCalledOnce(); expect(f.disconnect).toHaveBeenCalledTimes(2)
     })
     it('re-admits with a fresh gate even after a green post-part gate; no pilot timing enters the global fixture channel', async () => {
         const f = await pilotFixture(), globalMark = vi.fn()
         let done = 0
         f.gate.mockImplementation(async () => {
-            if (deleteLargePart.mock.calls.length === 1 && ++done === 2) return { ...f.sample,ok:false,reason:'latency' }
+            if (deleteLargePart.mock.calls.length === 1 && ++done === 2) return { ...f.sample,ok:false,reason:'queue' }
             return f.sample
         })
         partReadbackComplete.subscribe(globalMark)
         try {
-            expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',parts:1,rows:1,reason:'latency'})
+            expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',parts:1,rows:1,reason:'queue'})
             expect(done).toBe(2); expect(globalMark).not.toHaveBeenCalled()
         } finally { partReadbackComplete.unsubscribe(globalMark) }
     })
@@ -537,7 +590,8 @@ describe('large pilot policy over the single-lane executor', () => {
         } else {
             f.w.absentResidual = () => { wall = expiresMs; return false } // during writer-side retained-key proof
         }
-        expect(await f.pilot()).toMatchObject({status:'halted',state:'suspended',reason:'executor',pauseVerified:true,parts:kind === 'part' ? 0 : 10})
+        expect(await f.pilot()).toMatchObject({status:kind === 'part' ? 'skipped':'halted',state:kind === 'part' ? 'not_started':'suspended',
+            reason:'executor',writeDispatched:kind === 'close',pauseVerified:kind === 'close',parts:kind === 'part' ? 0 : 10})
         expect(wall).toBe(expiresMs); expect(f.time.ms).toBe(0)
         expect(f.w.transactions.flatMap(t => t.sql).some(q => q.includes("SET status = 'closed'"))).toBe(false)
         if (kind === 'part') expect(f.w.state.present.has('M:b:m0')).toBe(true)
@@ -565,16 +619,16 @@ describe('large pilot policy over the single-lane executor', () => {
             f.time.ms=599_000 // still time to prove a clean partial, but not to admit the first part
             f.disconnect.mockImplementationOnce(async () => { f.time.ms=600_001 })
         }
-        expect(await f.pilot()).toMatchObject({status:'halted',reason:'executor',state:'suspended',parts:0,pauseVerified:true})
+        expect(await f.pilot()).toMatchObject({status:'skipped',reason:'executor',state:'not_started',parts:0,pauseVerified:false})
         expect(deleteLargePart).not.toHaveBeenCalled()
         expect(f.w.transactions.some(t => t.options.timeout === 7_000)).toBe(false)
     })
     it('exhausted reconciliation tail keeps PAUSE and reports uncertainty rather than dispatching a late fence', async () => {
         const f = await pilotFixture(); f.options.deadlineMs = 600_000
-        f.gate.mockResolvedValueOnce(f.sample).mockImplementationOnce(async () => { f.time.ms=600_000; return f.sample })
+        f.gate.mockImplementation(async () => { if (deleteLargePart.mock.calls.length) f.time.ms=600_000; return f.sample })
         f.hooks.beforeRead = () => { if (f.flags.paused) f.time.ms=630_000 } // time spent acquiring the stop view
-        expect(await f.pilot()).toMatchObject({status:'halted',reason:'executor',state:'unknown',parts:0,pauseVerified:true,prefixReconciled:false})
-        expect(f.w.transactions).toHaveLength(0); expect(f.w.state.journal[0].status).toBe('open')
+        expect(await f.pilot()).toMatchObject({status:'halted',reason:'executor',state:'unknown',parts:1,pauseVerified:true,prefixReconciled:false})
+        expect(f.w.transactions).toHaveLength(1); expect(f.w.state.journal[0].status).toBe('open')
     })
     it('does not turn a lost close ACK into success or count the close as a part', async () => {
         const f = await pilotFixture(); f.flags.loseCloseAck = true
@@ -586,7 +640,7 @@ describe('large pilot policy over the single-lane executor', () => {
         f.disconnect.mockImplementationOnce(async () => { f.time.ms = 900_001 })
         expect(await f.pilot()).toMatchObject({status:'halted',state:'closed',reason:'executor',rows:10,parts:10,pauseVerified:true})
     })
-    it('bounds a stuck read-only gate and attempts independent verified suspension even when PAUSE is unacknowledged', async () => {
+    it('bounds a stuck initial gate without PAUSE or header mutation', async () => {
         const f = await pilotFixture(); let entered!: () => void
         const waiting = new Promise<void>(resolve => { entered=resolve })
         f.gate.mockImplementationOnce(() => { entered(); return new Promise(() => {}) })
@@ -594,7 +648,7 @@ describe('large pilot policy over the single-lane executor', () => {
         vi.useFakeTimers()
         try {
             const run = f.pilot(); await waiting; await vi.advanceTimersByTimeAsync(10_001)
-            expect(await run).toMatchObject({status:'halted',state:'suspended',reason:'telemetry',parts:0,pauseVerified:false})
+            expect(await run).toMatchObject({status:'skipped',state:'not_started',reason:'gate_unavailable',parts:0,pauseVerified:false})
         } finally { vi.useRealTimers() }
     })
 })

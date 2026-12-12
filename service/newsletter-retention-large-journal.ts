@@ -177,6 +177,20 @@ async function snapshot(tx: JournalTx, sha: string): Promise<JournalSnapshot | n
         nextOrdinal: state === 'open' ? plan.parts[receipts.length]?.ordinal ?? null : null }
 }
 
+// Caller already holds the journal's MDL via the snapshot or LIMIT 0 open. Never
+// certify an atomic receipt across a nontransactional journal or a changed
+// key charset. Match metadata identifiers and the actual shape byte-for-byte.
+export async function journalStorage(tx: JournalTx) {
+    const rows = await tx.$queryRaw<{ col: string; coll: string; engine: string }[]>`SELECT c.COLUMN_NAME AS col,
+        c.COLLATION_NAME AS coll, t.ENGINE AS engine FROM information_schema.COLUMNS c
+        JOIN information_schema.TABLES t ON BINARY t.TABLE_SCHEMA = BINARY c.TABLE_SCHEMA AND BINARY t.TABLE_NAME = BINARY c.TABLE_NAME
+        WHERE BINARY c.TABLE_SCHEMA = BINARY DATABASE() AND BINARY c.TABLE_NAME = BINARY 'NewsletterRetentionLargeJournal'
+        AND BINARY c.COLUMN_NAME IN ('planSha256','entrySha256','status','siteId','batchId') AND BINARY t.TABLE_TYPE = BINARY 'BASE TABLE'`
+    const columns = ['planSha256','entrySha256','status','siteId','batchId']
+    check(rows.length === columns.length && columns.every((col,i) => rows.some(r => r.col === col && r.engine === 'InnoDB'
+        && r.coll === (i < 3 ? 'ascii_bin' : 'utf8mb4_unicode_ci'))), 'unsafe journal storage')
+}
+
 /** Same transaction as the caller's retained-key proof. Absence of a header
  * is never evidence that an unacknowledged transaction rolled back. */
 export async function readLargeJournalTx(tx: JournalTx, sha: string) {
@@ -338,22 +352,30 @@ Promise<{ outcome: 'committed' | 'alreadyCommitted'; receipt: PartReceipt }> {
 
 // A stale operator decision must not resume a later suspension (ABA). Both
 // transitions require the version read during the caller's reconciliation.
-async function changeState(db: JournalDatabase, input: SealedPlan, version: number, from: 'open' | 'suspended', to: 'open' | 'suspended') {
+type ResumeChecks<Tx> = { prior: ExpectedProgress; prove: (tx: Tx) => Promise<void>; guard: () => void }
+async function changeState<Tx extends JournalTx>(db: JournalDatabase<Tx>, input: SealedPlan, version: number, from: 'open' | 'suspended', to: 'open' | 'suspended', checks?: ResumeChecks<Tx>) {
     const plan = pin(input, to !== 'suspended'), sha = plan.planSha256
     check(Number.isSafeInteger(version) && version >= 0, 'invalid state version')
     await writeOnce(db, sha, 0, fullBudget, async tx => {
         await verifyInstance(tx, plan)
         const row = await lockRow(tx, sha, 0)
         check(verifyHeader(row, plan) === from && row.stateVersion === version, 'state transition refused')
-        await committedPrefix(tx, plan)
+        await committedPrefix(tx, plan, checks?.prior)
+        if (checks) {
+            check(checks.prior.stateVersion === version, 'state transition refused')
+            await checks.prove(tx) // same RR writer, holding the header mutex through COMMIT
+            checks.guard()
+        }
         check(await tx.$executeRaw`UPDATE NewsletterRetentionLargeJournal SET status = ${to}, stateVersion = stateVersion + 1
             WHERE planSha256 = CONVERT(${sha} USING ascii) COLLATE ascii_bin AND ordinal = 0 AND status = CONVERT(${from} USING ascii) COLLATE ascii_bin AND stateVersion = ${version}` === 1, 'state transition failed')
         const after = await lockRow(tx, sha, 0)
         check(verifyHeader(after, plan) === to && after.stateVersion === version + 1, 'state readback mismatch')
+        checks?.guard()
     })
 }
 export const suspendLargeJournal = (db: JournalDatabase, plan: SealedPlan, expectedVersion: number) => changeState(db, plan, expectedVersion, 'open', 'suspended')
-export const resumeLargeJournal = (db: JournalDatabase, plan: SealedPlan, expectedVersion: number) => changeState(db, plan, expectedVersion, 'suspended', 'open')
+export const resumeLargeJournal = <Tx extends JournalTx>(db: JournalDatabase<Tx>, plan: SealedPlan, expectedVersion: number, checks?: ResumeChecks<Tx>) =>
+    changeState(db, plan, expectedVersion, 'suspended', 'open', checks)
 
 async function observation(tx: JournalTx) {
     const rows = await tx.$queryRaw<{ sessionId: bigint; nowUtc: Date; readOnly: bigint | number }[]>`SELECT CONNECTION_ID() AS sessionId,

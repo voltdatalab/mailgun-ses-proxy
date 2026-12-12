@@ -10,7 +10,7 @@ const ROOT = '/var/lib/nucleo-retention'
 function check(ok: unknown): asserts ok { if (!ok) throw new Error('pilot_worker_failed') }
 async function main(): Promise<PilotReport> {
     const env = process.env, [day,until] = process.argv.slice(2)
-    const nowMs = () => Number(process.hrtime.bigint()/BigInt(1_000_000)), deadlineMs = Number(until)
+    const nowMs = () => Number(process.hrtime.bigint()) / 1_000_000, deadlineMs = Number(until)
     check(process.argv.length === 4 && env.RETENTION_LARGE_PILOT === '1' && env.RETENTION_MODE === 'apply' && env.RETENTION_LIMIT === '1' &&
         day === new Date().toISOString().slice(0,10) && String(deadlineMs) === until && Number.isSafeInteger(deadlineMs) && deadlineMs > nowMs() &&
         deadlineMs-nowMs() <= pilotUsefulMs && /^\/run\/credentials\/nucleo-retention-worker@[0-9a-f]{32}-nightly\.service$/.test(env.CREDENTIALS_DIRECTORY ?? ''))
@@ -29,40 +29,52 @@ export async function runClaimedPilot({root,env,day,claimFd,batchFd,nowMs,deadli
     claimFd:number;batchFd:number;nowMs:()=>number;deadlineMs:number}, armStop?: (until:number) => void): Promise<PilotReport> {
     check(env.RETENTION_LARGE_PILOT === '1' && env.RETENTION_MODE === 'apply' && env.RETENTION_LIMIT === '1')
     const control = workerControl(root,day,claimFd,batchFd)
-    check(!await control.isPaused()); control.start()
-    const {loadPilotApproval,readPilotTelemetry} = await import('./retention-pilot-inputs.mjs')
-    const config = pins(env), approval = loadPilotApproval({root,env,...config})
-    const window = pilotWindow({day,expiresMs:approval.expiresMs,deadlineMs,nowMs})
-    armStop?.(window.deadlineMs)
-    const [{default:mariadb},{PrismaMariaDb},{PrismaClient},{operationalGate},{runLargePilotNight}] = await Promise.all([
-        import('mariadb'),import('@prisma/adapter-mariadb'),import('../lib/generated/index.js'),
-        import('./retention-ops.mjs'),import('../service/newsletter-retention-large-pilot.js')])
-    const sql = proxyOptions(env), create = () => new PrismaClient({adapter:new PrismaMariaDb({...sql})})
-    const ghost = ghostSource(root,{...config.ghost,campaignSha256:approval.campaignSha256,expected:approval.ghostTotals})
-    const writer = create(), reader = create(), pool = mariadb.createPool({...sql})
-    const gate = freshPilotGate({pool,env,root,approval,control,observe:operationalGate,telemetry:readPilotTelemetry})
-    let receipt: PilotReport | undefined
+    control.start() // replay/invalid claim is not proof that another worker never wrote
+    const skipped = (reason: 'executor' | 'paused'): PilotReport => ({ mode:'pilot',status:'skipped',state:'not_started',reason,
+        parts:0,rows:0,writeDispatched:false,partWriterMaxMs:null,partP95Ms:null,partMaxMs:null,closeMs:null,
+        waits:null,backlogStart:null,backlogEnd:null,backlogNet:null,pauseVerified:false,prefixReconciled:false,quarantineWriter:false })
+    const tasks: (() => Promise<void>)[] = []
+    let receipt: PilotReport | undefined, handedOff = false, window: ReturnType<typeof pilotWindow> | undefined
     try {
-        check(!await control.isPaused() && nowMs() < window.deadlineMs && window.authorized())
+        if (await control.isPaused()) return skipped('paused')
+        const {loadPilotApproval,recheckPilotApproval} = await import('./retention-pilot-inputs.mjs')
+        const config = pins(env), approval = loadPilotApproval({root,env,...config,day})
+        window = pilotWindow({day,expiresMs:approval.expiresMs,deadlineMs,nowMs})
+        armStop?.(window.deadlineMs)
+        const [{default:mariadb},{PrismaMariaDb},{PrismaClient},{createPilotObserver},{runLargePilotNight}] = await Promise.all([
+            import('mariadb'),import('@prisma/adapter-mariadb'),import('../lib/generated/index.js'),
+            import('./retention-ops.mjs'),import('../service/newsletter-retention-large-pilot.js')])
+        const sql = proxyOptions(env), create = () => new PrismaClient({adapter:new PrismaMariaDb({...sql})})
+        const ghost = ghostSource(root,{...config.ghost,campaignSha256:approval.campaignSha256,expected:approval.ghostTotals})
+        tasks.push(async () => ghost.cleanup())
+        const writer = create(); tasks.push(async () => { if (!handedOff) await writer.$disconnect() })
+        const reader = create(); tasks.push(async () => reader.$disconnect())
+        const pool = mariadb.createPool({...sql}); tasks.push(async () => { await pool.end() })
+        const observer = createPilotObserver(pool,approval.proxy,{env}); tasks.unshift(async () => observer.close())
+        const gate = freshPilotGate({root,approval,control,recheck:recheckPilotApproval,observe:observer.observe})
+        check(nowMs() < window.deadlineMs && window.authorized())
+        handedOff = true // only the executor can attest to no dispatch after this point
         receipt = await runLargePilotNight({writer,reader,proxyPins:config.proxy,planSha256:approval.planSha256,
             manifestSha256:approval.manifestSha256,campaignSha256:approval.campaignSha256,expectedCounts:approval.counts,
             ghost,control,gate,nowMs,...window})
+    } catch (error) {
+        if (handedOff) throw error // no trustworthy receipt: launcher latches, never retries
+        receipt = skipped('executor')
     } finally {
-        // Executor consumes/disposes the dedicated writer, including ambiguity.
-        // Never retry a failed writer disconnect; exit this process. No client
-        // escapes to another night. Preserve measured receipts on cleanup halt.
-        const tasks = [async () => ghost.cleanup(),async () => reader.$disconnect(),async () => pool.end()]
-        if (!receipt) tasks.push(async () => writer.$disconnect())
         let timer: ReturnType<typeof setTimeout> | undefined
         const closed = await Promise.race([Promise.allSettled(tasks.map(fn => fn())).then(results => results.every(r => r.status === 'fulfilled')),
             new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false),5000) })]).finally(() => clearTimeout(timer))
-        if (!closed || (receipt && receipt.status !== 'halted' && !(window.authorized() && nowMs() < window.deadlineMs))) {
-            let paused = false
-            try { await control.pause(); paused = await control.isPaused() === true } catch { /* no verified cleanup latch */ }
-            check(receipt)
-            if (receipt.status !== 'halted') { receipt.status = 'halted'; receipt.reason = 'executor' }
-            receipt.pauseVerified = paused
-            if (receipt.state === 'partial_verified') receipt.state = 'unknown'
+        if (receipt && (!closed || (receipt.status !== 'halted' && receipt.status !== 'skipped' &&
+            !(window?.authorized() && nowMs() < window.deadlineMs)))) {
+            if (receipt.writeDispatched === false) {
+                if (receipt.status !== 'skipped') receipt = skipped('executor')
+            } else {
+                let paused = false
+                try { await control.pause(); paused = await control.isPaused() === true } catch { /* no verified cleanup latch */ }
+                if (receipt.status !== 'halted') { receipt.status = 'halted'; receipt.reason = 'executor' }
+                receipt.pauseVerified = paused
+                if (receipt.state === 'partial_verified') receipt.state = 'unknown'
+            }
         }
     }
     return receipt

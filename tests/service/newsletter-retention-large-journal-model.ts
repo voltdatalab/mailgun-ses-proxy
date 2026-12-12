@@ -70,6 +70,9 @@ export class Model implements JournalDatabase<FakeTx> {
             $queryRaw: async <R>(template: TemplateStringsArray, ...v: unknown[]) => {
                 const q = norm(template)
                 sql.push(q)
+                if (q === 'SELECT UTC_TIMESTAMP(3) AS at') return [{at:this.now}] as R
+                if (q.startsWith('SELECT CONNECTION_ID() AS id, @@global.read_only AS ro,')) return [{id:this.sessionId,ro:this.readOnly,iso:this.isolationLevel,
+                    db:identity.databaseName,uuid:identity.serverUuid,mdl:this.mdlTimeout,lk:this.timeout}] as R
                 if (q === 'SELECT UTC_TIMESTAMP(3) AS nowUtc') return [{ nowUtc:this.now }] as R
                 if (q === 'SELECT ordinal FROM NewsletterRetentionLargeJournal LIMIT 0') return [] as R
                 if (q.startsWith('SELECT c.COLUMN_NAME AS col,')) return ['planSha256','entrySha256','status','siteId','batchId']

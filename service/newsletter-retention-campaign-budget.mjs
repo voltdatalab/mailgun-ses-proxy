@@ -1,11 +1,12 @@
 export const baseTransactionMs = 30_000
 export const socketTimeoutMs = 45_000
 export const workerBudgetMs = 50 * 60_000
-// At most 15 minutes including a best-effort stop/reconciliation tail. The
-// tail cannot authorize another part, a close, or a successful late receipt.
-export const pilotReconcileMs = 30_000
-export const pilotUsefulMs = 15 * 60_000 - pilotReconcileMs
-export const pilotControllerTailMs = 30_000
+// A combined night reserves the final 15 minutes from the small writer. Both
+// reconciliation and controller reporting/cleanup must fit inside the pilot slice.
+export const pilotReconcileMs = 30_000, pilotControllerTailMs = 30_000
+export const pilotNightBudgetMs = 15 * 60_000
+export const smallPilotNightBudgetMs = workerBudgetMs - pilotNightBudgetMs
+export const pilotUsefulMs = pilotNightBudgetMs - pilotReconcileMs - pilotControllerTailMs
 
 // Admission policy, not a MySQL throughput prediction. Never turn a failure after
 // DML into a skip. Larger scopes need a separately reviewed plan, not a longer lock.

@@ -12,13 +12,13 @@ export const pilotNotLaunched = Symbol('pilot not launched')
 // Controller refusals never have a worker receipt or measured telemetry.
 // Preserve their pilot identity and exact reason, without inventing a legacy apply.
 export function pilotTopicSummary(s) {
-    if (['pilot_night_claimed','lock_exists','pause_present','worker_budget_exceeded','control_path_failed','worker_not_launched'].includes(s.reason)) {
+    if (['pilot_night_claimed','lock_exists','pause_present','worker_budget_exceeded','control_path_failed','worker_not_launched','small_gate_blocked'].includes(s.reason)) {
         check(s.attempted === 0 && s.succeeded === 0 && !s.pilot)
         return {mode:'pilot',status:s.status,reason:s.reason,attempted:0,succeeded:0}
     }
     if (s.reason === 'pilot_execution_failed' || (s.status === 'halted' && s.state === 'partial_verified')) {
         return projectPilotReport({...s, mode:'pilot',status:'halted',reason:s.reason === 'paused' ? 'paused' : !s.pilot ? 'receipt_unknown' : 'executor',
-            state:s.state === 'partial_verified' ? 'unknown' : s.state})
+            state:['partial_verified','not_started'].includes(s.state) ? 'unknown' : s.state})
     }
     return projectPilotReport(s)
 }

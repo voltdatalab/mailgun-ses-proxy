@@ -174,6 +174,9 @@ def receipt(lease):
 
 
 def worker_unit(lease):
+    # Same immutable namespace lease; manual resume gets only its DB credential.
+    if lease.name.endswith('-resume'):
+        return f'nucleo-retention-pilot-resume@{lease.name}.service'
     return f'nucleo-retention-worker@{lease.name}.service'
 
 
@@ -206,7 +209,7 @@ def clean(lease):
 
 
 def lifecycle(action, invocation, mode):
-    require(action in ('prepare', 'run', 'clean') and mode in ('check', 'simulation', 'nightly')
+    require(action in ('prepare', 'run', 'clean') and mode in ('check', 'simulation', 'nightly', 'resume')
             and re.fullmatch(r'[0-9a-f]{32}', invocation) and invocation != '0' * 32)
     lease = STATE / f'{invocation}-{mode}'
     with locked():

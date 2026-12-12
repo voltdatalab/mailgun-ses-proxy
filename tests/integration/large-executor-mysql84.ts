@@ -108,7 +108,8 @@ async function seed(f: Input, ghostDb: PrismaClient, name: string, full: ScaleSe
     const campaignSha256 = sha(batchId)
     const manifestFile = pilotEvents ? join(f.dir,`${name}-manifest.json`) : undefined
     if (manifestFile) await writeFile(manifestFile,JSON.stringify({ version:1,siteId,databaseName:f.database,serverUuid:f.uuid,
-        campaignSha256,cutoffUtc,partSize:100,counts:{ B:B.length,M:M.length,E:E.length,N:N.length } })+'\n',{flag:'wx',mode:0o600})
+        createdAtUtc:new Date(Date.parse(cutoffUtc)+90*86400000).toISOString(),cutoffUtc,skips:[],
+        campaigns:[{campaignSha256,counts:{batches:B.length,messages:M.length,errors:E.length,notifications:N.length},ghost:totalsOf(recipients)}] })+'\n',{flag:'wx',mode:0o600})
     const manifestSha256 = manifestFile ? sha(await readFile(manifestFile)) : sha(batchId + '/approved manifest')
     const pins = { campaignSha256, databaseName: f.ghostTarget.database, serverUuid: f.uuid, expected: totalsOf(recipients) }
     const files: string[] = []

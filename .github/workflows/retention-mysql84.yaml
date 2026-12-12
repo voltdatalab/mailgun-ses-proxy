@@ -37,7 +37,12 @@ jobs:
             'vendor/braces/**' 'prisma/migrations/**/migration.sql' prisma/migrations/migration_lock.toml \
             service/newsletter-retention-campaign-claim.ts service/newsletter-retention-diagnostic.mjs service/newsletter-retention-pilot-report.mjs \
             'service/newsletter-retention-large-*' 'service/newsletter-retention-ghost-*' service/newsletter-retention-campaign-budget.mjs \
+            service/newsletter-retention.ts service/newsletter-retention-applier.ts service/newsletter-retention-apply.ts \
+            'service/newsletter-retention-single-campaign*.ts' service/newsletter-retention-archive-stream-source.ts \
+            'service/newsletter-retention-escrow*.ts' 'service/newsletter-retention-historical-*.ts' service/newsletter-retention-operational-readback.ts \
+            tests/integration/large-pilot-small-lane.ts \
             scripts/retention-routine.mjs scripts/retention-batch.mjs scripts/retention-discovery.mjs scripts/newsletter-retention-ghost-snapshot.mjs \
+            scripts/retention-pilot-resume.ts scripts/retention-pilot-manifest.ts \
             'scripts/retention-pilot-*.mjs' scripts/retention-ops.mjs scripts/retention-queue-refs.mjs \
             tests/integration/single-campaign-ci-grants.ts 'tests/integration/retention-large-*' 'tests/integration/large-*mysql84*.ts' 'tests/integration/mysql84/**' | \
             tar --null -T - -cf - | tar -xf - -C "$context"
@@ -64,6 +69,7 @@ jobs:
               --tmpfs /var/lib/mysql:rw,nosuid,nodev,size=1m -w /fixture \
               --entrypoint /usr/local/bin/bun "$IMAGE_ID" --no-env-file \
               tests/integration/retention-large-journal-mysql84.integration.ts --disposable-mysql84 "$collation" | tee "$report"; then failed=1; fi
+            if [[ $(grep -Fxc "PASS manual resume: generation, residual, independent prefix readback, PAUSE retained ($collation)" "$report") != 1 ]]; then failed=1; fi
             # Exactly one storage/gate marker for EACH shape, and both complete timing distributions.
             for shape in '13 49187 251837440' '1 49999 255994880'; do
               read -r parents notifications bytes <<< "$shape"

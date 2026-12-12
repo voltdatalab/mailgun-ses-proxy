@@ -15,6 +15,8 @@ import { applyLargeJournalPart, persistLargePlan, readLargeJournal, suspendLarge
 import { sealPlan, type SealedPlan, type LargePlanRows } from '../../service/newsletter-retention-large-plan.js'
 import { exerciseLargeExecutor } from './large-executor-mysql84.js'
 import { exerciseLargePilot } from './large-pilot-mysql84.js'
+import { exerciseNativePilotGate } from './large-pilot-native-gate-mysql84.js'
+import { exerciseManualResume } from './large-resume-mysql84.js'
 import { exerciseLargeMigrations } from './large-migrations-mysql84.js'
 import { exerciseReservations, isLargeReservationConflict } from './large-reservations-mysql84.js'
 import { exerciseLargeSnapshot } from './large-snapshot-mysql84.js'
@@ -352,9 +354,12 @@ async function run() {
                 const executorFixture = { ...fixture, ...target, observer, ghostTarget: { db: migrated, database: preapplied }, makeClient: client, collation,
                     restricted: { user:limited.user, client:() => client(socketPath, database, limited) } }
                 await exerciseLargeExecutor(executorFixture)
-                await exerciseLargePilot(executorFixture, () => mariadb.createPool({ socketPath, database, collation, ...limited,
+                const openPilotPool = () => mariadb.createPool({ socketPath, database, collation, ...limited,
                     cachingRsaPublicKey:join(data,'public_key.pem'), allowPublicKeyRetrieval:false, connectionLimit:1,
-                    minimumIdle:0, connectTimeout:5000, acquireTimeout:10000 }))
+                    minimumIdle:0, connectTimeout:5000, acquireTimeout:10000 })
+                await exerciseNativePilotGate(executorFixture,openPilotPool)
+                await exerciseLargePilot(executorFixture,openPilotPool)
+                await exerciseManualResume(executorFixture)
                 const tables = await observer.$queryRaw<{ name: string; coll: string }[]>`SELECT TABLE_NAME AS name, TABLE_COLLATION AS coll
                     FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND (TABLE_NAME LIKE 'Newsletter%' OR TABLE_NAME = 'FixtureKey')`
                 assert(tables.some(t => t.name === 'FixtureKey') && ['NewsletterBatch','NewsletterMessages','NewsletterErrors','NewsletterNotifications',

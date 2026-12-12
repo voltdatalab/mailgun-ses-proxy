@@ -49,10 +49,11 @@ const preflightReasons = new Map([
     ['preflight_failed: scope, count, age or correlation', 'scope_count_age_or_correlation'],
 ])
 const queueRoles = ['newsletter', 'newsletterNotifications', 'transactionalNotifications']
-const gateReasons = new Set([...preflightReasons.values(), 'queue_busy', 'queue_gate', 'recent_batches',
+const sharedGateReasons = new Set(['queue_busy', 'queue_gate', 'recent_batches',
     'database_unavailable', 'lock_error', 'queue_config_invalid', 'newsletter_nonempty', 'newsletter_notifications_over_limit',
     ...queueRoles.flatMap(k => [`${k}_unavailable`, `${k}Dlq_unavailable`, `${k}Dlq_nonempty`]),
-    'operational_gate_failed', 'ghost_read_failed', 'ghost_unavailable', 'ghost_mismatch', 'count_drift', 'too_recent', 'ambiguous_scope', 'scope_mismatch'])
+    'operational_gate_failed'])
+const gateReasons = new Set([...preflightReasons.values(), ...sharedGateReasons, 'ghost_read_failed', 'ghost_unavailable', 'ghost_mismatch', 'count_drift', 'too_recent', 'ambiguous_scope', 'scope_mismatch'])
 const manifestReasons = new Set(['not_eligible', 'out_of_scope', 'ambiguous', 'orphan', 'unmatched', 'oversize',
     'too_recent', 'ambiguous_scope', 'ghost_unavailable', 'ghost_mismatch', 'deferred'])
 const message = error => error instanceof Error ? error.message : error
@@ -106,9 +107,9 @@ function receiptFrom(raw, campaign, mode) {
 // Separate from the legacy executor: never infer a pilot from a manifest row.
 // A claim is an empty permanent 0600 inode. File + parent are synced BEFORE
 // dispatch. No PID/age takeover, no deletion on errors or on clean partials.
-export async function runPilotBatch({root, execute, report, retainRunning = () => {}, now = () => performance.now(), utcNow = Date.now}) {
+export async function runPilotBatch({root, execute, report, retainRunning = () => {}, now = () => performance.now(), utcNow = Date.now, night, smallSkips = {}, checkLifecycle = () => {}}) {
     const summary = {mode:'pilot', limit:1, status:'halted', state:'unknown', reason:'control_path_failed', attempted:0, succeeded:0,
-        parts:0,rows:0,partP95Ms:null,partMaxMs:null,closeMs:null,waits:null,backlogStart:null,backlogEnd:null,backlogNet:null,
+        parts:0,rows:0,writeDispatched:false,partWriterMaxMs:null,partP95Ms:null,partMaxMs:null,closeMs:null,waits:null,backlogStart:null,backlogEnd:null,backlogNet:null,
         pauseVerified:false,prefixReconciled:false,quarantineWriter:false}
     const work = join(root,'RUNNING'), lock = join(work,'BATCH')
     let lc, pc, claimFd, claimPath, batchFd, owns = false, retain = false
@@ -120,12 +121,15 @@ export async function runPilotBatch({root, execute, report, retainRunning = () =
     const pause = () => { try { latch(pc.target); fsyncSync(pc.fd) } catch { retain = true; throw new Error('control_path_failed') } }
     function stop(status, reason) { summary.status = status; summary.reason = reason }
     async function run() {
+        checkLifecycle()
         lc = bindControl(lock); pc = bindControl(join(root,'PAUSE'))
         try { mkdirSync(lc.target,{mode:0o700}); owns = true }
         catch (e) { if (e.code !== 'EEXIST') throw e; return stop('locked','lock_exists') }
         batchFd = openSync(lc.target,constants.O_DIRECTORY | constants.O_RDONLY | constants.O_NOFOLLOW)
         if (paused(pc.target)) return stop('paused','pause_present')
+        if (Object.keys(smallSkips).some(r => sharedGateReasons.has(r))) return stop('skipped','small_gate_blocked')
         const at = now(), wall = utcNow(), day = new Date(wall).toISOString().slice(0,10)
+        if (night !== undefined && day !== night) return stop('halted','worker_budget_exceeded')
         // Never spend a second day's quota under yesterday's fence. Leave tail
         // for disconnect, protocol delivery, topic report and systemd teardown.
         const tail = pilotReconcileMs + pilotControllerTailMs
@@ -139,20 +143,23 @@ export async function runPilotBatch({root, execute, report, retainRunning = () =
         const {checkPilotReport,pilotNotLaunched} = await import('./retention-pilot-dispatch.mjs')
         if (await control.isPaused()) return stop('paused','pause_present')
         if (!(now() < deadlineMs) || new Date(utcNow()).toISOString().slice(0,10) !== day) return stop('halted','worker_budget_exceeded')
+        checkLifecycle()
         summary.attempted = 1
-        summary.parts = summary.rows = null // cannot infer effects without the worker's canonical receipt
+        summary.parts = summary.rows = summary.writeDispatched = null // cannot infer effects without the worker's canonical receipt
         let pilot
         try { pilot = await execute({control,nowMs:now,deadlineMs,day,claimFd,batchFd}) } catch (error) {
             if (error !== pilotNotLaunched) throw error
             summary.attempted = summary.parts = summary.rows = 0
-            pause(); summary.pauseVerified = paused(pc.target)
-            return stop('halted','worker_not_launched') // claim remains spent
+            summary.writeDispatched = false
+            return stop('skipped','worker_not_launched') // claim remains spent
         }
         // The fixed worker's receipt is a strict projection, including the
         // service result on a verified stop. Never forward a raw exception.
         summary.pilot = checkPilotReport(pilot) // immutable worker evidence, even if a later cleanup or report fails
         Object.assign(summary,summary.pilot)
-        requireThat(matchesFd(claimPath,claimFd) && ownedEmptyLock())
+        checkLifecycle(); requireThat(matchesFd(claimPath,claimFd) && ownedEmptyLock())
+        // A canonical, verified no-write refusal is final even if its ACK arrives late.
+        if (summary.status === 'skipped') return
         if (summary.status !== 'halted' && !(now() < deadlineMs && new Date(utcNow()).toISOString().slice(0,10) === day)) {
             stop('halted','executor')
             if (summary.state === 'partial_verified') summary.state = 'unknown'
@@ -168,7 +175,8 @@ export async function runPilotBatch({root, execute, report, retainRunning = () =
         try { await run() } catch {
             stop('halted',summary.pilot?.status === 'halted' ? summary.pilot.reason : summary.attempted ? 'pilot_execution_failed' : 'control_path_failed')
             summary.pauseVerified = false // a prior worker observation isn't verification of the controller's latch
-            if (owns && !retain) try { pause(); summary.pauseVerified = paused(pc.target) } catch { /* retain BATCH */ }
+            if (summary.attempted && owns && !retain) try { pause(); summary.pauseVerified = paused(pc.target) } catch { /* retain BATCH */ }
+            else if (!summary.attempted) retain = true // control setup failed before launch; fence, never suspend a plan or set PAUSE
         }
         try { await report(structuredClone(summary)) } catch {
             if (owns) try { pause() } catch { /* retain BATCH */ }

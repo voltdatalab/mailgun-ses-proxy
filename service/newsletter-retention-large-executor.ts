@@ -2,7 +2,7 @@ import { channel } from 'node:diagnostics_channel'
 import type { Prisma, PrismaClient } from '../lib/generated/index.js'
 import { readGhostSnapshotFile } from './newsletter-retention-ghost-snapshot.js'
 import { ghostStateSha256 } from './newsletter-retention-ghost-state.mjs'
-import { applyLargeJournalPart, closeLargeJournal, JournalCommitUnknown, assertLargePartJournalTx, pinLargeJournalPlan, readLargeJournalTx, suspendLargeJournal,
+import { applyLargeJournalPart, closeLargeJournal, journalStorage, JournalCommitUnknown, assertLargePartJournalTx, pinLargeJournalPlan, readLargeJournalTx, suspendLargeJournal,
     type FinalGhostSource, type JournalDatabase, type JournalSnapshot } from './newsletter-retention-large-journal.js'
 import { campaignDriverCode } from './newsletter-retention-diagnostic.mjs'
 import { admitLargeCounts, ATTESTED_HEADER, type LargePlanScope } from './newsletter-retention-large-plan.js'
@@ -14,7 +14,9 @@ export type PilotHooks = {
     gate(): Promise<void>
     admit(kind: 'part' | 'close' | 'close_write', rows: number): boolean
     start(kind: 'part' | 'close'): void
+    partWriterStarted(): void
     dispatched(): void
+    partAcknowledged(): void
     verified(kind: 'part' | 'close', rows: number): void
     reconciledPart(rows: number): void
     dispose(disconnect: () => Promise<void>): Promise<void>
@@ -22,9 +24,9 @@ export type PilotHooks = {
     recovery(): number // bounded stop-only interval; never consulted by normal lanes
 }
 export class LargeExecutorStopped extends Error {
-    constructor(message: string, readonly paused: boolean, readonly state: 'closed' | 'suspended' | 'unknown',
+    constructor(message: string, readonly paused: boolean, readonly state: 'closed' | 'suspended' | 'unknown' | 'not_started',
         readonly unknownAck: boolean, readonly lockError: boolean, readonly observedPause: boolean,
-        readonly quarantineWriter: boolean, readonly reconciled: boolean) { super(message) }
+        readonly quarantineWriter: boolean, readonly reconciled: boolean, readonly uncertainPart = false) { super(message) }
 }
 export type LargeExecutorOptions = {
     writer: PrismaClient; reader: PrismaClient; planSha256: string; manifestSha256: string; ghost: FinalGhostSource
@@ -38,19 +40,6 @@ const readBudget = { isolationLevel: 'RepeatableRead' as const, maxWait: 2_000, 
 function check(ok: unknown): asserts ok { if (!ok) throw new Error('large executor refused') }
 function oldCutoff(s: JournalSnapshot, now: Date) {
     check(now instanceof Date && Date.parse(JSON.parse(s.plan.headerJson).scope.cutoffUtc) <= now.getTime() - 90 * 86_400_000)
-}
-// Caller already holds the journal's MDL via the snapshot or LIMIT 0 open. Never
-// certify an atomic receipt across a nontransactional journal or a changed
-// key charset. Match metadata identifiers and the actual shape byte-for-byte.
-async function journalStorage(tx: Tx) {
-    const rows = await tx.$queryRaw<{ col: string; coll: string; engine: string }[]>`SELECT c.COLUMN_NAME AS col,
-        c.COLLATION_NAME AS coll, t.ENGINE AS engine FROM information_schema.COLUMNS c
-        JOIN information_schema.TABLES t ON BINARY t.TABLE_SCHEMA = BINARY c.TABLE_SCHEMA AND BINARY t.TABLE_NAME = BINARY c.TABLE_NAME
-        WHERE BINARY c.TABLE_SCHEMA = BINARY DATABASE() AND BINARY c.TABLE_NAME = BINARY 'NewsletterRetentionLargeJournal'
-        AND BINARY c.COLUMN_NAME IN ('planSha256','entrySha256','status','siteId','batchId') AND BINARY t.TABLE_TYPE = BINARY 'BASE TABLE'`
-    const columns = ['planSha256','entrySha256','status','siteId','batchId']
-    check(rows.length === columns.length && columns.every((col,i) => rows.some(r => r.col === col && r.engine === 'InnoDB'
-        && r.coll === (i < 3 ? 'ascii_bin' : 'utf8mb4_unicode_ci'))))
 }
 // Only the wait is bounded. An outstanding pause may still latch later (safe);
 // a timed-out isPaused() is never evidence that work can continue.
@@ -75,6 +64,8 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
     let last: JournalSnapshot | undefined, beforeWrite: JournalSnapshot | undefined, committedThisRun = 0, disposing = false
     const writerIds = new Set<string>(), readerIds = new Set<string>()
     const preDmlStop = new Error('admission exhausted')
+    let dispatched = false, disposed = false
+    let confirmed: JournalSnapshot | undefined, unverifiedAck: JournalSnapshot | undefined
     let unknownWrite: JournalCommitUnknown | undefined
     function budgetOnly(error: unknown, ordinal: number) {
         if (error === preDmlStop) return
@@ -89,10 +80,11 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
         if (paused === true) observedPause = true
         check(paused === false)
     }
+    const dispatchDml = () => { dispatched = true; pilot?.dispatched() }
     const disconnect = () => pilot ? pilot.dispose(() => writer.$disconnect()) : writer.$disconnect()
     // Prisma sets the requested isolation before BEGIN. Also refuse a non-RR
     // session default; the default alone would not prove this transaction's isolation.
-    function lane(db: PrismaClient, writing: boolean, stopping = false): JournalDatabase<Tx> {
+    function lane(db: PrismaClient, writing: boolean, stopping = false, kind?: 'part' | 'close'): JournalDatabase<Tx> {
         return { async $transaction(fn, options) {
             // Do not race an abandoned transaction promise. Shorten Prisma's
             // acquisition + transaction limits before BEGIN; the independent
@@ -106,6 +98,9 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
             }
             check(writer !== reader && options.isolationLevel === 'RepeatableRead')
             let entered = false, finished = false
+            // Timing includes acquisition, writer guards, DML and COMMIT ACK.
+            // This is NOT a write attempt until the final pre-DML guard passes.
+            if (kind === 'part') pilot?.partWriterStarted()
             const result = await db.$transaction(async tx => {
                 check(!entered && !('$connect' in tx)); entered = true
                 remainingMs?.()
@@ -137,6 +132,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
                 throw error
             })
             check(finished)
+            if (kind === 'part') pilot?.partAcknowledged() // COMMIT OK, before any independent readback
             if (handlingFailure) remainingMs?.() // never certify an overdue reconciliation/ACK
             return result
         } }
@@ -171,6 +167,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
         const ghost = { pins: structuredClone(source.pins), collect: source.collect.bind(source) }
         await active(); await pilot?.gate()
         let point = await view('progress'), s = point.snapshot
+        confirmed = s
         const plan = pinLargeJournalPlan(s.plan), scope = JSON.parse(plan.headerJson).scope
         async function freshGhost(after: Date) {
             check(ghost.pins.campaignSha256 === scope.campaignSha256)
@@ -194,13 +191,13 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
                 await pilot?.gate() // AFTER Ghost/preflight and immediately before dispatch
                 if (pilot && !pilot.admit('part', rows)) { budgetStop = true; break }
                 pilot?.start('part')
-                pilot?.dispatched()
                 let result
                 try {
-                    result = await applyLargeJournalPart(writes, plan, ordinal, async tx => {
+                    result = await applyLargeJournalPart(lane(writer,true,false,'part'), plan, ordinal, async tx => {
                         const affected = await local.remove(tx, ordinal, async () => {
                             await active()
                             if (pilot && !pilot.admit('part', rows)) throw preDmlStop
+                            dispatchDml() // immediately before the sealed DELETE
                         })
                         await active()
                         return affected
@@ -214,6 +211,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
                 const receipts = [...s.receipts, result.receipt]
                 const nextOrdinal = plan.parts[ordinal]?.ordinal ?? null
                 const expected: JournalSnapshot = { ...s, plan, receipts, nextOrdinal }
+                unverifiedAck = expected
                 committedThisRun++; sinceCheckpoint++
                 // The writer/readback check membership of the current parent's live
                 // M/E/N ranges, not the parity of unrelated rows or detached keys
@@ -239,7 +237,8 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
                     }, readBudget)
                     last = point.snapshot
                 }
-                s = point.snapshot
+                confirmed = s = point.snapshot
+                unverifiedAck = undefined
                 pilot?.verified('part', result.receipt.affectedRows)
                 await active(); await pilot?.gate()
                 if (!pilot && partReadbackComplete.hasSubscribers) partReadbackComplete.publish({ ordinal, checkpoint })
@@ -252,10 +251,12 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
                 }
                 pilot?.start('close')
                 try {
-                    const evidence = await closeLargeJournal(writes, primary, plan, ghost, s, {
-                        beforeDispatch: async () => { await pilot?.gate(); await beforeDml(); pilot?.dispatched() }, beforeDml, stop:preDmlStop,
+                    const evidence = await closeLargeJournal(lane(writer,true,false,'close'), primary, plan, ghost, s, {
+                        beforeDispatch: async () => { await pilot?.gate(); await beforeDml() },
+                        beforeDml:async () => { await beforeDml(); dispatchDml() }, stop:preDmlStop,
                     })
                     s = { ...s, state: 'closed', stateVersion: s.stateVersion + 1, finalEvidence: evidence }
+                    confirmed = s
                     pilot?.verified('close', 0)
                 } catch (error) { budgetOnly(error, 0) }
             }
@@ -269,11 +270,17 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
         const result = await run()
         verifiedClosed = result.state === 'closed' // final independent proof, before cleanup; closure is terminal
         disposing = true; await disconnect()
-        disposing = false
+        disposed = true; disposing = false
         // The last gate also covers the final independent full proof and pool cleanup.
         if (pilot) { await pilot.gate(); await active(); pilot.useful() }
         return result
     } catch (failure) {
+        if (pilot && !dispatched && !unknownWrite) {
+            // No DELETE or close UPDATE was ever dispatched this night.
+            // A previous night's receipt prefix is not a write this night.
+            if (!disposed && !disposing) try { await disconnect(); disposed = true } catch { /* discard dedicated client */ }
+            throw new LargeExecutorStopped('pilot not started', false, 'not_started', false, lockError, observedPause, !disposed, false)
+        }
         handlingFailure = true
         // An unknown ACK (including a close) is *not* a rollback. Latch first,
         // then read on the independent primary solely to fence the current
@@ -286,6 +293,7 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
             try { current = (await view('stop')).snapshot } catch { /* try only the last trusted CAS, if any */ }
             check(current)
             if (current.state === 'open') {
+                if (disposed) disposed = false // a post-disposal gate can require one fresh suspension transaction
                 await suspendLargeJournal(lane(writer, true, true), current.plan, current.stateVersion)
                 const after = (await view('stop')).snapshot
                 check(after.state === 'suspended' && after.stateVersion === current.stateVersion + 1)
@@ -297,25 +305,31 @@ export async function executeLargePlan({ writer, reader, planSha256, manifestSha
             }
         } catch { /* do not retry an uncertain suspension or claim it succeeded */ }
         let reconciliation = ''
-        if (unknownWrite && failure === unknownWrite) {
-            // Evidence only. A matching receipt and residual do not clear PAUSE
-            // or turn the ambiguous return into a successful part/close.
+        const ambiguous = failure === unknownWrite ? unknownWrite : undefined
+        let uncertainPart = Boolean(unverifiedAck || (ambiguous && ambiguous.ordinal > 0))
+        if (ambiguous || (pilot && dispatched)) {
+            // Evidence only. A matching prefix and residual do not authorize a retry.
             try {
                 const actual = (await view('reconcile')).snapshot
-                check(beforeWrite && unknownWrite.planSha256 === planSha256)
-                const n = beforeWrite.receipts.length, delta = actual.receipts.length - n
-                check(same(actual.receipts.slice(0, n), beforeWrite.receipts) && (unknownWrite.ordinal === 0 ? delta === 0
-                    : unknownWrite.ordinal === n + 1 && (delta === 0 || delta === 1)))
-                if (delta === 1) pilot?.reconciledPart(actual.receipts[n].affectedRows)
+                if (ambiguous) {
+                    check(beforeWrite && ambiguous.planSha256 === planSha256)
+                    const n = beforeWrite.receipts.length, delta = actual.receipts.length - n
+                    check(same(actual.receipts.slice(0, n), beforeWrite.receipts) && (ambiguous.ordinal === 0 ? delta === 0
+                        : ambiguous.ordinal === n + 1 && (delta === 0 || delta === 1)))
+                    if (delta === 1) pilot?.reconciledPart(actual.receipts[n].affectedRows)
+                } else {
+                    const expected = unverifiedAck ?? confirmed
+                    check(expected && same(actual.receipts, expected.receipts))
+                    if (unverifiedAck) pilot?.reconciledPart(unverifiedAck.receipts.at(-1)!.affectedRows)
+                }
+                uncertainPart = false
                 reconciliation = 'primary prefix verified; '
-            }
-            catch { reconciliation = 'primary prefix unverified; ' }
+            } catch { reconciliation = 'primary prefix unverified; ' }
         }
-        let disposed = false
-        if (!disposing) try { await disconnect(); disposed = true } catch { /* quarantine this run-specific client */ }
+        if (!disposed && !disposing) try { await disconnect(); disposed = true } catch { /* quarantine this run-specific client */ }
         const ack = unknownWrite ? 'commit outcome unknown; ' : ''
         throw new LargeExecutorStopped(`large executor stopped: ${ack}${paused ? 'PAUSE verified' : 'PAUSE unverified'}; ${suspension}; ${reconciliation}${disposed ? '' : 'quarantine writer; '}operator reconciliation required; do not retry`,
             paused, suspension === 'already closed' ? 'closed' : suspension === 'suspended' ? 'suspended' : verifiedClosed ? 'closed' : 'unknown',
-            Boolean(unknownWrite), lockError, observedPause, !disposed, reconciliation === 'primary prefix verified; ')
+            Boolean(unknownWrite), lockError, observedPause, !disposed, reconciliation === 'primary prefix verified; ', uncertainPart)
     }
 }

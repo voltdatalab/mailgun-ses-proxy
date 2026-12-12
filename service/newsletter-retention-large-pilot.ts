@@ -4,8 +4,8 @@ import { executeLargePlan, LargeExecutorStopped, type LargeExecutorOptions, type
 import { closeBudgetMs, partBudgetMs } from './newsletter-retention-large-journal.js'
 import { admitLargeCounts, ATTESTED_HEADER, type LargePlanScope } from './newsletter-retention-large-plan.js'
 
-export type PilotGateReason = 'ok' | 'queue' | 'ingestion' | 'latency' | 'lock_wait' | 'lock_error' | 'telemetry' | 'paused'
-export type PilotGate = { ok: boolean; reason: PilotGateReason; waits: number | null; backlog: number | null }
+export type PilotGateReason = 'ok' | 'queue' | 'ingestion' | 'lock_wait' | 'lock_error' | 'gate_unavailable' | 'paused'
+export type PilotGate = { ok: boolean; reason: PilotGateReason; waits: number | null }
 export type PilotOptions = Omit<LargeExecutorOptions, 'maxParts' | 'pilot'> & {
     campaignSha256: string; proxyPins: Pick<LargePlanScope, 'siteId' | 'databaseName' | 'serverUuid'>
     /** From the independent campaign approval, not decoded from the supplied plan. */
@@ -14,18 +14,18 @@ export type PilotOptions = Omit<LargeExecutorOptions, 'maxParts' | 'pilot'> & {
     gate: () => Promise<PilotGate>; nowMs?: () => number; deadlineMs?: number // absolute on the same monotonic clock
 }
 export type MeasuredPilotReport = {
-    mode: 'pilot'; status: 'completed' | 'halted' | 'partial'; state: 'partial_verified' | 'closed' | 'suspended' | 'unknown'
-    reason: PilotGateReason | 'row_budget' | 'time_budget' | 'scope' | 'executor' | 'commit_unknown'
-    parts: number; rows: number; partP95Ms: number | null; partMaxMs: number | null; closeMs: number | null
-    waits: number | null; backlogStart: number | null; backlogEnd: number | null; backlogNet: number | null
+    mode: 'pilot'; status: 'completed' | 'halted' | 'partial' | 'skipped'; state: 'not_started' | 'partial_verified' | 'closed' | 'suspended' | 'unknown'
+    reason: PilotGateReason | 'delete_slow' | 'row_budget' | 'time_budget' | 'scope' | 'executor' | 'commit_unknown'
+    writeDispatched: boolean; partWriterMaxMs: number | null; parts: number | null; rows: number | null; partP95Ms: number | null; partMaxMs: number | null; closeMs: number | null
+    waits: number | null; backlogStart: null; backlogEnd: null; backlogNet: null
     pauseVerified: boolean; prefixReconciled: boolean; quarantineWriter: boolean
 }
 export type PilotReport = MeasuredPilotReport | {
-    mode:'pilot'; status:'halted'; state:'unknown'; reason:'receipt_unknown'; parts:null; rows:null
+    mode:'pilot'; status:'halted'; state:'unknown'; reason:'receipt_unknown'; parts:null; rows:null; writeDispatched:null; partWriterMaxMs:null
     partP95Ms:null; partMaxMs:null; closeMs:null; waits:null; backlogStart:null; backlogEnd:null; backlogNet:null
     pauseVerified:boolean; prefixReconciled:false; quarantineWriter:false
 }
-const gates = new Set<PilotGateReason>(['ok','queue','ingestion','latency','lock_wait','lock_error','telemetry','paused'])
+const gates = new Set<PilotGateReason>(['ok','queue','ingestion','lock_wait','lock_error','gate_unavailable','paused'])
 const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
 const rowBudget = 10_000, gateMs = 10_000, ghostMs = 30_000, disposeMs = 5_000
 // Budget the independent part/close readback, a full final proof, partial Ghost
@@ -50,32 +50,32 @@ async function bounded<T>(ms: number, fn: () => Promise<T>) {
 /** Import only; caller holds the lifecycle lock/one-night claim and owns the
  * independent reader. The executor consumes the dedicated writer. Gate must be
  * a new complete, bounded, read-only observation, not a cached 'green' status:
- * queue/ingestion, send/create latency vs baseline, lock waits and 1205/1213.
- * Backlog is independently observed eligible rows (including arrivals); net is
- * START MINUS END, not rows deleted and not SQS depth. */
+ * queue/ingestion and direct lock observations. Eligible backlog is unavailable: never
+ * substitute queue depth or sealed-plan remainder for an eligible-row gauge. */
 export async function runLargePilotNight(options: PilotOptions): Promise<MeasuredPilotReport> {
     const { campaignSha256, manifestSha256, gate, nowMs = () => performance.now(), deadlineMs } = options
     const proxy = { ...options.proxyPins }, expected = options.expectedCounts && { ...options.expectedCounts }
-    const report: MeasuredPilotReport = { mode:'pilot', status:'halted', state:'unknown', reason:'executor', parts:0, rows:0,
+    const report: MeasuredPilotReport = { mode:'pilot', status:'halted', state:'unknown', reason:'executor', parts:0, rows:0, writeDispatched:false, partWriterMaxMs:null,
         partP95Ms:null, partMaxMs:null, closeMs:null, waits:null, backlogStart:null, backlogEnd:null, backlogNet:null,
         pauseVerified:false, prefixReconciled:false, quarantineWriter:false }
     let failure: MeasuredPilotReport['reason'] | undefined, budget: 'row_budget' | 'time_budget' | undefined
-    let previous = -Infinity, deadline = NaN, started = 0, sampled = false
+    let previous = -Infinity, deadline = NaN, started = 0
+    let writerStarted = 0, slow = false, verifiedParts = 0, verifiedRows = 0
     const samples: number[] = []
     const fail = (reason: MeasuredPilotReport['reason']): never => { failure ??= reason; throw new Error('pilot refused') }
     function clock() {
         const value = nowMs()
-        if (!Number.isFinite(value) || value < 0 || value < previous) fail('telemetry')
+        if (!Number.isFinite(value) || value < 0 || value < previous) fail('gate_unavailable')
         previous = value
         return value
     }
     // Capture the session start before ANY executor work. An invalid clock must
-    // still enter the executor's verified PAUSE/suspension path, not escape it.
+    // still return a verified no-dispatch refusal, not escape the worker.
     try {
         const start = clock()
-        if (deadlineMs !== undefined && (!Number.isFinite(deadlineMs) || deadlineMs < 0)) fail('telemetry')
+        if (deadlineMs !== undefined && (!Number.isFinite(deadlineMs) || deadlineMs < 0)) fail('gate_unavailable')
         deadline = Math.min(start + pilotUsefulMs, deadlineMs ?? Infinity)
-    } catch { failure = 'telemetry' }
+    } catch { failure = 'gate_unavailable' }
     function useful() {
         if (failure) fail(failure)
         const remaining = deadline - clock()
@@ -102,43 +102,50 @@ export async function runLargePilotNight(options: PilotOptions): Promise<Measure
             const available = useful()
             let reading: PilotGate
             try { reading = await bounded(Math.min(gateMs, available), gate) } catch (error) {
-                report.waits = report.backlogEnd = null
-                return fail(['1205','1213'].includes(campaignDriverCode(error)) ? 'lock_error' : 'telemetry')
+                report.waits = null
+                return fail(['1205','1213'].includes(campaignDriverCode(error)) ? 'lock_error' : 'gate_unavailable')
             }
             // Never forward or stringify callback/driver exceptions or unknown reason strings.
-            const { waits, backlog, reason, ok } = reading ?? {}
-            report.backlogEnd = count(backlog) ? backlog : null
-            if (!sampled) { report.backlogStart = report.backlogEnd; sampled = true }
+            const { waits, reason, ok } = reading ?? {}
             report.waits = count(waits) ? Math.max(report.waits ?? 0, waits) : null
             if (reason === 'lock_error' && ok === false) fail(reason)
             if (count(waits) && waits > 0) fail('lock_wait')
-            if (ok === false && reason === 'lock_wait') fail('telemetry') // no positive wait observation
+            if (ok === false && reason === 'lock_wait') fail('gate_unavailable') // no positive wait observation
             if (ok === false && gates.has(reason) && reason !== 'ok') fail(reason)
-            if (ok !== true || reason !== 'ok' || !count(waits) || !count(backlog)) fail('telemetry')
+            if (ok !== true || reason !== 'ok' || !count(waits)) fail('gate_unavailable')
             useful()
         },
         admit(kind, rows) {
             const remaining = useful()
-            if (report.rows + rows > rowBudget) budget = 'row_budget'
+            if (verifiedRows + rows > rowBudget) budget = 'row_budget'
             else if (remaining <= reserveMs[kind]) budget = 'time_budget'
             return !budget
         },
         start() { started = clock() },
+        partWriterStarted() { writerStarted = clock() },
         dispatched() {
+            report.writeDispatched = true
             // No pre-write observation describes the end of this part/close.
             // Only a new gate endpoint covering the dispatch can restore it.
-            report.waits = report.backlogEnd = null
+            report.waits = null
+        },
+        partAcknowledged() {
+            const elapsed = clock() - writerStarted
+            report.partWriterMaxMs = Math.max(report.partWriterMaxMs ?? 0, Math.ceil(elapsed))
+            slow = elapsed > 2_000 // inclusive limit; no timer abandons a transaction or COMMIT
         },
         verified(kind, rows) {
-            if (kind === 'part') { report.parts++; report.rows += rows }
+            if (kind === 'part') { verifiedParts++; verifiedRows += rows }
             const duration = Math.ceil(clock() - started)
             if (kind === 'part') samples.push(duration)
             else report.closeMs = duration
+            if (kind === 'part' && slow) fail('delete_slow') // exact independent receipt/absence first
             useful()
         },
-        reconciledPart(rows) { report.parts++; report.rows += rows }, // only #40 full independent residual + receipt reconciliation
+        reconciledPart(rows) { verifiedParts++; verifiedRows += rows }, // only #40 full independent residual + receipt reconciliation
         dispose: fn => bounded(disposeMs, fn),
     }
+    let uncertainPart = false
     try {
         const ghost = options.ghost
         const result = await executeLargePlan({ ...options, pilot:hooks, maxParts:Number.MAX_SAFE_INTEGER,
@@ -148,15 +155,17 @@ export async function runLargePilotNight(options: PilotOptions): Promise<Measure
         report.reason = closed ? 'ok' : budget ?? 'executor'
     } catch (error) {
         if (error instanceof LargeExecutorStopped) {
+            if (error.state === 'not_started') report.status = 'skipped'
+            uncertainPart = error.uncertainPart
             report.state = error.state; report.pauseVerified = error.paused; report.quarantineWriter = error.quarantineWriter
             report.prefixReconciled = error.reconciled
             report.reason = error.unknownAck ? 'commit_unknown' : failure ?? (error.lockError ? 'lock_error' : error.observedPause ? 'paused' : 'executor')
-        }
+        } else throw error // unexpected escape: the launcher must treat a missing receipt as unknown
     }
+    report.parts = uncertainPart ? null : verifiedParts; report.rows = uncertainPart ? null : verifiedRows
     samples.sort((a,b) => a-b)
     report.partP95Ms = samples[Math.ceil(samples.length * 0.95)-1] ?? null
     report.partMaxMs = samples.at(-1) ?? null
     if (report.state !== 'closed') report.closeMs = null
-    if (report.backlogStart !== null && report.backlogEnd !== null) report.backlogNet = report.backlogStart - report.backlogEnd
     return report
 }

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { GetQueueAttributesCommand } from '@aws-sdk/client-sqs'
-import { operationalGate, sendTopicReport } from '../../scripts/retention-ops.mjs'
+import { createPilotObserver, operationalGate, sendTopicReport } from '../../scripts/retention-ops.mjs'
 
 const region = 'us-east-1', account = '123456789012', site = 'nucleo.fixture'
 const url = name => `https://sqs.${region}.amazonaws.com/${account}/${name}`
@@ -24,6 +24,45 @@ function gateFixture() {
     const sqs = { async send(command) { commands.push(command); return { Attributes: attrs[command.input.QueueUrl.split('/').at(-1)] } } }
     return { env, attrs, row, commands, sqlCalls, proxy, sqs, run: () => operationalGate(proxy, site, { env, sqs }) }
 }
+
+function pilotFixture() {
+    const f = gateFixture(); let opened=0, released=0, readings=0
+    const c = {total:'20',active:'0'}, pins = {siteId:site,databaseName:f.row.db,serverUuid:f.row.serverIdentity}
+    const status = () => [{Variable_name:'Innodb_row_lock_waits',Value:c.total},{Variable_name:'Innodb_row_lock_current_waits',Value:c.active}]
+    const conn = {async query(sql,args) {
+        if (sql.startsWith('SELECT DATABASE()')) return f.proxy.query(sql,args)
+        assert.match(sql,/^SHOW GLOBAL STATUS WHERE .*Innodb_row_lock_current_waits.*Innodb_row_lock_waits/)
+        readings++;return f.status()
+    },release(){released++}}
+    const observer = createPilotObserver({getConnection:async()=>{opened++;return conn}},pins,{env:f.env,sqs:f.sqs})
+    return Object.assign(f,{...observer,status,c,opened:()=>opened,released:()=>released,readings:()=>readings})
+}
+
+test('pilot alone requires all three counters zero on BOTH newsletter mains and every DLQ; recent cohorts refuse',async()=>{
+    for (const q of 'abxyz') for (const attr of [v,i,d]) {
+        const f=pilotFixture();f.attrs[q][attr]='1';assert.deepEqual(await f.observe(),{ok:false,reason:'queue',waits:0})
+    }
+    const f=pilotFixture(); f.attrs.c[d]='17';assert.deepEqual(await f.observe(),{ok:true,reason:'ok',waits:0});f.row.recentBatches=1
+    assert.deepEqual(await f.observe(),{ok:false,reason:'ingestion',waits:0});assert.equal(f.opened(),1);assert.equal(f.readings(),3)
+    assert.equal(f.commands.length,12);await f.close();assert.equal(f.released(),1)
+})
+test('native row waits include active at baseline AND elapsed episodes no longer active; refusal cannot reset the baseline',async()=>{
+    const f=pilotFixture();assert((await f.observe()).ok);f.c.total='23';assert.deepEqual(await f.observe(),{ok:false,reason:'lock_wait',waits:3})
+    assert.deepEqual(await f.observe(),{ok:false,reason:'gate_unavailable',waits:null});assert.equal(f.opened(),1)
+    const g=pilotFixture();g.c.active='2';const read=g.status;g.status=()=>{const rows=read();g.c.active='0';g.c.total='21';return rows}
+    assert.deepEqual(await g.observe(),{ok:false,reason:'lock_wait',waits:3})
+})
+test('no guessed zero or classification from SQL text on missing, reset, invalid, unpinned or failed observations',async()=>{
+    for (const change of [f=>{f.status=()=>[]},f=>{f.c.active=null},f=>{f.c.total='19'},f=>{f.c.active='01'},f=>{f.c.total='9007199254740992'},
+        f=>{f.status=()=>Array(2).fill({Variable_name:'Innodb_row_lock_waits',Value:'0'})},f=>{f.row.db='other'},f=>{f.row.serverIdentity='other'},
+        f=>{f.proxy.query=()=>{throw Error('SQL 1205')}},f=>{f.status=()=>{throw {errno:1044,message:'1213'}}}]) {
+        const f=pilotFixture();assert((await f.observe()).ok);change(f);assert.deepEqual(await f.observe(),{ok:false,reason:'gate_unavailable',waits:null})
+    }
+    for (const err of [{errno:1205},{meta:{driverAdapterError:{cause:{originalCode:'1213'}}}}]) {
+        const f=pilotFixture();f.status=()=>{throw err};assert.deepEqual(await f.observe(),{ok:false,reason:'lock_error',waits:null})
+    }
+    const f=pilotFixture();delete f.attrs.b[d];assert.deepEqual(await f.observe(),{ok:false,reason:'gate_unavailable',waits:0})
+})
 
 test('uses one pinned bound SELECT and only SDK GetQueueAttributes for the six authoritative targets', async () => {
     const f = gateFixture(); Object.assign(f.attrs.b, { [v]:'98',[i]:'2',[d]:'999' }); Object.assign(f.attrs.c, { [v]:'1000',[i]:'1000',[d]:'1000' })
