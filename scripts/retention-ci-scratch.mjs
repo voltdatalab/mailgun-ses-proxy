@@ -21,9 +21,11 @@ export async function assertMappedScratchAncestry(path, stat = lstat) {
     }
 }
 export async function runPrivateCiScratch(launch, operations = { mkdtemp, lstat, rm }) {
-    // /run is not a world-writable fallback and no existing directory is changed.
-    // mkdtemp creates only our new 0700 allocation; TMPDIR remains explicit.
-    const scratch = await operations.mkdtemp('/run/ses-retention-ci-')
+    // Both the chroot and its launcher must support execution. /run may be a
+    // noexec tmpfs. Use a fixed private allocation on the hosted system disk;
+    // never relax a mount or fall back to runner-controlled ancestry.
+    await assertMappedScratchAncestry('/var/lib', operations.lstat)
+    const scratch = await operations.mkdtemp('/var/lib/ses-retention-ci-')
     try {
         await assertMappedScratchAncestry(scratch, operations.lstat)
         return await launch(scratch)

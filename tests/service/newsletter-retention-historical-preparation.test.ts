@@ -323,14 +323,12 @@ describe('historical streaming adapter -> executor preparation -> admission refu
             const provisioned = { ...ledger, claim: function (this: typeof ledger) { expect(this).toBe(provisioned); return ledger.claim() } }
             root.authorization = provisioned
         }
-        if (mode.startsWith('claim-')) {
+        if (mode.startsWith('claim-abort-') || mode.startsWith('claim-deadline-')) {
             const ledger = root.authorization
-            let acknowledge!: (value: boolean) => void, rejectAcknowledgement!: (error: Error) => void
-            const pending = new Promise<boolean>((resolve, reject) => { acknowledge = resolve; rejectAcknowledgement = reject })
+            const reserved = Promise.withResolvers<boolean>(), acknowledgement = Promise.withResolvers<boolean>()
             const claim = vi.fn(async () => {
-                expect(await ledger.claim()).toBe(true) // Real irreversible Linux reservation BEFORE delayed acknowledgement.
-                if (mode.startsWith('claim-abort-')) controller.abort()
-                return pending
+                reserved.resolve(await ledger.claim()) // Irreversible Linux reservation, acknowledgement still pending.
+                return acknowledgement.promise
             })
             root.authorization = { ...ledger, claim }
             const collectors = Object.values(root.gates).map(method => vi.fn(method))
@@ -339,25 +337,29 @@ describe('historical streaming adapter -> executor preparation -> admission refu
             const iterator = chunks(envelope(fixture()))[Symbol.asyncIterator]()
             const close = vi.fn(async () => iterator.return?.())
             const stream = { [Symbol.asyncIterator]: () => ({ next: () => iterator.next(), return: close }) }
-            let timedOut = false
-            const result = await Promise.race([
-                execute({ stream, acquisition, deadlines: { signal: controller.signal, wholeMs: 20, cleanupMs: 10 } }),
-                new Promise<null>(resolve => setTimeout(() => { timedOut = true; resolve(null) }, 150)),
-            ])
-            // Release only AFTER observing cleanup: the old executor needs this to settle.
-            const released = release.mock.calls.length, closed = close.mock.calls.length
-            const reopened = openHistoricalAuthorizationLedger(ledgerDirectory, 'synthetic-approval', scope)
-            root.authorization = reopened
+            // Drive the whole-work timer only after stream verification and durable claim.
+            // Keep native I/O and immediates real; Vitest's test timeout guards a stuck wait.
+            const wholeMs = 60_000
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+            try {
+                const attempt = execute({ stream, acquisition, deadlines: { signal: controller.signal, wholeMs } })
+                expect(await Promise.race([reserved.promise, attempt])).toBe(true)
+                expect(release).not.toHaveBeenCalled()
+                if (mode.startsWith('claim-abort-')) controller.abort()
+                else await vi.advanceTimersByTimeAsync(wholeMs)
+                expect(await attempt).toMatchObject({ state: 'refused_before_transaction', stage: 'admission', cleanupFailures: [] })
+                expect(claim).toHaveBeenCalledOnce(); expect(close).toHaveBeenCalledOnce(); expect(release).toHaveBeenCalledOnce()
+            } finally { vi.useRealTimers() }
+
+            root.authorization = openHistoricalAuthorizationLedger(ledgerDirectory, 'synthetic-approval', scope)
             const replayBeforeAcknowledgement = await createInternalHistoricalRetentionExecutor(root)({ stream: chunks(envelope(fixture())), acquisition })
-            if (mode.endsWith('reject')) rejectAcknowledgement(new Error('late synthetic acknowledgement failure'))
-            else acknowledge(true)
-            await new Promise<void>(resolve => setImmediate(resolve))
-            expect(timedOut).toBe(false)
-            expect(result?.state).toBe('refused_before_transaction'); expect(result?.stage).toBe('admission')
-            expect(result?.cleanupFailures).toEqual([])
-            expect(replayBeforeAcknowledgement.state).toBe('refused_before_transaction'); expect(replayBeforeAcknowledgement.stage).toBe('admission')
+            expect(replayBeforeAcknowledgement).toMatchObject({ state: 'refused_before_transaction', stage: 'admission' })
+            expect(release).toHaveBeenCalledTimes(2) // One lease for each attempt.
+            if (mode.endsWith('reject')) acknowledgement.reject(new Error('late synthetic acknowledgement failure'))
+            else acknowledgement.resolve(true)
+            await new Promise<void>(resolve => setImmediate(resolve)) // Drain the late claim's continuations.
+            expect(release).toHaveBeenCalledTimes(2); expect(close).toHaveBeenCalledOnce()
             for (const collector of collectors) expect(collector).not.toHaveBeenCalled()
-            expect(released).toBe(1); expect(closed).toBe(1); expect(claim).toHaveBeenCalledOnce()
             expect((await execute({ stream: chunks(envelope(fixture())), acquisition })).stage).toBe('lock')
             root.authorization = openHistoricalAuthorizationLedger(ledgerDirectory, 'synthetic-approval', scope)
             expect((await createInternalHistoricalRetentionExecutor(root)({ stream: chunks(envelope(fixture())), acquisition })).stage).toBe('admission')

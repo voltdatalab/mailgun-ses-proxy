@@ -1,12 +1,13 @@
 // Linux-only offline synthetic chroot in private user/mount/net/PID namespaces.
 // Default is unprivileged one-UID; explicit hosted CI bootstrap maps only UID/GID 0+1.
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { access, chmod, constants, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { runSafeNamespace } from './retention-safe-subprocess.mjs'
 import { probeBootstrapTeardown } from './retention-ci-teardown.mjs'
 import { validateSafeRunnerMode } from './retention-safe-runner-policy.mjs'
 import { assertMappedScratchAncestry } from './retention-ci-scratch.mjs'
+import { legacyFixtureLibraries } from './retention-legacy-fixture-libraries.mjs'
 const args = process.argv.slice(2)
 const multiUid = args[0] === '--ci-multi-uid'
 if (multiUid) args.shift()
@@ -72,9 +73,9 @@ try {
     await mkdir(dirname(helper), { recursive: true, mode: 0o700 })
     const build = spawnSync(process.env.CC ?? 'cc', ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', 'scripts/newsletter-retention-linkat.c', '-o', helper], { encoding: 'utf8' })
     if (build.status !== 0) throw new Error(`offline legacy fixture helper build failed: ${build.stderr}`)
-    const helperLibraries = spawnSync('ldd', [helper], { encoding: 'utf8' })
-    if (helperLibraries.status !== 0) throw new Error('legacy fixture helper library discovery failed')
-    for (const path of new Set(helperLibraries.stdout.match(/\/[^\s()]+/g))) await copyAbsolute(path)
+    // The launcher, Node and the publisher must actually be executable here.
+    await access(helper, constants.X_OK).catch(error => { throw new Error('legacy fixture requires executable scratch', { cause: error }) })
+    for (const [source, path] of await legacyFixtureLibraries(helper)) await copyBounded(source, join(fixture, path))
     const libs = spawnSync('ldd', [process.execPath], { encoding: 'utf8' })
     if (libs.status !== 0) throw new Error('node shared-library discovery failed')
     for (const path of new Set(libs.stdout.match(/\/[^\s()]+/g))) await copyAbsolute(path)
