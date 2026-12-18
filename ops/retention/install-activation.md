@@ -406,10 +406,13 @@ prazo7b abrir || exit 1
 **Mac — gerar SQL somente em memória.** Em cada chamada, vincular os bytes e a ordem do manifesto ao SHA, site e banco aprovados. `plan` explica os caminhos; `estimate` mede a seleção e recusa colisões; `dump` repete as guardas no snapshot antes do DDL ou de qualquer linha de conteúdo. N e O seguem só o ID SES de M, com igualdade binária. O UUID local de E não estabelece vínculo SES. Se qualquer chave de M/E casar com S pela collation do índice, parar: nunca exportar linhas de S. O grupo S permanece no fluxo com zero para não mudar os formatos. Colisão entre M/E ou vínculo de N/O com M apenas pela collation, sem igualdade em bytes, também impede o dump.
 
 ```bash
+# Fixar uma vez pelo inventário do schema. A migração 20260721120000 não cria o _idx se já
+# existir o índice equivalente. Não criar/renomear índice nem retirar o FORCE INDEX para prosseguir.
+readonly BATCH_SITE_INDEX7="${BATCH_SITE_INDEX7-NewsletterBatch_siteId}"
 SQL7=''; IFS= read -r -d '' SQL7 <<'PY' || [[ $? == 1 && -n $SQL7 ]]
 import hashlib,json,re,sys
 from pathlib import Path
-mode,path,pin,site,db,uuid,ver,vendor,plugin,cap,pkt,rowcap=sys.argv[1:]
+mode,path,pin,site,db,uuid,ver,vendor,plugin,cap,pkt,rowcap,batch_ix=sys.argv[1:]
 def need(ok):
     if not ok: raise SystemExit(1)
 def valid(p,s): return re.fullmatch(p,s,re.ASCII) is not None
@@ -422,7 +425,8 @@ need(mode in ('packet','plan','estimate','dump') and valid('[0-9]{1,15}',cap) an
 need(valid('[0-9]{4,8}',pkt) and 4096<=int(pkt)<=16777216 and int(pkt)%1024==0 and valid('[0-9]{1,7}',rowcap))
 T='NewsletterBatch NewsletterMessages NewsletterErrors NewsletterNotifications NewsletterNotificationOrphan SystemMails'.split()
 F=[v.split() for v in ('id siteId fromEmail contents batchId created','id messageId toEmail newsletterBatchId created formatedContents recipientData','id toEmail error created newsletterBatchId messageId formatedContents recipientData','id type notificationId messageId rawEvent timestamp created','id notificationId messageId type timestamp rawEvent reason created reconciledAt','id messageId fromEmail toEmail subject contents created updated status')]
-ix=['NewsletterBatch_siteId_idx','NewsletterMessages_newsletterBatchId_fkey','NewsletterErrors_newsletterBatchId_fkey','NewsletterNotifications_messageId_fkey','idx_newsletter_notification_orphans_message_reconciled_created','SystemMails_messageId_key']
+need(batch_ix in ('NewsletterBatch_siteId','NewsletterBatch_siteId_idx'))
+ix=[batch_ix,'NewsletterMessages_newsletterBatchId_fkey','NewsletterErrors_newsletterBatchId_fkey','NewsletterNotifications_messageId_fkey','idx_newsletter_notification_orphans_message_reconciled_created','SystemMails_messageId_key']
 nplan=0
 def sql(s):
     global nplan
@@ -451,6 +455,8 @@ guard(f'@@session.max_allowed_packet>={pkt}')
 sql("SET @msg_coll=(SELECT COLLATION_NAME FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='NewsletterMessages' AND COLUMN_NAME='messageId'), @fk_coll=(SELECT COLLATION_NAME FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='NewsletterBatch' AND COLUMN_NAME='id')")
 for i,t in enumerate(T):
     schema=f"TABLE_SCHEMA=DATABASE() AND TABLE_NAME='{t}' AND BINARY TABLE_SCHEMA=BINARY DATABASE() AND BINARY TABLE_NAME=BINARY '{t}'"
+    if i==0:  # no plan, estimate e dump: nome sozinho não prova equivalência
+        guard(f"(SELECT COUNT(*)=1 AND SUM(SEQ_IN_INDEX=1 AND BINARY COLUMN_NAME=BINARY 'siteId' AND SUB_PART IS NULL AND NON_UNIQUE=1 AND INDEX_TYPE='BTREE' AND COLLATION='A' AND IS_VISIBLE='YES')=1 FROM information_schema.statistics WHERE {schema} AND BINARY INDEX_NAME=BINARY '{batch_ix}')")
     guard(f"(SELECT COUNT(*) FROM information_schema.tables WHERE {schema} AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB')=1")
     names=','.join(repr(x) for x in F[i]); n=len(F[i])
     guard(f"(SELECT COUNT(*)={n} AND SUM(BINARY COLUMN_NAME IN ({names}) AND GENERATION_EXPRESSION='' AND EXTRA NOT LIKE '%GENERATED COLUMN%' AND EXTRA NOT LIKE '%INVISIBLE%' AND EXTRA NOT LIKE '%VIRTUAL GENERATED%' AND EXTRA NOT LIKE '%STORED GENERATED%')={n} FROM information_schema.columns WHERE {schema})")
@@ -590,7 +596,7 @@ remote() (
   set +e; set -o pipefail; local mode=$1 before=$CORTE budget=$PREP7_SEC cap=0 sql cmd; local -a rc
   if [[ $mode == dump ]]; then before=${DUMP_BEFORE:?}; budget=$DUMP7_SEC; cap=${SCOPE_MAX:?}; fi
   # Validar e finalizar a geração no Mac ANTES de invocar SSH; builtin printf, sem exec/ARG_MAX do SQL.
-  sql=$(python3 -I -c "$SQL7" "$mode" "$RUN/manifesto.json" "$MANIFEST_SHA" "$NUCLEO_SITE_ID" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN" "$cap" "${PACKET7:?}" "${ROW_MAX:-0}" 2>/dev/null) || return 1
+  sql=$(python3 -I -c "$SQL7" "$mode" "$RUN/manifesto.json" "$MANIFEST_SHA" "$NUCLEO_SITE_ID" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN" "$cap" "${PACKET7:?}" "${ROW_MAX:-0}" "$BATCH_SITE_INDEX7" 2>/dev/null) || return 1
   # argv remoto só com programa fixo e metadados não secretos; shlex.quote para o shell de login SSH.
   cmd=$(python3 -I -c 'import shlex,sys; print("sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C /bin/bash --noprofile --norc -c "+" ".join(map(shlex.quote,sys.argv[1:])))' \
     "$REMOTE" bash "$mode" "$before" "$budget" "$PACKET7" "$NODE" "$SID" "$SERVICE" "$TASK" "$IMAGE" "$IMAGE_ID" "$REPO_DIGEST" "$CID" "$W" "$CORTE" "$FILE_ID" "$MYSQL_BIN" "$SOCK" "$SCHEMA" "$UUID" "$MYSQL_VERSION" "$MYSQL_VENDOR" "$ADMIN_PLUGIN") || return 1
@@ -666,8 +672,13 @@ if not 0<weight<10**15 or cipher<4*weight+gib or data<need or vmfree<data or ava
 def free(path):
     fs=os.statvfs(path); return fs.f_frsize*fs.f_bavail
 if min(free(run),free(vm))<cipher+disk+keep: sys.exit('Espaço insuficiente no Mac/UTM')
-s=subprocess.check_output(['/usr/bin/vm_stat'],text=True); page=re.search(r'page size of ([0-9]+) bytes',s); pages=re.search(r'^Pages free:\s*([0-9]+)\.$',s,re.M)
-if not page or not pages or int(page[1])*int(pages[1])<ram+rkeep: sys.exit('RAM livre insuficiente no Mac')
+s=subprocess.check_output(['/usr/bin/vm_stat'],text=True); page=re.search(r'page size of ([0-9]+) bytes',s)
+def vs(k):
+    m=re.search(r'^'+re.escape(k)+r':\s*([0-9]+)\.$',s,re.M); return int(m[1]) if m else None
+v=[vs(k) for k in ('Pages free','Pages purgeable','Pages inactive','Pages speculative','File-backed pages')]
+if not page or None in v: sys.exit('vm_stat incompleto; não iniciar o dump')
+livre,purg,inat,espec,arq=v
+if int(page[1])*(livre+purg+min(arq,inat+espec))<ram+rkeep: sys.exit('RAM livre insuficiente no Mac')
 print('escopo_bytes=%d teto_cifra=%d tmpfs_vm=%d ram_vm=%d disco_vm=%d'%(weight,cipher,data,ram,disk),file=sys.stderr)
 print(weight)
 PY
@@ -1045,6 +1056,32 @@ Conferir a entrega do relatório da **mesma invocação** no tópico e o journal
 3. Registrar à parte as ausências explicadas (não criado, `.permit` consumido ou retirada já comprovada por registro e releitura); falta inexplicada não conta como retirada. Fixar `DISCOVER_ID` e `APPLY_ID` pelo histórico do controlador, vazios somente para modos comprovadamente não invocados. Conferir os hashes `stage.py`/`P`/`controller.expected` contra os pins independentes de 8A, cada `.invocation` contra seu ID, cada `.expected` contra os bytes esperados de 8A para o modo e SHA, e cada `zz-wave.conf` contra o `.expected` daquela instância se criados. Para `sealed`, comparar com os bytes de revisão/descoberta e a aprovação se emitida. Submeter **inventário e ausências** a Felippe. Se houver queda durante a retirada, parar e refazer a conciliação da lista; nunca reaplicar às cegas.
 
 4. `W/apply.pins` e `W/coverage.json` podem existir **antes** do bilhete ou ID de `apply`, inclusive só um dos dois. Para cada presente exigir `OWN8` da criação, inode/tipo/dono/modo e bytes conferidos separadamente: pins contra o registro externo de 8C; recibo contra o digest aceito e a cópia 7B do Mac. Arquivar as cópias privadas conferidas em `R` e preservar evidências externas. Ausência precisa corresponder ao ponto documentado de interrupção; criação sem recibo ou arquivo parcialmente escrito não autoriza completar, recriar ou apagar por nome.
+
+   **Onda concluída:** antes de qualquer retirada, arquivar também `W/apply.journal`. Conferir seu `OWN8`, a invocação do worker e os três resultados de 8C; comparar com `R/apply.worker.journal`. Em janela sem outros escritores, usar os três SHA-256 de **arquivo completo** do registro privado aceito: `PINS_FILE_SHA` dos bytes de `apply.pins` (linha com os três pins e LF, não o SHA do manifesto), `COVERAGE_FILE_SHA` do compacto aceito em 7B e `JOURNAL_FILE_SHA` do `apply.journal` daquela invocação. Não calcular novos valores esperados a partir dos arquivos que se vai copiar. Falta de aceite ou divergência: parar com `W` intacto.
+
+   ```bash
+   # Shell root privada, R e W já identificados pelos itens 1–3. Só para onda concluída.
+   ( set -eu; umask 077
+     [[ $(id -u) == 0 && $W == /run/nucleo-retention-wave && $(realpath -e -- "$W") == "$W" ]] || exit 1
+     [[ -d $R && $(realpath -e -- "$R") == "$R" && $(stat -c '%u:%g:%a' -- "$R") == 0:0:700 ]] || exit 1
+     cmp -- "$W/apply.journal" "$R/apply.worker.journal" || exit 1
+     for name in apply.pins coverage.json apply.journal; do
+       case $name in
+         apply.pins) pin=${PINS_FILE_SHA:?};; coverage.json) pin=${COVERAGE_FILE_SHA:?};; apply.journal) pin=${JOURNAL_FILE_SHA:?};;
+       esac
+       src=$W/$name; dst=$R/8D-$name
+       [[ $pin =~ ^[0-9a-f]{64}$ && -f $src && ! -L $src && $(stat -c '%h' -- "$src") == 1 ]] || exit 1
+       h=$(sha256sum < "$src") || exit 1; [[ ${h%% *} == "$pin" ]] || exit 1
+       dd if="$src" of="$dst" conv=excl,fsync status=none || exit 1
+       cmp -- "$src" "$dst" || exit 1
+       h=$(sha256sum < "$dst") || exit 1; [[ ${h%% *} == "$pin" ]] || exit 1
+     done
+     sync -f "$R" || exit 1
+   ) || { printf 'Arquivamento 8D incompleto; não retirar a rota.\n' >&2; exit 1; }
+   ```
+
+   Se algum destino já existir ou o bloco for interrompido, preservar os originais e as cópias, inclusive parciais. Não sobrescrever nem repetir o bloco às cegas; reconciliar as três cópias com os aceites antes de prosseguir. Os arquivos `R/8D-*` não entram no inventário de remoção.
+
 5. Por padrão `PAUSE8=absent`. **Única exceção:** `postVerify` terminou com `ghost_readback_failed` e `ghostVerified=false` no recibo preservado de `apply`. Vincular boot, ID do controlador **e ID próprio do worker**, manifesto, campanha parada, resumo e cada tentativa (incluindo não despachadas). Reconciliar independentemente proxy por chaves e Ghost por estado; arquivar resultados, relatório ou sua falha e a prova de encerramento. Um recibo de commit não satisfaz o pós-check. Com janela sem outros escritores, provar ausência prévia de PAUSE e identificar o marcador observado nessa execução, seu dono e a razão; não deduzir autoria de um arquivo vazio. Só com aceite explícito para retirar a rota **mantendo esse mesmo PAUSE** registrar fora do host `PAUSE8=dev:ino:uid:gid:ctime_ns` (campos decimais de `lstat`); não recalcular o pin para passar a guarda. Falta, troca ou dúvida bloqueia. `PAUSE` nunca entra na lista positiva. Não alterar, mover, consumir nem apagar esse marcador; `RUNNING`, `RUNNING/BATCH`, `BATCH`, mounts ou leases não têm exceção.
 6. Fixar fora do host o diretório `A`, host/boot/release, IDs, `PAUSE8`, o digest **aprovado** `PLAN_SHA` de `remove.tsv` e as identidades `PLAN_ID=dev:ino:ctime_ns` do próprio arquivo. Sincronizar o inventário e `A` antes de pedir o aceite; conservar o documento e os originais independentes mesmo se a retirada falhar. Uma mudança do recibo não é um novo pin.
 
