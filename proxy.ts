@@ -93,6 +93,8 @@ async function handleApiAuth(request: NextRequest) {
     return Response.json({ error: 'authentication failed' }, { status: 401 })
 }
 
+// Skip only Next.js build assets. Never exclude by file extension: dynamic
+// segments such as /v3/[siteId] accept any text, so that would skip authentication.
 export const config = {
-    matcher: "/:path((?!.*\\.(?:css|js|png|jpg|jpeg|gif|webp|svg|ico)).*)",
+    matcher: "/((?!_next/static/).*)",
 }
